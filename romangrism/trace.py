@@ -526,3 +526,60 @@ def _plots(G, use, W, use_wl, models, grid, profs, wl, res, path):
     plt.tight_layout()
     plt.savefig(path, dpi=60)
     plt.close(fig)
+
+
+# ------------------------------------------------------------ zeroth order
+def fit_zeroth_order(resid, t, counts_total, dx0=-15.0, dy0=-1379.0,
+                     nstar=60, win0=40, win=8, niter=3, ny=4088, nx=4088):
+    """Locate zeroth-order images of bright sources in a residual image
+    (data - background - first-order model) and fit their offset from the
+    direct-image position as a linear function of detector position.
+
+    Returns (model dict with 'dx','dy' polynomials, 'frac' median flux
+    fraction relative to total first-order counts, per-star table)."""
+    from scipy import ndimage
+    Rs = ndimage.gaussian_filter(np.clip(np.nan_to_num(resid), -5, 1e4), 1.0)
+    order = np.argsort(-np.asarray(counts_total))
+    yy, xx = np.mgrid[-8:9, -8:9]
+    ap = (xx ** 2 + yy ** 2) <= 36
+    ann = (xx ** 2 + yy ** 2) > 49
+    mdx = dict(coef=[dx0, 0.0, 0.0], order=1)
+    mdy = dict(coef=[dy0, 0.0, 0.0], order=1)
+    for it in range(niter):
+        w = win0 if it == 0 else win
+        rows = []
+        for i in order[:nstar * 3]:
+            x, y = float(t["x"][i]), float(t["y"][i])
+            px = x + float(eval_poly(mdx, [x], [y])[0])
+            py = y + float(eval_poly(mdy, [x], [y])[0])
+            ix, iy = int(round(px)), int(round(py))
+            if not (w + 9 < ix < nx - w - 9 and w + 9 < iy < ny - w - 9):
+                continue
+            cut = Rs[iy - w:iy + w + 1, ix - w:ix + w + 1]
+            j, k = np.unravel_index(np.argmax(cut), cut.shape)
+            cx, cy = ix - w + k, iy - w + j
+            c = resid[cy - 8:cy + 9, cx - 8:cx + 9]
+            b = np.median(c[ann])
+            f = float(np.sum(c[ap] - b))
+            n = 1.4826 * np.median(np.abs(c[ann] - b)) * np.sqrt(ap.sum())
+            # sub-pixel centroid
+            cc = np.clip(c - b, 0, None) * ap
+            sx = float((cc * xx).sum() / max(cc.sum(), 1e-9))
+            sy = float((cc * yy).sum() / max(cc.sum(), 1e-9))
+            rows.append((i, x, y, cx + sx - x, cy + sy - y, f, n,
+                         f / counts_total[i]))
+            if len(rows) >= nstar:
+                break
+        A = np.array(rows)
+        frac_med = np.median(A[A[:, 5] > 5 * A[:, 6], 7])
+        ok = ((A[:, 5] > 5 * A[:, 6]) & (A[:, 7] > frac_med / 4)
+              & (A[:, 7] < frac_med * 4))
+        mdx, kx = robust_polyfit(A[ok, 1], A[ok, 2], A[ok, 3], 1)
+        mdy, ky = robust_polyfit(A[ok, 1], A[ok, 2], A[ok, 4], 1)
+    use = np.zeros(len(A), bool)
+    use[np.where(ok)[0][kx & ky]] = True
+    frac = float(np.median(A[use, 7]))
+    tab = Table(A, names=("i", "x", "y", "dx", "dy", "flux", "err", "frac"))
+    tab["used"] = use
+    return dict(dx=mdx, dy=mdy, frac=frac, n=int(use.sum()),
+                frac_rms=float(np.std(A[use, 7]))), tab

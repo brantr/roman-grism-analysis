@@ -12,5 +12,6 @@ python scripts/inspect_metadata.py data/L2 --csv outputs/metadata_summary.csv
 python grism_extract.py detect data/L2 -o outputs
 python grism_extract.py trace  data/L2 -o outputs
 python grism_extract.py calibrate data/L2 -o outputs
+python grism_extract.py model data/L2 -o outputs
 ```
 Data (`data/`) and products (`outputs/`) are not tracked in git.

@@ -76,12 +76,13 @@ Fitted per exposure with clipped polynomials. Grism 7 and grism 8 agree to withi
 |---|---|---|
 | trace x offset DX | −30.67 − 34.32u − 0.19v + … (quadratic) | 0.04 px |
 | tilt dx/dy | −0.0060 + 0.0004v − 0.0060u | < 0.001 |
-| blue edge row offset LO | −533.7 − 29.2u − 1.5v | 0.2–0.35 px |
+| blue edge row offset LO | −533.7 − 29.2v − 1.5u | 0.2–0.35 px |
 | trace length (blue → red edge) | ≈ 836–841 px | 3 px (g8), 18 px (g7, two outliers) |
 
-- DX runs from about +4 px at x = 0 to about −65 px at x = 4088. Together with the x-dependence of LO, this means the grism
-  frame is rotated and scaled slightly relative to the direct-image WCS (as expected, since tweakreg was skipped and the
-  grism optics are anamorphic).
+- DX runs from about +4 px at x = 0 to about −65 px at x = 4088 (dDX/dx ≈ −1.7 %), and LO changes with y
+  (dLO/dy ≈ −1.4 %). So the grism frame is scaled slightly relative to the direct-image WCS in both axes (as expected,
+  since tweakreg was skipped and the grism optics are anamorphic). (Corrected: an earlier version of this table had the
+  u and v coefficients of LO swapped. Polynomial coefficients are stored in the order x0y0, x0y1, …, x1y0, ….)
 - Both trace ends are **sharp throughput cutoffs**. The edges are measured at the strongest gradient and refined to the
   half-height crossing. The old "50 % of peak" red edge (+145) tracked the stars' falling continua, not the bandpass edge.
 - Only first-order light is used. No zeroth order has been found yet.
@@ -181,3 +182,76 @@ Code: `romangrism/sensitivity.py`, `romangrism/calibrate.py`, `romangrism/refdat
    This fixes the faint-source background bias and gives contamination estimates.
 2. Find bright emission-line galaxies (multiple lines) to test the dispersion directly.
 3. Matching and extraction (`grism_extract.py` steps that remain), then `grism_redshift.py`.
+
+## 2026-12-10 — Forward model of the full grism image (`model` step)
+
+Command: `python grism_extract.py model data/L2 -o outputs` (~30 s per exposure; the first run also fits the zeroth order).
+Code: `romangrism/forward.py`, plus `trace.fit_zeroth_order`.
+
+### What is modelled
+- **Every detected source (≈ 3550 per exposure)**:
+  - Its spectrum is a log-linear interpolation of f_ν between the F106, F158 and F213 band centres, in absolute units via
+    the L2 conversions.
+  - It is dispersed with the trace model (DX, TILT, LO) and the adopted wavelength map.
+  - The response is the official grism curve × 0.95.
+  - Morphology is the source's F106 segmentation stamp. Saturated stars use an empirical PSF (median of 22 bright
+    unsaturated stars).
+- **Wavelength-dependent PSF:** bright traces widen from σ ≈ 1.26 px at 1.05 µm to 1.45 px at 1.85 µm. The model adds a
+  cross-dispersion blur σ_extra = 0.44 px · √((λ/1.06 µm)² − 1) relative to the F106 morphology.
+- **Zeroth orders (detected!):** compact images at **Δx = −20.3 − 23.8u − 1.1v, Δy = −1384.0 − 17.5v − 2.1u px** from the
+  source (u, v as above).
+  - Fit scatter is 0.5 px in x and 0.9 px in y, from 33 stars (grism 7) and 28 stars (grism 8); the two exposures agree to
+    0.4 px.
+  - Flux is **0.32 % of the total first-order counts** (scatter 0.12–0.19 %); the official 0th/1st curve ratio is 0.41 %.
+  - These are compact spots that can mimic emission lines in other sources' traces. Sources above the top edge
+    (y up to ≈ 4088 + 1384) can put zeroth orders on the detector.
+- **Background:** a column-structured model (masked median per column in 128-row blocks, smoothed 3 px in x). This
+  captures the vertical streaks.
+- **Bright-source refinement** (top 400 by predicted counts, plus saturated sources):
+  - Gauss–Seidel least-squares amplitudes, with first and zeroth orders sharing one amplitude.
+  - Cross-dispersion re-centring measured from the grism itself: typical shift 0.15 px, a few up to 3–4.5 px.
+  - Median fitted amplitude 0.97–0.99 relative to the photometric prediction, i.e. the photometry predicts the grism
+    fluxes well.
+
+### How well it fits
+- Blank sky: robust residual/error = **1.07**, i.e. at the noise level once streaks are removed.
+- Bright traces (model > 10 DN/s): Σ|residual| / Σmodel = **0.17–0.20**. All traces (> 1 DN/s): 0.31–0.33.
+  Before zeroth orders, blur and re-centring these were 0.37–0.46 and 0.44–0.51.
+
+### Known limitations / remaining residuals
+- **Dispersed diffraction spikes and halos** of the brightest stars are not modelled. They produce the fan and diamond
+  patterns, notably a large one at the top centre from a very bright star at the top edge.
+- **A few bright, very extended sources** (segment areas 8000–57000 px, e.g. (2643, 1907) and (412, 3215)) have a compact
+  core trace in the grism that the dispersed F106 footprint doesn't reproduce. The amplitude fit is degenerate between the
+  deblended pieces. These need a multi-component model (core + extended) or direct 1D profile fitting.
+- Interpolated photometric SEDs miss spectral features, so emission lines and breaks remain in the residuals. That is
+  intended: the next stage fits them.
+
+### Per-source flags added to `sources_wfi01_g000N.fits`
+- `fm_scale`, `fm_refined`, `fm_xshift`, `fm_counts_total`.
+- `frac_on_detector` (and `flag_edge` = < 90 % of the trace on the detector): about 490 sources per exposure.
+- `contam_ratio`: other sources' model flux in the source's own first-order footprint, divided by its own. Medians by
+  F106 flux:
+
+  | F106 flux (DN/s) | median contam_ratio |
+  |---|---|
+  | > 100 | 0.25 |
+  | 20–100 | 1.0 |
+  | 5–20 | 3.0 |
+  | < 5 | 9 |
+
+  So faint sources need model-based decontamination (not just masking).
+- `zeroth_on_detector`.
+- `outputs/unmodelled_wfi01_g000N.fits` lists positive, dispersion-aligned residual features: about 210, mostly spike
+  and halo residuals plus the extended-source cores. Those touching the top or bottom edge are off-image-source
+  candidates.
+
+### Outputs (not committed)
+`fmodel_wfi01_g000N.fits` (MODEL, BACKGROUND, RESIDUAL, MASK), `zeroth_wfi01_g000N.json/.fits`,
+`unmodelled_wfi01_g000N.fits`, `fm_full_g0007.png`, `fm_xprofiles.png`, `zeroth_order_stack.png`.
+
+### Next steps
+1. Extraction: for each source, data − background − (model of all other sources) → 2D cutout → optimal 1D spectrum
+   with the adopted wavelength solution and errors (include contamination-model uncertainty).
+2. Trace-to-source association scores, using the model (each source's predicted trace vs residual line features).
+3. Multi-component models for the few bright extended sources; dispersed diffraction spikes for the brightest stars.

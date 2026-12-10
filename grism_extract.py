@@ -8,11 +8,15 @@ Steps (run in order; each writes to the output directory):
     calibrate - check the wavelength zero point with stellar SED features
               and measure the grism sensitivity against the official curve,
               using template fits to the multiband photometry.
+    model   - forward-model the whole grism image (all sources' first and
+              zeroth orders + structured background); fits the zeroth-order
+              offsets from a first pass if needed.
 
 Example:
     python grism_extract.py detect data/L2 -o outputs
     python grism_extract.py trace  data/L2 -o outputs
     python grism_extract.py calibrate data/L2 -o outputs
+    python grism_extract.py model data/L2 -o outputs
 """
 import argparse
 import json
@@ -108,19 +112,45 @@ def run_calibrate(args):
               + f"; throughput ratio {r['median_throughput_ratio_1p2_1p8um']:.3f}")
 
 
+def run_model(args):
+    from romangrism import forward as fw
+    from romangrism import trace as tr
+    for p in plan(args.datadir, args.ref):
+        name = tag(p["grism"])
+        zfile = os.path.join(args.outdir, f"zeroth_{name}.json")
+        if args.refit_zeroth or not os.path.exists(zfile):
+            print(f"{name}: first pass (first order only)")
+            fm, data, bkg, resid, mask, refine = fw.run(
+                p, name, outdir=args.outdir, use_zeroth=False)
+            z, ztab = tr.fit_zeroth_order(resid, fm.t,
+                                          fm.counts.sum(1) * fm.scale)
+            z["calib_version"] = CALIB_VERSION
+            with open(zfile, "w") as fh:
+                json.dump(z, fh, indent=1)
+            ztab.write(os.path.join(args.outdir, f"zeroth_{name}.fits"),
+                       overwrite=True)
+            print(f"  zeroth order: n={z['n']} frac={z['frac']:.4f} "
+                  f"dx0={z['dx']['coef'][0]:.1f} dy0={z['dy']['coef'][0]:.1f}"
+                  f" (rms {z['dx']['rms']:.2f}, {z['dy']['rms']:.2f} px)")
+        print(f"{name}: full model")
+        fw.run(p, name, outdir=args.outdir, use_zeroth=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawTextHelpFormatter)
-    ap.add_argument("step", choices=["detect", "trace", "calibrate"])
+    ap.add_argument("step", choices=["detect", "trace", "calibrate", "model"])
     ap.add_argument("datadir")
     ap.add_argument("-o", "--outdir", default="outputs")
     ap.add_argument("--ref", default="F106",
                     help="reference direct-image filter for detection")
     ap.add_argument("--nsigma", type=float, default=2.5)
     ap.add_argument("--npixels", type=int, default=7)
+    ap.add_argument("--refit-zeroth", action="store_true",
+                    help="model: refit zeroth-order offsets")
     args = ap.parse_args()
     {"detect": run_detect, "trace": run_trace,
-     "calibrate": run_calibrate}[args.step](args)
+     "calibrate": run_calibrate, "model": run_model}[args.step](args)
 
 
 if __name__ == "__main__":

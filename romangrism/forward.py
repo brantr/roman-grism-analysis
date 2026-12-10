@@ -1,0 +1,558 @@
+"""Forward model of a full grism exposure as the sum of all detected
+sources' dispersed images, plus a structured background.
+
+Each source:
+  * spectrum f_lambda from its direct-image photometry (log-linear
+    interpolation of f_nu between the F106, F158 and F213 band centres,
+    in absolute units via the L2 conversions), optionally replaced later by
+    a fitted spectrum;
+  * morphology from its F106 segmentation stamp (saturated stars: an
+    empirical PSF built from bright unsaturated stars);
+  * dispersed with the empirical trace model (DX, TILT, LO) and the
+    adopted wavelength map lambda(r'), and the official grism response x a
+    global throughput ratio.
+"""
+import json
+import os
+
+import asdf
+import numpy as np
+from scipy.signal import fftconvolve
+
+from . import CALIB_VERSION
+from . import refdata
+from . import sensitivity as sv
+from . import trace as tr
+
+NROW = 880          # rows of each dispersed kernel (trace ~840 + margin)
+RPAD = 20           # rows before the blue edge included in the kernel
+BANDS_SED = ("F106", "F158", "F213")
+
+
+# ------------------------------------------------------------ photometry
+def band_conversions(paths):
+    """Jy per DN/s for each band, from the L2 photometry metadata."""
+    out = {}
+    for el, path in paths.items():
+        with asdf.open(path, lazy_load=True) as af:
+            ph = af.tree["roman"]["meta"]["photometry"]
+            c = ph["conversion_megajanskys"]
+            if c is None:
+                continue
+            out[el] = float(c) * float(ph["pixel_area"]) * 1e6
+    return out
+
+
+def source_flam(t, jy_per_dn, wave_A, floor_frac=0.02):
+    """f_lambda [erg/s/cm2/A] on `wave_A` for every source (nsrc x nw).
+
+    log-linear interpolation of f_nu in ln(lambda) between band centres,
+    flat f_nu beyond the outermost bands. Non-positive band fluxes are set
+    to a small floor relative to the source's F146 (or best) flux."""
+    lc = np.array([tr.LAMBDA_C[b] * 1e4 for b in BANDS_SED])
+    fnu = np.vstack([np.asarray(t["flux_" + b], float) * jy_per_dn[b]
+                     for b in BANDS_SED]).T                    # Jy
+    ref = np.asarray(t["flux_F146"], float) * jy_per_dn.get("F146", 0.0)
+    ref = np.where(np.isfinite(ref) & (ref > 0), ref,
+                   np.nanmax(np.clip(fnu, 0, None), axis=1))
+    ref = np.clip(np.nan_to_num(ref), 1e-12, None)
+    fnu = np.where(np.isfinite(fnu) & (fnu > floor_frac * ref[:, None]),
+                   fnu, floor_frac * ref[:, None])
+    lnl = np.log(lc)
+    lnw = np.log(np.clip(wave_A, lc[0], lc[-1]))
+    lnf = np.log(fnu)
+    out = np.empty((len(t), len(wave_A)))
+    for k in range(len(t)):
+        out[k] = np.exp(np.interp(lnw, lnl, lnf[k]))
+    # Jy -> erg/s/cm2/Hz -> erg/s/cm2/A
+    return out * 1e-23 * sv.C_ANG / wave_A[None, :] ** 2
+
+
+def row_response(lam_blue_A, thr, ratio=0.95, nrow=NROW, rpad=RPAD):
+    """Rows r' (relative to the blue edge), their wavelengths, and the
+    grism response R(r') such that DN/s per row = f_lambda(lambda) * R."""
+    rp = np.arange(nrow, dtype=float) - rpad
+    lam = sv.lambda_of_rprime(np.clip(rp, 0, None), lam_blue_A)
+    lam = np.where(rp < 0, lam_blue_A + rp * 10.8, lam)    # extrapolate
+    D = np.interp(lam / 10.0, *refdata.grism_dispersion_center()) * 10.0
+    A = np.interp(lam, thr.wave_A, thr.area["Grism_1stOrder"], left=0,
+                  right=0)
+    R = A * lam / (sv.H_CGS * sv.C_ANG) * D / thr.gain * ratio
+    R[~np.isfinite(R)] = 0.0
+    return rp, lam, R
+
+
+# --------------------------------------------------------------- stamps
+def empirical_psf(ref_sub, t, size=41, nmax=40):
+    """Median normalised stamp of bright, unsaturated, isolated stars."""
+    sat = tr.saturated_any(t)
+    sel = np.where((t["concentration"] > 0.84) & (t["concentration"] < 0.91)
+                   & ~sat & (t["flux_F106"] > 150))[0]
+    sel = sel[np.argsort(-np.asarray(t["flux_F106"])[sel])][:nmax]
+    h = size // 2
+    stack = []
+    ny, nx = ref_sub.shape
+    for i in sel:
+        xc, yc = int(round(t["x"][i])), int(round(t["y"][i]))
+        if h <= xc < nx - h and h <= yc < ny - h:
+            s = ref_sub[yc - h:yc + h + 1, xc - h:xc + h + 1].astype(float)
+            tot = np.nansum(s)
+            if tot > 0:
+                stack.append(s / tot)
+    psf = np.nanmedian(np.array(stack), axis=0)
+    psf = np.clip(np.nan_to_num(psf), 0, None)
+    return psf / psf.sum(), len(stack)
+
+
+def source_stamp(i, t, segm, ref_sub, psf, saturated):
+    """(stamp normalised to sum 1, x0, y0) for source index i."""
+    if saturated:
+        h = psf.shape[0] // 2
+        return psf, int(round(t["x"][i])) - h, int(round(t["y"][i])) - h
+    y0, y1 = int(t["bbox_ymin"][i]), int(t["bbox_ymax"][i]) + 1
+    x0, x1 = int(t["bbox_xmin"][i]), int(t["bbox_xmax"][i]) + 1
+    lab = int(t["id"][i])
+    s = np.where(segm[y0:y1, x0:x1] == lab,
+                 np.nan_to_num(ref_sub[y0:y1, x0:x1]), 0.0)
+    s = np.clip(s, 0, None)
+    tot = s.sum()
+    if tot <= 0:
+        return None
+    return s / tot, x0, y0
+
+
+# ----------------------------------------------------------- dispersion
+# extra cross-dispersion blur relative to the F106 morphology: the PSF
+# core grows ~ lambda; sigma_extra = SIGMA0 * sqrt((lambda/1.06um)^2 - 1),
+# measured from bright-star traces (docs/findings.md)
+SIGMA0_PX = 0.44
+LAMBDA_REF_A = 10600.0
+
+
+def dispersion_kernel(counts, dx, tilt, lo, lam=None, sigma0=SIGMA0_PX):
+    """2D kernel placing the dispersed 1D spectrum relative to a direct-
+    image pixel. counts[k] are DN/s for kernel row k, i.e. r' = k - RPAD;
+    lam[k] (Angstrom) sets the extra cross-dispersion blur.
+
+    Returns (kernel, kx0, ky0): kernel[j, i] is added at detector offset
+    (kx0 + i, ky0 + j) from the source pixel."""
+    nrow = len(counts)
+    ky0 = int(np.floor(lo)) - RPAD
+    # counts at integer detector rows: r' = (ky0 + j) - lo
+    rp_needed = (ky0 + np.arange(nrow + 1)) - lo
+    rp_grid = np.arange(nrow) - RPAD
+    c = np.interp(rp_needed, rp_grid, counts, left=0, right=0)
+    xoff = dx + tilt * (ky0 + np.arange(nrow + 1))
+    if lam is not None and sigma0 > 0:
+        lr = np.interp(rp_needed, rp_grid, lam)
+        sig = sigma0 * np.sqrt(np.clip((lr / LAMBDA_REF_A) ** 2 - 1, 0,
+                                       None))
+    else:
+        sig = np.zeros(nrow + 1)
+    hw = int(np.ceil(3 * sig.max())) + 1
+    kx0 = int(np.floor(xoff.min())) - hw
+    width = int(np.floor(xoff.max())) - kx0 + hw + 2
+    cols = np.arange(width) + kx0                      # column offsets
+    # pixel-integrated Gaussian (or 2-tap linear when sig ~ 0)
+    K = np.zeros((nrow + 1, width))
+    small = sig < 0.15
+    rows = np.arange(nrow + 1)
+    if small.any():
+        xi = np.floor(xoff[small]).astype(int) - kx0
+        fx = xoff[small] - np.floor(xoff[small])
+        K[rows[small], xi] += c[small] * (1 - fx)
+        K[rows[small], xi + 1] += c[small] * fx
+    if (~small).any():
+        from scipy.special import erf
+        xo = xoff[~small][:, None]
+        sg = sig[~small][:, None] * np.sqrt(2)
+        lo_e = erf((cols[None, :] - 0.5 - xo) / sg)
+        hi_e = erf((cols[None, :] + 0.5 - xo) / sg)
+        w = 0.5 * (hi_e - lo_e)
+        w /= np.maximum(w.sum(1, keepdims=True), 1e-12)
+        K[rows[~small]] = c[~small][:, None] * w
+    return K, kx0, ky0
+
+
+def add_to_image(img, arr, x0, y0):
+    ny, nx = img.shape
+    h, w = arr.shape
+    xa, ya = max(x0, 0), max(y0, 0)
+    xb, yb = min(x0 + w, nx), min(y0 + h, ny)
+    if xa >= xb or ya >= yb:
+        return False
+    img[ya:yb, xa:xb] += arr[ya - y0:yb - y0, xa - x0:xb - x0]
+    return True
+
+
+class ForwardModel:
+    def __init__(self, t, segm, ref_sub, models, jy_per_dn, lam_blue_A,
+                 thr, ratio=0.95, shape=(4088, 4088), zeroth=None):
+        self.t = t
+        self.segm = segm
+        self.ref_sub = ref_sub
+        self.models = models
+        self.shape = shape
+        self.sat = tr.saturated_any(t)
+        self.psf, self.npsf = empirical_psf(ref_sub, t)
+        self.rp, self.lam, self.R = row_response(lam_blue_A, thr, ratio)
+        self.lam_kernel = np.where(np.isfinite(self.lam), self.lam,
+                                   LAMBDA_REF_A)
+        self.flam = source_flam(t, jy_per_dn, np.where(
+            np.isfinite(self.lam), self.lam, 1e4))
+        self.counts = self.flam * self.R[None, :]   # DN/s per row (nsrc, nrow)
+        self.scale = np.ones(len(t))
+        self.xshift = np.zeros(len(t))      # cross-dispersion re-centring
+        x, y = np.asarray(t["x"]), np.asarray(t["y"])
+        self.dx = tr.eval_poly(models["dx"], x, y)
+        self.tilt = tr.eval_poly(models["tilt"], x, y)
+        self.lo = tr.eval_poly(models["lo"], x, y)
+        self.cache = {}
+        # zeroth order: dict(dx, dy polynomial models, frac) or None
+        self.zeroth = zeroth
+        if zeroth is not None:
+            self.z_dx = tr.eval_poly(zeroth["dx"], x, y)
+            self.z_dy = tr.eval_poly(zeroth["dy"], x, y)
+
+    def source_image(self, i):
+        """List of (array, x0, y0) pieces for source i at unit scale:
+        the first-order trace and (if modelled) the zeroth-order image."""
+        st = source_stamp(i, self.t, self.segm, self.ref_sub, self.psf,
+                          bool(self.sat[i]))
+        if st is None:
+            return []
+        stamp, sx0, sy0 = st
+        # DX, LO, TILT are evaluated at the source centroid and applied to
+        # every stamp pixel
+        K, kx0, ky0 = dispersion_kernel(self.counts[i],
+                                        self.dx[i] + self.xshift[i],
+                                        self.tilt[i], self.lo[i],
+                                        lam=self.lam_kernel)
+        arr = fftconvolve(stamp, K, mode="full")
+        arr[np.abs(arr) < 1e-12] = 0.0
+        pieces = [(arr.astype(np.float32), sx0 + kx0, sy0 + ky0)]
+        if self.zeroth is not None:
+            f0 = self.zeroth["frac"] * self.counts[i].sum()
+            zx, zy = self.z_dx[i] + self.xshift[i], self.z_dy[i]
+            ix, iy = int(np.floor(zx)), int(np.floor(zy))
+            fx, fy = zx - ix, zy - iy
+            z = np.zeros((stamp.shape[0] + 1, stamp.shape[1] + 1))
+            z[:-1, :-1] += stamp * (1 - fx) * (1 - fy)
+            z[:-1, 1:] += stamp * fx * (1 - fy)
+            z[1:, :-1] += stamp * (1 - fx) * fy
+            z[1:, 1:] += stamp * fx * fy
+            pieces.append(((f0 * z).astype(np.float32), sx0 + ix, sy0 + iy))
+        return pieces
+
+    def build(self, keep=None, progress=False):
+        """Sum all sources. `keep`: indices whose images are cached for
+        later refinement."""
+        img = np.zeros(self.shape, np.float32)
+        keep = set() if keep is None else set(int(k) for k in keep)
+        n = len(self.t)
+        for i in range(n):
+            pieces = self.source_image(i)
+            for arr, x0, y0 in pieces:
+                add_to_image(img, self.scale[i] * arr, x0, y0)
+            if i in keep:
+                self.cache[i] = pieces
+            if progress and i % 500 == 0:
+                print(f"    {i}/{n}")
+        self.image = img
+        return img
+
+    def refine_scales(self, data, bkg, ivar, idx, npass=3, clip=(0.05, 20)):
+        """Gauss-Seidel least-squares update of per-source amplitudes for
+        sources `idx` (must be cached), holding the others fixed. All of a
+        source's pieces (first and zeroth order) share one amplitude."""
+        img = self.image
+        ny, nx = self.shape
+        for _ in range(npass):
+            for i in idx:
+                parts = []
+                for arr, x0, y0 in self.cache[i]:
+                    h, w = arr.shape
+                    xa, ya = max(x0, 0), max(y0, 0)
+                    xb, yb = min(x0 + w, nx), min(y0 + h, ny)
+                    if xa >= xb or ya >= yb:
+                        continue
+                    m = arr[ya - y0:yb - y0, xa - x0:xb - x0]
+                    parts.append(((slice(ya, yb), slice(xa, xb)), m))
+                if not parts:
+                    continue
+                num = den = 0.0
+                others = []
+                for sl, m in parts:
+                    o = img[sl] - self.scale[i] * m
+                    others.append(o)
+                    r = data[sl] - bkg[sl] - o
+                    wv = ivar[sl] * (m > 1e-3 * m.max())
+                    num += float(np.sum(wv * m * r))
+                    den += float(np.sum(wv * m * m))
+                if den <= 0:
+                    continue
+                a = float(np.clip(num / den, clip[0], clip[1]))
+                for (sl, m), o in zip(parts, others):
+                    img[sl] = o + a * m
+                self.scale[i] = a
+        return img
+
+
+    def recentre(self, data, bkg, idx, half=4, maxshift=3.0):
+        """Measure each source's cross-dispersion offset between the data
+        (minus background and all other sources) and its own first-order
+        model, shift the model, and update the image and cache."""
+        ny, nx = self.shape
+        shifts = np.zeros(len(idx))
+        for k, i in enumerate(idx):
+            pieces = self.cache[i]
+            arr, x0, y0 = pieces[0]
+            own = self.scale[i] * arr
+            h, w = own.shape
+            xa, ya = max(x0, 0), max(y0, 0)
+            xb, yb = min(x0 + w, nx), min(y0 + h, ny)
+            if xa >= xb or ya >= yb:
+                continue
+            m = own[ya - y0:yb - y0, xa - x0:xb - x0]
+            sl = (slice(ya, yb), slice(xa, xb))
+            clean = data[sl] - bkg[sl] - (self.image[sl] - m)
+            rs = m.sum(1)
+            rows = np.where(rs > 0.2 * rs.max())[0]
+            if len(rows) < 30:
+                continue
+            xx = np.arange(m.shape[1])
+            d_all, wts = [], []
+            for r in rows:
+                cm = (m[r] * xx).sum() / m[r].sum()
+                win = np.abs(xx - cm) <= half
+                c = np.clip(clean[r, win], 0, None)
+                if c.sum() <= 0:
+                    continue
+                cd = (c * xx[win]).sum() / c.sum()
+                mm = m[r, win]
+                cmw = (mm * xx[win]).sum() / mm.sum()
+                d_all.append(cd - cmw)
+                wts.append(rs[r])
+            if len(d_all) < 30:
+                continue
+            d_all, wts = np.array(d_all), np.array(wts)
+            # windowed centroids are biased toward the window centre:
+            # scale up by ~1.5 (calibrated on a Gaussian of sigma ~1.3 px)
+            sft = float(np.clip(1.5 * np.average(d_all, weights=wts),
+                                -maxshift, maxshift))
+            if abs(sft) < 0.05:
+                continue
+            for arr_, px0, py0 in pieces:            # remove old
+                add_to_image(self.image, -self.scale[i] * arr_, px0, py0)
+            self.xshift[i] += sft
+            new = self.source_image(i)
+            for arr_, px0, py0 in new:
+                add_to_image(self.image, self.scale[i] * arr_, px0, py0)
+            self.cache[i] = new
+            shifts[k] = sft
+        return shifts
+
+
+# ----------------------------------------------------------- background
+def column_background(resid, mask, block=128, xsmooth=3):
+    """Background with vertical (column) structure: masked median per
+    column in blocks of rows, smoothed slightly in x and interpolated in y.
+    """
+    ny, nx = resid.shape
+    nb = int(np.ceil(ny / block))
+    med = np.full((nb, nx), np.nan, np.float32)
+    r = np.where(mask, np.nan, resid)
+    for b in range(nb):
+        sl = slice(b * block, min((b + 1) * block, ny))
+        with np.errstate(all="ignore"):
+            med[b] = np.nanmedian(r[sl], axis=0)
+    # fill gaps along y with neighbours, then smooth in x
+    for j in range(nx):
+        col = med[:, j]
+        ok = np.isfinite(col)
+        if ok.sum() == 0:
+            med[:, j] = 0.0
+        elif ok.sum() < nb:
+            med[:, j] = np.interp(np.arange(nb), np.where(ok)[0], col[ok])
+    if xsmooth > 1:
+        k = np.ones(xsmooth) / xsmooth
+        med = np.apply_along_axis(lambda v: np.convolve(v, k, mode="same"),
+                                  1, med)
+    yc = (np.arange(nb) + 0.5) * block
+    out = np.empty((ny, nx), np.float32)
+    yy = np.arange(ny)
+    for j in range(nx):
+        out[:, j] = np.interp(yy, yc, med[:, j])
+    return out
+
+
+# ---------------------------------------------------------------- driver
+def run(p, name, outdir="outputs", nrefine=400, ratio=0.95, niter=2,
+        use_zeroth=True, verbose=True):
+    """Build the forward model for one grism exposure, fit the background
+    and refine bright-source amplitudes. Writes model / background /
+    residual images and per-source scales."""
+    from astropy.io import fits
+    from astropy.table import Table
+
+    from . import detect as det
+    from . import io as rio
+
+    t = Table.read(os.path.join(outdir, f"sources_{name}.fits"))
+    segm = fits.getdata(os.path.join(outdir, f"segm_{name}.fits"))
+    ref = rio.load(p["direct"][p["ref"]]["path"])
+    bkg_ref, _ = det.background(ref, mask=segm > 0)
+    ref_sub = np.nan_to_num(ref.data - bkg_ref)
+    models = json.load(open(os.path.join(outdir, f"trace_{name}.json")))[
+        "models"]
+    cal = json.load(open(os.path.join(outdir, f"calib_{name}.json")))
+    lam_blue = cal["adopted"]["lam_blue_edge_A"]
+    jy = band_conversions({b: d["path"] for b, d in p["direct"].items()})
+    thr = sv.Throughputs(p["detector"])
+
+    zfile = os.path.join(outdir, f"zeroth_{name}.json")
+    zeroth = json.load(open(zfile)) if (use_zeroth and os.path.exists(
+        zfile)) else None
+    fm = ForwardModel(t, segm, ref_sub, models, jy, lam_blue, thr,
+                      ratio=ratio, zeroth=zeroth)
+    tot = fm.counts.sum(1)
+    bright = np.argsort(-tot)[:nrefine]
+    refine = np.union1d(bright, np.where(fm.sat)[0]).astype(int)
+    refine = refine[np.argsort(-tot[refine])]
+    fm.build(keep=refine)
+
+    g = rio.load(p["grism"]["path"])
+    data = np.nan_to_num(g.data).astype(np.float32)
+    bad = g.bad | ~np.isfinite(g.data)
+    err = np.where(np.isfinite(g.err) & (g.err > 0), g.err, np.inf)
+    ivar = np.where(bad, 0.0, 1.0 / err ** 2).astype(np.float32)
+
+    sky_rms = 1.4826 * np.nanmedian(np.abs(data[~bad] - np.median(
+        data[~bad])))
+    for it in range(niter + 1):
+        mask = bad | (fm.image > 0.5 * sky_rms)
+        bkg = column_background(data - fm.image, mask)
+        if it < niter:
+            fm.refine_scales(data, bkg, ivar, refine)
+            sh = fm.recentre(data, bkg, refine)
+            fm.refine_scales(data, bkg, ivar, refine)
+            if verbose:
+                print(f"  iter {it}: recentred {np.sum(sh != 0)} sources, "
+                      f"median |shift| {np.median(np.abs(sh[sh != 0])):.2f}"
+                      f" px, max {np.max(np.abs(sh)):.2f}")
+        if verbose:
+            res = (data - bkg - fm.image)[~mask]
+            print(f"  iter {it}: masked-sky residual rms "
+                  f"{np.std(res):.4f} (sky rms {sky_rms:.4f}); "
+                  f"median bright scale "
+                  f"{np.median(fm.scale[refine]):.3f}")
+    resid = data - bkg - fm.image
+
+    hdr = fits.Header()
+    hdr["CALVER"] = CALIB_VERSION
+    hdr["GRISM"] = os.path.basename(p["grism"]["path"])
+    hdr["RATIO"] = (ratio, "global throughput ratio vs official")
+    hdr["NREFINE"] = len(refine)
+    hdr["ZEROTH"] = (zeroth is not None, "zeroth orders modelled")
+    hdul = fits.HDUList([
+        fits.PrimaryHDU(header=hdr),
+        fits.ImageHDU(fm.image.astype(np.float32), name="MODEL"),
+        fits.ImageHDU(bkg.astype(np.float32), name="BACKGROUND"),
+        fits.ImageHDU(resid.astype(np.float32), name="RESIDUAL"),
+        fits.ImageHDU(mask.astype(np.uint8), name="MASK"),
+    ])
+    hdul.writeto(os.path.join(outdir, f"fmodel_{name}.fits"), overwrite=True)
+    t["fm_scale"] = fm.scale
+    t["fm_refined"] = np.isin(np.arange(len(t)), refine)
+    t["fm_counts_total"] = tot * fm.scale
+    t["fm_xshift"] = fm.xshift
+    on, con, z_on = source_diagnostics(fm)
+    t["frac_on_detector"] = on
+    t["contam_ratio"] = con
+    t["zeroth_on_detector"] = z_on
+    t["flag_edge"] = on < 0.9
+    t.write(os.path.join(outdir, f"sources_{name}.fits"), overwrite=True)
+    feats = unmodelled_features(resid, g.err, bad)
+    feats.meta["NOTE"] = ("positive dispersion-aligned residuals with no "
+                          "modelled source: off-image or missed sources")
+    feats.write(os.path.join(outdir, f"unmodelled_{name}.fits"),
+                overwrite=True)
+    if verbose:
+        print(f"  {np.sum(on < 0.9)} sources with >10% of trace off the "
+              f"detector; median contam_ratio {np.nanmedian(con):.3f}; "
+              f"{np.sum(con > 0.5)} with contam_ratio > 0.5; "
+              f"{len(feats)} unmodelled trace-like features")
+    return fm, data, bkg, resid, mask, refine
+
+
+# ---------------------------------------------------------- diagnostics
+def source_diagnostics(fm, thresh=0.1):
+    """Per-source flags from the forward model.
+
+    frac_on_detector : fraction of the source's first-order model flux that
+                       lands on the detector (traces running off an edge).
+    contam_ratio     : model flux from all *other* sources (and zeroth
+                       orders) within the source's own first-order
+                       footprint (pixels > thresh x its peak), divided by
+                       its own flux there.
+    zeroth_on_detector : whether its zeroth order lands on the detector.
+    """
+    n = len(fm.t)
+    ny, nx = fm.shape
+    on = np.zeros(n)
+    con = np.full(n, np.nan)
+    z_on = np.zeros(n, bool)
+    for i in range(n):
+        pieces = fm.source_image(i)
+        if not pieces:
+            continue
+        arr, x0, y0 = pieces[0]
+        a = fm.scale[i] * arr
+        tot = a.sum()
+        h, w = a.shape
+        xa, ya = max(x0, 0), max(y0, 0)
+        xb, yb = min(x0 + w, nx), min(y0 + h, ny)
+        if tot <= 0 or xa >= xb or ya >= yb:
+            continue
+        sub = a[ya - y0:yb - y0, xa - x0:xb - x0]
+        on[i] = sub.sum() / tot
+        fp = sub > thresh * a.max()
+        own = sub[fp].sum()
+        if own > 0:
+            others = fm.image[ya:yb, xa:xb][fp] - sub[fp]
+            con[i] = float(np.clip(others, 0, None).sum() / own)
+        if len(pieces) > 1:
+            _, zx, zy = pieces[1]
+            z_on[i] = (0 <= zx < nx) and (0 <= zy < ny)
+    return on, con, z_on
+
+
+def unmodelled_features(resid, err, mask_bad, box=(301, 3), nsig=5.0,
+                        min_len=150):
+    """Long, positive, dispersion-aligned residual features (traces with
+    no matching source: off-image sources, missed detections).
+    Returns a Table of features with column, row range and mean excess."""
+    from astropy.table import Table
+    from scipy import ndimage
+    z = np.where(mask_bad | ~np.isfinite(resid), 0.0, resid)
+    sm = ndimage.uniform_filter(z, size=box)
+    noise = 1.4826 * np.median(np.abs(sm[~mask_bad] - np.median(
+        sm[~mask_bad])))
+    det = sm > nsig * noise
+    lab, nlab = ndimage.label(det)
+    rows = []
+    for k, sl in enumerate(ndimage.find_objects(lab), start=1):
+        if sl is None:
+            continue
+        ylen = sl[0].stop - sl[0].start
+        xlen = sl[1].stop - sl[1].start
+        if ylen < min_len or xlen > 25:
+            continue
+        m = lab[sl] == k
+        rows.append(dict(x=float(0.5 * (sl[1].start + sl[1].stop - 1)),
+                         y_min=int(sl[0].start), y_max=int(sl[0].stop - 1),
+                         length=int(ylen),
+                         mean_excess=float(sm[sl][m].mean()),
+                         snr=float(sm[sl][m].mean() / noise)))
+    return Table(rows=rows) if rows else Table(
+        names=("x", "y_min", "y_max", "length", "mean_excess", "snr"))
