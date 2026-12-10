@@ -1,0 +1,11 @@
+numpy
+scipy
+astropy
+asdf
+roman_datamodels
+gwcs
+photutils
+matplotlib
+gdown
+PyQt6
+pyqtgraph

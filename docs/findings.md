@@ -319,3 +319,26 @@ Code: `romangrism/extract.py`, `romangrism/lines.py`.
 2. Visual-inspection GUI (PyQt + pyqtgraph) over these outputs.
 3. Model refinements: faint-source amplitude normalisation; dispersed diffraction spikes; multi-component models for
    bright extended sources.
+
+## 2026-12-10 — Inspection GUI and rest-frame plotting
+
+- **`grism_gui.py`** (PyQt6 + pyqtgraph); usage and keys are in the README.
+  - Linked views: F106 overview (click to select), F106 cutout with segmentation outline, rectified 2D spectra for both
+    exposures (data − bkg / contamination model / cleaned), and the 1D spectra.
+  - Redshift control: spin box, hypothesis menu, or click a feature + line key. Verdicts (good / maybe / bad + comment)
+    are saved immediately to `outputs/inspection.fits/.csv` and reloaded.
+  - Tested headless: navigation, shortcuts, line keys (a picked 13064 Å feature + `o` → z = 1.6085), verdict saving and
+    reload. Typing in the comment box does not trigger shortcuts.
+- **Convention: spectra are plotted in REST wavelength**, using the line redshift. An observed axis is shown on top in
+  static plots; `r` toggles in the GUI.
+- **`romangrism/zguess.py`**: line-based redshift per line source.
+  - A line pair, if identified, is used. Otherwise the strongest line is tested as Hα, [OIII]5007, [OII], [SIII]9531
+    and Lyα. Each hypothesis predicts companion lines with allowed flux-ratio ranges; [OIII]5007 requires
+    [OIII]4959 at 0.25–0.42; Lyα requires little flux blueward.
+  - A number-count prior (Hα > [OIII] > [OII] > [SIII] > Lyα) picks the default.
+  - Result: 99 of 105 sources are flagged **AMBIGUOUS** (data margin < 2), as expected for single lines. In practice the
+    companion test mainly rules out [OIII] and [SIII].
+- **`romangrism/plotting.py`** + `scripts/plot_line_candidates.py` → `outputs/line_candidates_rest.png`.
+  - In the rest frame, id 1276's [OIII] and Hα sit on their markers.
+  - Several automatic "pair" IDs (e.g. 2815, 2155, 2387) clearly don't line up. Their strongest features are probably
+    unmodelled structure near the right edge, so they need vetting in the GUI.

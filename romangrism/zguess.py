@@ -1,0 +1,194 @@
+"""Redshifts from emission lines, for rest-frame display and as a starting
+point for the full redshift fit.
+
+For each source with a confirmed line, the primary (strongest) line is
+tested against several identifications. Each hypothesis predicts where
+companion lines fall in the grism range and how strong they may be
+relative to the primary; the companions are measured with the same
+matched filter, and a score (-0.5 chi^2 over companion constraints) ranks
+the hypotheses. Pair identifications from `lines.confirm` override the
+single-line choice.
+"""
+import numpy as np
+
+from . import lines as L
+
+GRISM_A = (10000.0, 19300.0)
+
+# Hypotheses: primary line -> list of (companion, min_ratio, max_ratio)
+# with ratios relative to the primary line flux. A companion with
+# min_ratio > 0 is *required* if it lands in the grism range.
+HYPOTHESES = {
+    "Ha": [("[SII]", 0.0, 0.7), ("Hb", 0.0, 0.5), ("[OIII]", 0.0, 3.0),
+           ("[SIII]9531", 0.0, 0.6)],
+    "[OIII]": [("[OIII]4959", 0.25, 0.42), ("Hb", 0.0, 1.0),
+               ("Ha", 0.15, 5.0), ("[OII]", 0.0, 2.0)],
+    "[OII]": [("Hb", 0.0, 1.5), ("[OIII]", 0.0, 10.0),
+              ("[NeIII]", 0.0, 0.6)],
+    "[SIII]9531": [("[SIII]9069", 0.2, 0.55), ("Ha", 0.3, 10.0)],
+    "Lya": [],
+}
+REST = dict(L.LINES)
+REST.update({"[OIII]4959": 4960.3, "[NeIII]": 3869.9, "[NII]": 6585.3,
+             "Hg": 4341.7, "MgII": 2799.1, "CIV": 1549.1,
+             "Pag": 10941.1, "Paa": 18756.1, "HeI5877": 5877.3})
+
+# log-prior (score units) for single-line identifications, from the
+# relative number counts of line emitters expected in a grism survey:
+# H-alpha dominates, then [OIII], then [OII]; Lya emitters are rare. Used
+# only to choose a default for display; the redshift fit replaces it.
+LINE_PRIOR = {"Ha": 0.0, "[OIII]": -1.0, "[OII]": -2.0, "[SIII]9531": -2.5,
+              "Lya": -4.0}
+
+# lines drawn on rest-frame plots
+DISPLAY_LINES = ["Lya", "CIV", "MgII", "[OII]", "[NeIII]", "Hg", "Hb",
+                 "[OIII]4959", "[OIII]", "HeI5877", "Ha", "[NII]", "[SII]",
+                 "[SIII]9069", "[SIII]9531", "HeI10830", "Pag", "Pab", "Paa"]
+
+
+def combine(w1, f1, e1, w2=None, f2=None, e2=None):
+    """Inverse-variance mean of two spectra on the first one's grid."""
+    if w2 is None:
+        return w1, f1, e1
+    ok2 = np.isfinite(w2) & np.isfinite(f2) & np.isfinite(e2) & (e2 > 0)
+    if ok2.sum() < 10:
+        return w1, f1, e1
+    f2i = np.interp(w1, w2[ok2], f2[ok2], left=np.nan, right=np.nan)
+    e2i = np.interp(w1, w2[ok2], e2[ok2], left=np.nan, right=np.nan)
+    v1 = np.where(np.isfinite(e1) & (e1 > 0), e1 ** 2, np.inf)
+    v2 = np.where(np.isfinite(e2i) & (e2i > 0), e2i ** 2, np.inf)
+    a = np.where(np.isfinite(f1), f1, 0.0)
+    b = np.where(np.isfinite(f2i), f2i, 0.0)
+    w = 1 / v1 + 1 / v2
+    f = np.where(w > 0, (a / v1 + b / v2) / np.where(w > 0, w, 1), np.nan)
+    e = np.where(w > 0, 1 / np.sqrt(np.where(w > 0, w, 1)), np.nan)
+    f[~(np.isfinite(f1) | np.isfinite(f2i))] = np.nan
+    return w1, f, e
+
+
+def line_measure(wave, flux, err, sigma_rows):
+    """Matched-filter line amplitude and error per row (same units as
+    flux, integrated over the profile)."""
+    cont = L.continuum(flux)
+    amp, snr = L.matched_filter(flux, err, cont, sigma_rows)
+    aerr = np.where(np.isfinite(snr) & (snr != 0), np.abs(amp / snr),
+                    np.nan)
+    return amp, aerr, cont
+
+
+def _at(wave, arr, lam, win_rows=3):
+    """Value of `arr` at the row nearest `lam`, taking the max within
+    +-win_rows (allows small wavelength-solution errors)."""
+    ok = np.isfinite(wave)
+    if not ok.any() or lam < np.nanmin(wave) or lam > np.nanmax(wave):
+        return None
+    j = int(np.nanargmin(np.abs(wave - lam)))
+    lo, hi = max(j - win_rows, 0), min(j + win_rows + 1, len(arr))
+    seg = arr[lo:hi]
+    if not np.isfinite(seg).any():
+        return None
+    return lo + int(np.nanargmax(seg))
+
+
+def score_hypotheses(wave, flux, err, lam_obs, sigma_rows, edge_A=120.0):
+    """Score each identification of a line at `lam_obs`.
+
+    Returns a list of dicts sorted best first: name, z, score, n_tested,
+    notes (companion measurements)."""
+    amp, aerr, cont = line_measure(wave, flux, err, sigma_rows)
+    jp = _at(wave, amp, lam_obs, 2)
+    if jp is None:
+        return []
+    a0, e0 = amp[jp], aerr[jp]
+    out = []
+    for name, comps in HYPOTHESES.items():
+        z = lam_obs / REST[name] - 1
+        if z < 0:
+            continue
+        chi2, ntest, notes = 0.0, 0, []
+        for comp, rmin, rmax in comps:
+            lam_c = REST[comp] * (1 + z)
+            if not (GRISM_A[0] + edge_A < lam_c < GRISM_A[1] - edge_A):
+                continue
+            jc = _at(wave, amp, lam_c, 3)
+            if jc is None or not np.isfinite(aerr[jc]):
+                continue
+            ac, ec = amp[jc], aerr[jc]
+            r = ac / a0 if a0 > 0 else np.nan
+            # error on the ratio
+            er = abs(r) * np.sqrt((ec / max(abs(ac), 1e-30)) ** 2
+                                  + (e0 / a0) ** 2) if a0 > 0 else np.inf
+            er = max(er, ec / max(a0, 1e-30))
+            if r < rmin:
+                chi2 += ((rmin - r) / er) ** 2
+            elif r > rmax:
+                chi2 += ((r - rmax) / er) ** 2
+            ntest += 1
+            notes.append(f"{comp}:{r:.2f}+-{er:.2f}")
+        if name == "Lya":
+            # flux blueward of Lya should be ~0 relative to redward
+            blue = np.isfinite(wave) & (wave < lam_obs - 60) & (
+                wave > GRISM_A[0] + edge_A)
+            red = np.isfinite(wave) & (wave > lam_obs + 60) & (
+                wave < GRISM_A[1] - edge_A)
+            if blue.sum() > 20 and red.sum() > 20:
+                fb = np.nanmean(flux[blue])
+                eb = np.sqrt(np.nansum(err[blue] ** 2)) / blue.sum()
+                fr = np.nanmean(flux[red])
+                # require blue flux < 20% of red continuum (if detected)
+                lim = 0.2 * max(fr, 0.0)
+                if fb > lim:
+                    chi2 += ((fb - lim) / max(eb, 1e-30)) ** 2
+                ntest += 1
+                notes.append(f"blue/red cont:{fb:.2e}/{fr:.2e}")
+            else:
+                chi2 += 4.0          # cannot test: mild penalty
+        out.append(dict(name=name, z=float(z), score=float(-0.5 * chi2),
+                        prior=LINE_PRIOR.get(name, -5.0), n_tested=ntest,
+                        notes="; ".join(notes)))
+        out[-1]["total"] = out[-1]["score"] + out[-1]["prior"]
+    # rank by data score + prior
+    out.sort(key=lambda d: (-d["total"], -d["n_tested"]))
+    return out
+
+
+def source_redshifts(C, A7, A8, t7, match):
+    """Line-based redshift per source from the confirmed-line table C.
+
+    match: dict index_in_A7 -> index_in_A8. Returns dict id_a -> info."""
+    id2k7 = {int(v): k for k, v in enumerate(A7["ID"])}
+    res = {}
+    for ida in sorted(set(int(v) for v in C["id_a"])):
+        rows = C[C["id_a"] == ida]
+        k7 = id2k7[ida]
+        k8 = match.get(k7)
+        w, f, e = combine(A7["WAVE"][k7], A7["FLAM"][k7], A7["FLAM_ERR"][k7],
+                          *((A8["WAVE"][k8], A8["FLAM"][k8],
+                             A8["FLAM_ERR"][k8]) if k8 is not None
+                            else (None, None, None)))
+        sg = L.source_sigma_rows(t7, k7)
+        prim = rows[np.argmax(rows["snr_min"])]
+        hyps = score_hypotheses(w, f, e, float(prim["wave"]), sg)
+        pair = str(rows["pair_id"][0]) if "pair_id" in rows.colnames else ""
+        if "z=" in pair:
+            # e.g. "Ha+[OIII] z=1.3266"
+            zp = float(pair.split("z=")[1])
+            best = dict(name=pair.split(" ")[0], z=zp, method="line pair")
+        elif hyps:
+            best = dict(name=hyps[0]["name"], z=hyps[0]["z"],
+                        method="single line, companion test")
+        else:
+            continue
+        res[ida] = dict(z=best["z"], line=best["name"], method=best["method"],
+                        lam_primary=float(prim["wave"]),
+                        snr_primary=float(prim["snr_min"]),
+                        n_lines=len(rows), hypotheses=hyps, k7=k7, k8=k8,
+                        # data-only margin between best two (ignoring prior)
+                        margin=(hyps[0]["score"] - max(h["score"]
+                                                       for h in hyps[1:])
+                                if len(hyps) > 1 else np.inf),
+                        ambiguous=bool("z=" not in pair and len(hyps) > 1
+                                       and hyps[0]["score"]
+                                       - max(h["score"] for h in hyps[1:])
+                                       < 2.0))
+    return res
