@@ -1,0 +1,6 @@
+data/
+*.asdf
+*.fits
+outputs/
+__pycache__/
+*.pyc
