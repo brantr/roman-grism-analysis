@@ -1,0 +1,212 @@
+"""Contamination-subtracted 2D cutouts and optimally weighted 1D spectra.
+
+For source i:
+    sci  = data - background - (forward model of all other sources)
+    own  = forward model of source i (first order)
+    var  = err^2 + (contam_frac * others)^2
+Rows follow the trace (x centre from the trace model, integer column
+windows on the original pixels, no resampling). The 1D spectrum uses the
+source's own model as the cross-dispersion profile at each row (Horne
+1986 style weighting):
+    f(row) = sum(P * sci / var) / sum(P^2 / var),  P = own / sum(own)
+in DN/s per row, converted to f_lambda with the adopted response.
+"""
+import json
+import os
+
+import numpy as np
+
+from . import CALIB_VERSION
+from . import forward as fw
+from . import io as rio
+from . import sensitivity as sv
+from . import trace as tr
+
+RP_GRID = np.arange(-20, 860)        # row offsets r' from the blue edge
+CONTAM_FRAC = 0.10                   # fractional uncertainty of the
+                                     # subtracted contamination model
+
+
+def load_model(p, name, outdir="outputs"):
+    """Rebuild the forward model with the fitted amplitudes and shifts, and
+    load the data, background and errors."""
+    from astropy.io import fits
+    from astropy.table import Table
+
+    from . import detect as det
+    t = Table.read(os.path.join(outdir, f"sources_{name}.fits"))
+    segm = fits.getdata(os.path.join(outdir, f"segm_{name}.fits"))
+    ref = rio.load(p["direct"][p["ref"]]["path"])
+    bkg_ref, _ = det.background(ref, mask=segm > 0)
+    ref_sub = np.nan_to_num(ref.data - bkg_ref)
+    models = json.load(open(os.path.join(outdir, f"trace_{name}.json")))[
+        "models"]
+    cal = json.load(open(os.path.join(outdir, f"calib_{name}.json")))
+    zeroth = json.load(open(os.path.join(outdir, f"zeroth_{name}.json")))
+    jy = fw.band_conversions({b: d["path"] for b, d in p["direct"].items()})
+    thr = sv.Throughputs(p["detector"])
+    fmh = fits.getheader(os.path.join(outdir, f"fmodel_{name}.fits"))
+    fm = fw.ForwardModel(t, segm, ref_sub, models, jy,
+                         cal["adopted"]["lam_blue_edge_A"], thr,
+                         ratio=float(fmh.get("RATIO", 0.95)), zeroth=zeroth)
+    fm.scale = np.asarray(t["fm_scale"], float)
+    fm.xshift = np.asarray(t["fm_xshift"], float)
+    fm.build()
+    g = rio.load(p["grism"]["path"])
+    bkg = fits.getdata(os.path.join(outdir, f"fmodel_{name}.fits"),
+                       "BACKGROUND")
+    return fm, g, bkg, cal
+
+
+def cutout(fm, i, data, bkg, err, bad, half=None, col_offset=0):
+    """Rectified (trace-following) 2D cutout for source i.
+
+    Returns dict with rows (detector y), rprime, xcen, cols (2D detector x),
+    sci, own, others, var, good (all nrow x ncol), or None."""
+    pieces = fm.source_image(i)
+    if not pieces:
+        return None
+    arr, x0, y0 = pieces[0]
+    own_full = fm.scale[i] * arr
+    ny, nx = fm.shape
+    t = fm.t
+    xs, ys = float(t["x"][i]), float(t["y"][i])
+    lo = fm.lo[i]
+    rows = np.round(ys + lo + RP_GRID).astype(int)
+    rprime = rows - ys - lo
+    xcen = (xs + fm.dx[i] + fm.xshift[i] + fm.tilt[i] * (rows - ys)
+            + col_offset)
+    if half is None:
+        w = int(t["bbox_xmax"][i] - t["bbox_xmin"][i] + 1)
+        half = int(np.clip(np.ceil(0.5 * w) + 3, 5, 25))
+    if fm.sat[i]:
+        half = max(half, 8)
+    offs = np.arange(-half, half + 1)
+    cols = np.round(xcen).astype(int)[:, None] + offs[None, :]
+    rr = np.repeat(rows[:, None], len(offs), axis=1)
+    inside = (rr >= 0) & (rr < ny) & (cols >= 0) & (cols < nx)
+    rc, cc = np.clip(rr, 0, ny - 1), np.clip(cols, 0, nx - 1)
+    # own model sampled from its piece
+    oy, ox = rr - y0, cols - int(round(col_offset)) - x0
+    oin = (oy >= 0) & (oy < own_full.shape[0]) & (ox >= 0) & (
+        ox < own_full.shape[1])
+    own = np.zeros(rr.shape, np.float32)
+    own[oin] = own_full[oy[oin], ox[oin]]
+    total = fm.image[rc, cc]
+    others = total - own
+    sci = data[rc, cc] - bkg[rc, cc] - others
+    e = err[rc, cc]
+    var = e ** 2 + (CONTAM_FRAC * np.clip(others, 0, None)) ** 2
+    good = inside & ~bad[rc, cc] & np.isfinite(sci) & np.isfinite(var) & (
+        var > 0)
+    sci = np.where(good, sci, 0.0)
+    var = np.where(good, var, np.inf)
+    return dict(rows=rows, rprime=rprime, xcen=xcen, cols=cols, sci=sci,
+                own=own, others=np.where(inside, others, 0.0), var=var,
+                good=good, half=half)
+
+
+def optimal_1d(c, min_profile_frac=0.5):
+    """Optimal extraction of a cutout dict. Returns counts per row, error,
+    model counts per row, contamination per row, fraction of profile
+    covered by good pixels."""
+    own = np.clip(c["own"], 0, None)
+    tot = own.sum(1)
+    P = np.where(tot[:, None] > 0, own / np.maximum(tot[:, None], 1e-30), 0)
+    wv = np.where(c["good"], 1.0 / c["var"], 0.0)
+    den = np.sum(P * P * wv, 1)
+    f = np.where(den > 0, np.sum(P * c["sci"] * wv, 1) / np.maximum(den,
+                                                                   1e-30),
+                 np.nan)
+    fe = np.where(den > 0, 1.0 / np.sqrt(np.maximum(den, 1e-30)), np.nan)
+    cov = np.sum(P * c["good"], 1)
+    # contamination in the same optimal weighting
+    con = np.where(den > 0, np.sum(P * c["others"] * wv, 1)
+                   / np.maximum(den, 1e-30), np.nan)
+    bad_rows = (cov < min_profile_frac) | (tot <= 0)
+    f[bad_rows] = np.nan
+    fe[bad_rows] = np.nan
+    return f, fe, tot, con, cov
+
+
+def run(p, name, outdir="outputs", idx=None, verbose=True):
+    """Extract every source (or `idx`) and write spec1d_<name>.fits."""
+    from astropy.io import fits
+    fm, g, bkg, cal = load_model(p, name, outdir)
+    data = np.nan_to_num(g.data).astype(np.float32)
+    err = np.where(np.isfinite(g.err) & (g.err > 0), g.err,
+                   np.inf).astype(np.float32)
+    bad = g.bad | ~np.isfinite(g.data)
+    t = fm.t
+    n = len(t)
+    idx = np.arange(n) if idx is None else np.asarray(idx)
+    nr = len(RP_GRID)
+    lam_blue = cal["adopted"]["lam_blue_edge_A"]
+    resp_r = np.interp(RP_GRID, fm.rp, fm.R)              # DN/s per flam
+    out = {k: np.full((len(idx), nr), np.nan, np.float32) for k in
+           ("COUNTS", "COUNTS_ERR", "MODEL", "CONTAM", "COVERAGE", "WAVE",
+            "FLAM", "FLAM_ERR", "FLAM_MODEL", "SIDEBAND", "SIDEBAND_ERR")}
+    halfw = np.zeros(len(idx), int)
+    for k, i in enumerate(idx):
+        c = cutout(fm, i, data, bkg, err, bad)
+        if c is None:
+            continue
+        f, fe, mod, con, cov = optimal_1d(c)
+        lam = sv.lambda_of_rprime(np.clip(c["rprime"], 0, None), lam_blue)
+        lam = np.where(c["rprime"] < 0, np.nan, lam)
+        R = np.interp(c["rprime"], fm.rp, fm.R)
+        R = np.where(R > 0.02 * fm.R.max(), R, np.nan)
+        out["COUNTS"][k], out["COUNTS_ERR"][k] = f, fe
+        out["MODEL"][k], out["CONTAM"][k] = mod, con
+        out["COVERAGE"][k], out["WAVE"][k] = cov, lam
+        out["FLAM"][k] = f / R
+        out["FLAM_ERR"][k] = fe / R
+        out["FLAM_MODEL"][k] = mod / R
+        halfw[k] = c["half"]
+        # sidebands: the same optimal extraction of the full residual
+        # (data - background - all models) in column windows beside the
+        # trace; source light cannot appear there, structure can
+        sb, sbv = [], []
+        for off in (-(2 * c["half"] + 3), 2 * c["half"] + 3):
+            cs = cutout(fm, i, data, bkg, err, bad, half=c["half"],
+                        col_offset=off)
+            if cs is None:
+                continue
+            cs["sci"] = cs["sci"] - np.where(cs["good"], cs["own"], 0.0)
+            fs, fse, _, _, _ = optimal_1d(dict(cs, own=c["own"]))
+            sb.append(fs)
+            sbv.append(fse ** 2)
+        if sb:
+            out["SIDEBAND"][k] = np.nanmean(sb, axis=0)
+            out["SIDEBAND_ERR"][k] = np.sqrt(np.nanmean(sbv, axis=0)
+                                             / len(sb))
+        if verbose and k % 1000 == 0:
+            print(f"    {k}/{len(idx)}")
+    # summary columns
+    cols = [
+        fits.Column("ID", "J", array=np.asarray(t["id"])[idx]),
+        fits.Column("RA", "D", array=np.asarray(t["ra"])[idx]),
+        fits.Column("DEC", "D", array=np.asarray(t["dec"])[idx]),
+        fits.Column("X", "D", array=np.asarray(t["x"])[idx]),
+        fits.Column("Y", "D", array=np.asarray(t["y"])[idx]),
+        fits.Column("HALF_WIDTH", "J", array=halfw),
+    ]
+    for key, arr in out.items():
+        unit = {"COUNTS": "DN/s/row", "COUNTS_ERR": "DN/s/row",
+                "MODEL": "DN/s/row", "CONTAM": "DN/s/row",
+                "SIDEBAND": "DN/s/row", "SIDEBAND_ERR": "DN/s/row",
+                "WAVE": "Angstrom", "FLAM": "erg/s/cm2/A",
+                "FLAM_ERR": "erg/s/cm2/A", "FLAM_MODEL": "erg/s/cm2/A"}.get(
+            key, "")
+        cols.append(fits.Column(key, f"{nr}E", unit=unit, array=arr))
+    hdu = fits.BinTableHDU.from_columns(cols, name="SPEC1D")
+    hdu.header["CALVER"] = CALIB_VERSION
+    hdu.header["GRISM"] = os.path.basename(p["grism"]["path"])
+    hdu.header["CONTAMF"] = (CONTAM_FRAC, "fractional contam-model error")
+    hdu.header["LAMBLUE"] = (lam_blue, "adopted blue-edge wavelength [A]")
+    hdu.header["COMMENT"] = ("Rows are r' = y - ys - LO(xs,ys) from "
+                             f"{RP_GRID[0]} to {RP_GRID[-1]}; FLAM uses the "
+                             "official grism response x global ratio")
+    fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(
+        os.path.join(outdir, f"spec1d_{name}.fits"), overwrite=True)
+    return fm, out, idx

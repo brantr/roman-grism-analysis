@@ -11,12 +11,18 @@ Steps (run in order; each writes to the output directory):
     model   - forward-model the whole grism image (all sources' first and
               zeroth orders + structured background); fits the zeroth-order
               offsets from a first pass if needed.
+    extract - contamination-subtracted optimal 1D spectra of all sources
+              (spec1d_<name>.fits).
+    lines   - emission-line candidates, confirmed across exposures
+              (line_candidates.fits / .csv).
 
 Example:
     python grism_extract.py detect data/L2 -o outputs
     python grism_extract.py trace  data/L2 -o outputs
     python grism_extract.py calibrate data/L2 -o outputs
     python grism_extract.py model data/L2 -o outputs
+    python grism_extract.py extract data/L2 -o outputs
+    python grism_extract.py lines data/L2 -o outputs
 """
 import argparse
 import json
@@ -136,10 +142,50 @@ def run_model(args):
         fw.run(p, name, outdir=args.outdir, use_zeroth=True)
 
 
+def run_extract(args):
+    from romangrism import extract as ex
+    for p in plan(args.datadir, args.ref):
+        name = tag(p["grism"])
+        t0 = time.time()
+        fm, out, idx = ex.run(p, name, outdir=args.outdir)
+        ok = np.isfinite(out["COUNTS"]).sum(1) > 100
+        print(f"{name}: extracted {ok.sum()} / {len(idx)} sources "
+              f"({time.time() - t0:.0f}s)")
+
+
+def run_lines(args):
+    from romangrism import lines as L
+    ps = plan(args.datadir, args.ref)
+    found = []
+    for p in ps:
+        name = tag(p["grism"])
+        res, A, t = L.search_exposure(p, name, outdir=args.outdir)
+        print(f"{name}: {len(res)} S/N>5 candidates, "
+              f"{sum(L.passes(r) for r in res)} pass all tests")
+        found.append((res, A, t))
+    if len(found) < 2:
+        print("need two exposures to confirm candidates")
+        return
+    C = L.confirm(*found[0], found[1][0], found[1][1])
+    C.meta["NOTE"] = ("S/N>5 in both exposures, |dwave|<25A, not broad, "
+                      "sideband S/N<3 and ratio<0.3, local structure<1.5")
+    C.meta["CALVER"] = CALIB_VERSION
+    C.write(os.path.join(args.outdir, "line_candidates.fits"),
+            overwrite=True)
+    C.write(os.path.join(args.outdir, "line_candidates.csv"),
+            overwrite=True)
+    gal = C[~C["is_star"]] if len(C) else C
+    print(f"confirmed: {len(C)} lines; non-stellar {len(gal)} lines in "
+          f"{len(set(gal['id_a'])) if len(gal) else 0} sources; "
+          f"{sum(1 for v in set(gal['pair_id']) if v) if len(gal) else 0}"
+          f" with a line-pair identification")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawTextHelpFormatter)
-    ap.add_argument("step", choices=["detect", "trace", "calibrate", "model"])
+    ap.add_argument("step", choices=["detect", "trace", "calibrate", "model",
+                                    "extract", "lines"])
     ap.add_argument("datadir")
     ap.add_argument("-o", "--outdir", default="outputs")
     ap.add_argument("--ref", default="F106",
@@ -150,7 +196,8 @@ def main():
                     help="model: refit zeroth-order offsets")
     args = ap.parse_args()
     {"detect": run_detect, "trace": run_trace,
-     "calibrate": run_calibrate, "model": run_model}[args.step](args)
+     "calibrate": run_calibrate, "model": run_model,
+     "extract": run_extract, "lines": run_lines}[args.step](args)
 
 
 if __name__ == "__main__":

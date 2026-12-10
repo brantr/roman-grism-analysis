@@ -255,3 +255,67 @@ Code: `romangrism/forward.py`, plus `trace.fit_zeroth_order`.
    with the adopted wavelength solution and errors (include contamination-model uncertainty).
 2. Trace-to-source association scores, using the model (each source's predicted trace vs residual line features).
 3. Multi-component models for the few bright extended sources; dispersed diffraction spikes for the brightest stars.
+
+## 2026-12-10 — Extraction and emission-line candidates (`extract`, `lines` steps)
+
+Commands: `python grism_extract.py extract data/L2 -o outputs` (~35 s per exposure);
+`python grism_extract.py lines data/L2 -o outputs` (~15 s).
+Code: `romangrism/extract.py`, `romangrism/lines.py`.
+
+### Extraction
+- For each source:
+  - sci = data − background − (forward model of **all other** sources, incl. zeroth orders).
+  - A trace-following cutout on the original pixels (integer column windows, no resampling), half-width
+    from the source size (5–25 px).
+  - Optimal 1D extraction using the source's own model as the cross-dispersion profile at each row.
+  - Variance = err² + (0.10 × subtracted contamination)².
+- Rows are r′ = y − ys − LO(xs, ys), from −20 to 859, so all spectra share the adopted wavelength map.
+- `spec1d_wfi01_g000N.fits` holds one row per source with these arrays (880 elements each):
+  - `WAVE`; `COUNTS`, `COUNTS_ERR` (DN/s/row); `FLAM`, `FLAM_ERR` (erg/s/cm²/Å via the adopted response)
+  - `MODEL` / `FLAM_MODEL` (forward-model prediction)
+  - `CONTAM` (subtracted contamination, same weighting)
+  - `COVERAGE` (fraction of the profile on good pixels)
+  - `SIDEBAND`, `SIDEBAND_ERR`: the same extraction of the full residual in windows beside the trace. Source light
+    can't appear there; unmodelled structure can.
+- All 3537 / 3582 sources extracted.
+
+### Validation (the two exposures are independent)
+- 3010 sources matched between exposures.
+- Normalised differences (g7 − g8)/σ have robust σ = **0.97–1.00** at all brightness and contamination levels (1.13 for
+  the brightest clean sources); 0.4 % are beyond 5σ. So the errors, including the contamination term, are realistic.
+- Integrated fluxes of bright clean sources agree to 0.6 % (scatter 4.4 %).
+- Caveat: both exposures share one pointing, so a contamination-model bias would cancel in this test. An independent
+  check was made: extracted / photometry-predicted flux for faint (unrefined) sources is **flat at 0.83–0.88 for
+  contamination ratios 0–10**, so no contamination-dependent bias is seen. The constant 0.85 means the photometric
+  prediction runs ~15 % high for faint sources (normalisation, not contamination). To be refined (fit faint-source
+  amplitudes, or apply a global factor).
+
+### Emission-line candidates
+- Method:
+  - Gaussian matched filter on (spectrum − running-median continuum), with the line width set by the source's
+    extent along y; S/N > 5.
+  - Rejected if more significant with a 4× wider kernel (broad structure).
+  - Rejected if the sideband shows a feature (S/N > 3, or > 30 % of the line amplitude).
+  - Rejected if the local residual-structure map (robust |residual/err| in a 31-px box) is > 1.5 — this catches the
+    dispersed diffraction spikes of the bright stars.
+  - Must be confirmed in both exposures within 25 Å.
+- Funnel: ≈ 2400 → ≈ 310 per exposure → **124 confirmed lines; 112 in 105 non-stellar sources**, spread across the field.
+  The g7 − g8 wavelength difference is 5 ± 9 Å (< 1 px).
+- **Line-pair identifications** (4 sources):
+  - **Hα + [OIII] at z = 1.3266** (id 1276 at (3308, 1629); both lines narrow and clean in both exposures). Its observed
+    wavelength ratio matches the rest ratio to +0.09 % ± 0.04 %. That is consistent with the adopted wavelength map and
+    disfavours the 1.5 %-larger dispersion implied by the edge table. One object can't separate dispersion from zero
+    point, though.
+  - [OIII] + Hβ at z = 1.145 and 1.753, and Hα + [SII] at z = 1.100. These are close pairs and weaker identifications.
+- Most candidates are single lines (Hα / [OIII] / … ambiguity; for the redshift step).
+- **Caveat:** a few candidates near the right edge at high y (x > 3700, y > 2800) show a repeating sharp-plus-broad bump
+  pattern, probably unmodelled spike structure that the tests don't fully catch. Candidates need visual vetting (GUI).
+- Outputs: `line_candidates.fits` / `.csv` (both exposures' IDs, RA/Dec, wavelength, S/N in each exposure,
+  diagnostics, z if Hα / z if [OIII], pair ID); `line_candidates_g0007.png`.
+
+### Next steps
+1. `grism_redshift.py`: templates + lines fitted together with the four-band photometry; full P(z); combine both
+   exposures; resolve single-line ambiguity using continuum, colours and the Lyman/Balmer breaks.
+2. Visual-inspection GUI (PyQt + pyqtgraph) over these outputs.
+3. Model refinements: faint-source amplitude normalisation; dispersed diffraction spikes; multi-component models for
+   bright extended sources.
