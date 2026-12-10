@@ -5,10 +5,14 @@ Steps (run in order; each writes to the output directory):
     detect  - detect sources in the reference direct image (default F106),
               build a segmentation map and forced multiband photometry.
     trace   - fit an empirical trace model from bright isolated stars.
+    calibrate - check the wavelength zero point with stellar SED features
+              and measure the grism sensitivity against the official curve,
+              using template fits to the multiband photometry.
 
 Example:
     python grism_extract.py detect data/L2 -o outputs
     python grism_extract.py trace  data/L2 -o outputs
+    python grism_extract.py calibrate data/L2 -o outputs
 """
 import argparse
 import json
@@ -93,10 +97,21 @@ def run_trace(args):
         print(f"{name}: trace model written")
 
 
+def run_calibrate(args):
+    from romangrism import calibrate as cal
+    for p in plan(args.datadir, args.ref):
+        name = tag(p["grism"])
+        r = cal.run(p, name, outdir=args.outdir)
+        zs = r["zero_point_scans"]
+        print(f"{name}: {r['n_stars']} stars; "
+              + "; ".join(f"{k}: {v['best_A']:.0f} A" for k, v in zs.items())
+              + f"; throughput ratio {r['median_throughput_ratio_1p2_1p8um']:.3f}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawTextHelpFormatter)
-    ap.add_argument("step", choices=["detect", "trace"])
+    ap.add_argument("step", choices=["detect", "trace", "calibrate"])
     ap.add_argument("datadir")
     ap.add_argument("-o", "--outdir", default="outputs")
     ap.add_argument("--ref", default="F106",
@@ -104,7 +119,8 @@ def main():
     ap.add_argument("--nsigma", type=float, default=2.5)
     ap.add_argument("--npixels", type=int, default=7)
     args = ap.parse_args()
-    {"detect": run_detect, "trace": run_trace}[args.step](args)
+    {"detect": run_detect, "trace": run_trace,
+     "calibrate": run_calibrate}[args.step](args)
 
 
 if __name__ == "__main__":

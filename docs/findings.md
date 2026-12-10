@@ -112,3 +112,72 @@ Fitted per exposure with clipped polynomials. Grism 7 and grism 8 agree to withi
 - `tracestars_wfi01_g000N.fits`: per-star measurements
 - `traceprofs_wfi01_g000N.npz`: stacked profiles for the wavelength sample
 - `trace_wfi01_g000N.png`: diagnostic plots
+
+(The trace step's quick edge-based wavelength estimate now uses the official per-SCA edge wavelengths;
+the calibrated solution is from the `calibrate` step below.)
+
+## 2026-12-10 — Wavelength and sensitivity calibration from multiband photometry (`calibrate` step)
+
+Command: `python grism_extract.py calibrate data/L2 -o outputs` (~15 s per exposure).
+Calibration version: **`empirical-v0.2`**.
+Code: `romangrism/sensitivity.py`, `romangrism/calibrate.py`, `romangrism/refdata.py`.
+
+### Reference data added (`romangrism/refdata/`, sources noted in each file)
+- WFI01 effective areas (v8, 2024-03-01): F106, F146, F158, F213, grism 1st and 0th order.
+  From github.com/RomanSpaceTelescope/roman-technical-information.
+- Per-SCA grism edge wavelengths (coating witness) and the field-centre grism dispersion table (TVAC2), from the same repo.
+- BT-Settl low-resolution dwarf models (logg 4–5.5, Teff ≤ 12000 K, −2 ≤ logZ ≤ 0), from github.com/mfouesneau/pystellibs.
+
+### Photometric consistency
+- The direct-image L2 files carry `photometry.conversion_megajanskys` (≈ 6 % uncertainty); the grism files do not.
+  Combined with the official effective areas, the conversions imply a gain of **1.70–1.74 e⁻/DN in all four filters**
+  (spread ~1 %). So the image calibration and the official throughputs are consistent, and gain = 1.72 is adopted.
+- BT-Settl templates fit the four-band photometry of 73 unsaturated stars well. The per-band zero-point corrections from the
+  stellar locus are < 1 %.
+- More than half the stars are M dwarfs (Teff < 3600 K), which is typical at high latitude.
+- The official curves predict a **zeroth order at only 0.4 %** of the first-order throughput, which explains why it isn't
+  seen.
+
+### Wavelength calibration
+- The two official sources disagree on the grism edges by ~1 %. The SCA01 edge table gives 0.99682 / 1.92314 µm; the v8
+  effective-area curve's 50 % points are 1.008 / 1.908 µm. With the measured edge separation of 836–842 px, these imply
+  dispersions 1.5 % either side of the official 1.085 nm/px. **The edges alone can't fix the scale.**
+- Instead, stars were fitted using only rows ≥ 60 px inside the edges. The model is template × official grism area ×
+  wavelength map, with a smooth quadratic throughput correction and a free scale per star.
+  - The 2D χ²(λ_edge, dispersion) surface has a long degenerate valley: the stars pin the wavelength near mid-trace but
+    not the scale, and there are several local minima.
+  - At fixed official dispersion, the **M dwarfs (strong broad H₂O bands) give the blue edge at 0.9975 µm (grism 7) and
+    0.9900 (+0.0025/−0.0125) µm (grism 8)**, consistent with the official edge table (0.99682 µm) to ≲ 0.5 %.
+  - K/G stars have no strong features, and they push the zero point to the edge of the scan (≤ 0.95 µm), because a stretch
+    in wavelength trades against the sensitivity shape. **They are not used for the zero point.** The "all stars" result
+    is pulled off by them.
+  - With the blue edge fixed, the M dwarfs constrain the dispersion only weakly (10.4–10.8 Å/px, degenerate with the smooth
+    correction).
+- **Adopted mapping:** the blue edge is at the measured edge row LO(xs, ys), at λ = 0.99682 µm (edge table, confirmed by the
+  M dwarfs). λ(r′) is then obtained by integrating the official dispersion table (1.08–1.09 nm/px).
+  - This predicts the red edge at 1.905–1.911 µm at the measured trace length, which matches the v8 effective-area red edge
+    (1.908) but not the edge table's 1.923.
+  - Example fits (M dwarfs, 3000–3300 K) reproduce the water-band shape and the red cutoff well (`calib_*.png`).
+- **Systematic error budget:** the zero point is good to ≈ ±40 Å (0.4 %); the dispersion to ±1.5 %. At the red end that is
+  ≲ ±15 nm, i.e. Δz/(1+z) ≲ 0.8 %. To be tightened with emission-line galaxies (several lines per object) and the official
+  reference files.
+
+### Sensitivity (measured / official 1st-order response; ±5 px extraction aperture)
+- Inverse-variance-weighted and clipped over 28 stars per exposure (`outputs/sensitivity_wfi01_g000N.fits`):
+  - **0.95 ± 0.03 from 1.15 to 1.88 µm**, with no significant structure; both exposures agree.
+  - The ratio falls to ≈ 0.8 at 1.0–1.1 µm. However, the 8 stars brightest at the blue end show a blue/mid ratio of
+    0.96–0.98, so most of the apparent blue deficit comes from faint stars, where local background errors dominate.
+    The blue end is therefore uncertain at the 0.8–0.97 level until the background is modelled properly (forward model).
+- So for continuum work, the official grism curve × ~0.95 (with this aperture) is a good first sensitivity model. The
+  absolute scale is tied to the imaging photometry through the L2 conversions.
+
+### Outputs (not committed)
+`calib_wfi01_g000N.json` (gains, offsets, zero-point scans, adopted solution), `sensitivity_wfi01_g000N.fits`,
+`calib_wfi01_g000N.png`, `wavecal_chi2_scan.png` (2D χ² surfaces from the exploration).
+
+### Next steps
+1. Forward-model the full grism image: every source's trace, using the segmentation-map morphology, the trace model, the
+   adopted wavelength map, and a template SED fitted to its four-band photometry. Include a proper structured background.
+   This fixes the faint-source background bias and gives contamination estimates.
+2. Find bright emission-line galaxies (multiple lines) to test the dispersion directly.
+3. Matching and extraction (`grism_extract.py` steps that remain), then `grism_redshift.py`.

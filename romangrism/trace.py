@@ -405,7 +405,10 @@ def fit_from_files(p, catfile, outdir="outputs", name="trace",
     blue_end = "low_y" if wl["disp"] > 0 else "high_y"
     # primary wavelength solution: sharp bandpass edges at the nominal
     # grism limits (linear dispersion between them)
-    lam_b, lam_r = GRISM_RANGE if blue_end == "low_y" else GRISM_RANGE[::-1]
+    from .refdata import GRISM_EDGES_NM
+    edges_um = tuple(v / 1000.0 for v in GRISM_EDGES_NM.get(
+        p.get("detector", "WFI01"), (1000.0, 1930.0)))
+    lam_b, lam_r = edges_um if blue_end == "low_y" else edges_um[::-1]
     disp_edges = (lam_r - lam_b) / (hi_med - lo_med)
     lam0_edges = lam_b - disp_edges * lo_med
     # predicted lambda from the edge solution on the colour-regression rows
@@ -423,7 +426,8 @@ def fit_from_files(p, catfile, outdir="outputs", name="trace",
                models=models,
                median_edges=dict(lo=lo_med, hi=hi_med),
                wavelength=dict(
-                   method="bandpass edges at nominal grism limits",
+                   method="bandpass edges at official per-SCA edge "
+                          "wavelengths (quick estimate; see calibrate step)",
                    lam0_um=float(lam0_edges),
                    disp_um_per_pix=float(disp_edges),
                    blue_end=blue_end,
