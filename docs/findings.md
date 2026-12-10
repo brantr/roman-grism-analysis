@@ -45,3 +45,70 @@ Script: `scripts/inspect_metadata.py data/L2 --csv outputs/metadata_summary.csv`
   Mask it or model it separately.
 - The brightest F106 stars are saturated and show diffraction spikes. They are poor choices for trace calibration;
   use moderately bright, isolated, unsaturated stars instead.
+
+## 2026-12-10 — Source detection and empirical trace model (plan steps 3–4)
+
+Commands:
+```
+python grism_extract.py detect data/L2 -o outputs   # ~40 s per grism exposure
+python grism_extract.py trace  data/L2 -o outputs
+```
+Code is in `romangrism/` (`io.py`, `detect.py`, `trace.py`). Every result carries `CALIB_VERSION = "empirical-v0.1"`.
+
+### Exposure pairing
+Each grism exposure is matched to the direct exposure in every filter with the closest WCS centre:
+grism 7 ↔ direct exposure 11, grism 8 ↔ direct exposure 12 (offsets ≤ 0.25 px). No resampling is needed.
+
+### Detection (F106 reference)
+- photutils: two-pass Background2D (64-px boxes, sources masked on the second pass), 2.5σ, 7 px minimum, deblending.
+- 3537 sources (grism 7 pairing) and 3582 (grism 8 pairing).
+- Forced photometry in F146/F158/F213 uses the same segmentation (segment and r = 2, 4 px aperture fluxes, DN/s),
+  and counts saturated pixels in each band.
+- Outputs: `outputs/sources_wfi01_g000N.fits` and `outputs/segm_wfi01_g000N.fits`.
+- The stellar sequence is clean: concentration (r2/r4 aperture flux) ≈ 0.875. In F106−F158 vs F158−F213 the stars form a
+  tight sequence separate from the galaxies. This is a high-latitude field, so only about 80 point sources have their whole
+  trace on the detector.
+
+### Trace geometry (u = (x − 2044)/2044, v = (y − 2044)/2044; source at (xs, ys) in the direct image)
+Fitted per exposure with clipped polynomials. Grism 7 and grism 8 agree to within the errors.
+
+| Quantity | Model (grism 7) | Scatter |
+|---|---|---|
+| trace x offset DX | −30.67 − 34.32u − 0.19v + … (quadratic) | 0.04 px |
+| tilt dx/dy | −0.0060 + 0.0004v − 0.0060u | < 0.001 |
+| blue edge row offset LO | −533.7 − 29.2u − 1.5v | 0.2–0.35 px |
+| trace length (blue → red edge) | ≈ 836–841 px | 3 px (g8), 18 px (g7, two outliers) |
+
+- DX runs from about +4 px at x = 0 to about −65 px at x = 4088. Together with the x-dependence of LO, this means the grism
+  frame is rotated and scaled slightly relative to the direct-image WCS (as expected, since tweakreg was skipped and the
+  grism optics are anamorphic).
+- Both trace ends are **sharp throughput cutoffs**. The edges are measured at the strongest gradient and refined to the
+  half-height crossing. The old "50 % of peak" red edge (+145) tracked the stars' falling continua, not the bandpass edge.
+- Only first-order light is used. No zeroth order has been found yet.
+- Star samples: about 15 bright stars for geometry (saturated direct-image stars allowed, because their dispersed traces are
+  not saturated). For each star, the flux of other sources along the same columns must be < 30 % of its own.
+
+### Wavelength solution
+- **Blue end = low y.** The sign comes from the colour regression below, and is consistent between the exposures.
+- **Primary solution:** the bandpass edges are placed at the nominal grism limits, 1.00 and 1.93 µm (Roman WFI reference
+  information), with a linear dispersion between them:
+  `λ(y) = 1.00 µm + D · (y − ys − LO(xs, ys))`, where **D = 11.18 Å/px (g7) and 11.05 Å/px (g8)**.
+  Nominal is ≈ 10.8 Å/px (R = 461 λ/µm per 2 px).
+  The zero-point uncertainty is set by how well the true edge wavelengths are known: a few nm, i.e. a few pixels.
+- **Independent check from the filters:** for stars approximated as power laws, a per-row regression of
+  ln(grism counts / F106) against the F158/F106 colour measures ln(λ/λ_F106) at each row, with no dependence on the grism
+  sensitivity (F106 = 1.060 µm, F158 = 1.577 µm centres). Results:
+  - It confirms the blue end is at low y.
+  - Dispersion = 15.4 ± 2.6 (g7) and 7.5 ± 2.3 (g8) Å/px, mean ≈ 11 ± 2. This agrees with the edges, but the precision
+    is poor: only 16 usable unsaturated stars, with a narrow range of colours.
+  - Its zero point is about 0.2 µm redder than the edge solution. That is most likely a systematic from treating stellar
+    SEDs as power laws (real near-IR stellar SEDs are curved), so this method is **not** used as an anchor.
+- **Next improvement:** fit each star's F106/F146/F158/F213 photometry with real stellar templates (e.g. Pickles or
+  PHOENIX), then fit the sensitivity curve and the wavelength zero point together against the grism traces. Later, check
+  against bright emission-line galaxies and the official reference files.
+
+### Outputs (not committed; in `outputs/`)
+- `trace_wfi01_g000N.json`: model coefficients, edges, wavelength solution and colour check
+- `tracestars_wfi01_g000N.fits`: per-star measurements
+- `traceprofs_wfi01_g000N.npz`: stacked profiles for the wavelength sample
+- `trace_wfi01_g000N.png`: diagnostic plots

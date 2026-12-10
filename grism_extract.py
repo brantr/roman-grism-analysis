@@ -1,0 +1,111 @@
+#!/usr/bin/env python
+"""Roman grism extraction pipeline driver.
+
+Steps (run in order; each writes to the output directory):
+    detect  - detect sources in the reference direct image (default F106),
+              build a segmentation map and forced multiband photometry.
+    trace   - fit an empirical trace model from bright isolated stars.
+
+Example:
+    python grism_extract.py detect data/L2 -o outputs
+    python grism_extract.py trace  data/L2 -o outputs
+"""
+import argparse
+import json
+import os
+import time
+
+import numpy as np
+from astropy.io import fits
+
+from romangrism import CALIB_VERSION
+from romangrism import io as rio
+
+
+def plan(datadir, ref_filter="F106"):
+    """For each grism exposure, pick the best-matched direct exposure in
+    every filter (smallest WCS offset)."""
+    metas = rio.find_cal_files(datadir)
+    out = []
+    for s in rio.pair_exposures(metas):
+        for g in s["grism"]:
+            direct = {}
+            for el, lst in s["direct"].items():
+                d, dx, dy = rio.match_direct(g, lst)
+                direct[el] = dict(path=d["path"], exposure=d["exposure"],
+                                  dx=dx, dy=dy)
+            out.append(dict(grism=g, direct=direct, ref=ref_filter,
+                            roll=s["roll"], detector=s["detector"]))
+    return out
+
+
+def tag(g):
+    return f"{g['detector'].lower()}_g{g['exposure']:04d}"
+
+
+def run_detect(args):
+    from romangrism import detect as det
+    os.makedirs(args.outdir, exist_ok=True)
+    for p in plan(args.datadir, args.ref):
+        g = p["grism"]
+        name = tag(g)
+        t0 = time.time()
+        ref = rio.load(p["direct"][p["ref"]]["path"])
+        segm, sub, rms, conv = det.detect(ref, nsigma=args.nsigma,
+                                          npixels=args.npixels)
+        others = {}
+        for el, d in p["direct"].items():
+            if el == p["ref"]:
+                continue
+            img = rio.load(d["path"])
+            bkg, orms = det.background(img, mask=segm.make_source_mask(
+                size=11))
+            others[el] = (img, np.nan_to_num(img.data - bkg), orms)
+        t = det.catalog(ref, segm, sub, rms, conv, others=others)
+        t.meta["GRISM"] = os.path.basename(g["path"])
+        t.meta["REFIMG"] = os.path.basename(ref.path)
+        t.meta["CALVER"] = CALIB_VERSION
+        for el, d in p["direct"].items():
+            t.meta[f"IMG_{el}"] = os.path.basename(d["path"])
+            t.meta[f"DX_{el}"] = round(d["dx"], 3)
+            t.meta[f"DY_{el}"] = round(d["dy"], 3)
+        t.write(os.path.join(args.outdir, f"sources_{name}.fits"),
+                overwrite=True)
+        hdr = fits.Header()
+        hdr["REFIMG"] = os.path.basename(ref.path)
+        fits.writeto(os.path.join(args.outdir, f"segm_{name}.fits"),
+                     segm.data.astype(np.int32), hdr, overwrite=True)
+        print(f"{name}: {len(t)} sources from {os.path.basename(ref.path)} "
+              f"({time.time() - t0:.0f}s)")
+
+
+def run_trace(args):
+    from romangrism import trace as tr
+    os.makedirs(args.outdir, exist_ok=True)
+    for p in plan(args.datadir, args.ref):
+        name = tag(p["grism"])
+        res = tr.fit_from_files(p, os.path.join(args.outdir,
+                                                f"sources_{name}.fits"),
+                                outdir=args.outdir, name=name)
+        with open(os.path.join(args.outdir, f"trace_{name}.json"),
+                  "w") as fh:
+            json.dump(res, fh, indent=1)
+        print(f"{name}: trace model written")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawTextHelpFormatter)
+    ap.add_argument("step", choices=["detect", "trace"])
+    ap.add_argument("datadir")
+    ap.add_argument("-o", "--outdir", default="outputs")
+    ap.add_argument("--ref", default="F106",
+                    help="reference direct-image filter for detection")
+    ap.add_argument("--nsigma", type=float, default=2.5)
+    ap.add_argument("--npixels", type=int, default=7)
+    args = ap.parse_args()
+    {"detect": run_detect, "trace": run_trace}[args.step](args)
+
+
+if __name__ == "__main__":
+    main()
