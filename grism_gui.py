@@ -2,19 +2,21 @@
 """Visual inspection GUI for Roman grism sources and spectra.
 
     python grism_gui.py data/L2 -o outputs [--subset lines] [--start ID]
+                        [--theme dark|light]
 
 Run after the pipeline steps (detect, trace, calibrate, model, extract,
 lines). Spectra are shown in REST wavelength using the current redshift
-(from the line identifications; change it with the controls below).
+(from the line identifications; change it with the controls).
 
 Panels
   overview   F106 image of the detector; click to select the nearest source
+             (line sources marked; colour = verdict)
   direct     F106 cutout with the segmentation outline
   2D         for each exposure: data - background, contamination model,
              and cleaned (data - background - other sources), on the same
              rest-wavelength axis as the 1D plot
   1D         both exposures, +-1 sigma band, forward-model continuum,
-             subtracted contamination, line markers
+             subtracted contamination, line markers coloured by family
 
 Keys
   Right / n   next source            Left / p    previous source
@@ -23,7 +25,7 @@ Keys
               h = H-alpha, o = [OIII]5007, 2 = [OII], l = Ly-alpha,
               e = H-beta, s = [SIII]9531
   r           toggle rest / observed wavelength
-  1 / 3 / 5   1D smoothing (boxcar rows)    d   toggle 2D display smoothing
+  1 / 3 / 5   1D smoothing (boxcar rows)     d   toggle 2D display smoothing
   Ctrl+S      save verdicts (also saved on every verdict)
 Verdicts are written to <outdir>/inspection.fits and inspection.csv.
 """
@@ -38,12 +40,130 @@ os.environ.setdefault("PYQTGRAPH_QT_LIB", "PyQt6")
 import pyqtgraph as pg                                    # noqa: E402
 from PyQt6 import QtCore, QtGui, QtWidgets                # noqa: E402
 
-pg.setConfigOptions(imageAxisOrder="row-major", antialias=True,
-                    background="w", foreground="k")
-
 KEY_LINES = {"h": "Ha", "o": "[OIII]", "2": "[OII]", "l": "Lya",
              "e": "Hb", "s": "[SIII]9531"}
-EXP_COLORS = [(0, 0, 0), (30, 90, 220)]
+FONT_STACK = ["Inter", "Helvetica Neue", "Segoe UI", "Roboto", "SF Pro Text",
+              "Fira Sans", "DejaVu Sans", "Arial"]
+
+# ---------------------------------------------------------------- themes
+THEMES = {
+    "dark": dict(
+        bg="#14171f", panel="#1b202b", panel2="#232938", border="#2f3747",
+        text="#dde3ee", muted="#8a94a8", accent="#4fb3bf", accent2="#e0af68",
+        grid=(255, 255, 255, 18), zero="#3a4357",
+        exp=["#eef2f8", "#5ea8ff"], band=(238, 242, 248, 38),
+        model="#ffb86c", contam="#7d879b", pick="#ffd166",
+        good="#3fb27f", maybe="#e0a43a", bad="#e05561", unvetted="#4fb3bf",
+        cmap_img="inferno", cmap_2d="inferno", cmap_contam="cividis",
+        label_fill=(20, 23, 31, 200)),
+    "light": dict(
+        bg="#eef1f5", panel="#ffffff", panel2="#f6f8fb", border="#d5dbe5",
+        text="#1d2330", muted="#5d6779", accent="#1f8a9a", accent2="#b7791f",
+        grid=(0, 0, 0, 20), zero="#c4cbd6",
+        exp=["#1d2330", "#2f6fdb"], band=(29, 35, 48, 32),
+        model="#e8590c", contam="#8a94a8", pick="#d9480f",
+        good="#2f9e65", maybe="#c98a1a", bad="#d13c4b", unvetted="#1f8a9a",
+        cmap_img="CET-L1", cmap_2d="CET-L1", cmap_contam="CET-L12",
+        label_fill=(255, 255, 255, 210)),
+}
+
+# line families -> colour (same in both themes; chosen to read on either)
+LINE_FAMILY = {
+    "Ha": "#ff5c8a", "Hb": "#ff5c8a", "Hg": "#ff5c8a",
+    "[OIII]": "#3ddc84", "[OIII]4959": "#3ddc84",
+    "[OII]": "#b388ff", "[NeIII]": "#b388ff",
+    "[NII]": "#f4c542", "[SII]": "#f4c542",
+    "[SIII]9069": "#ff9f43", "[SIII]9531": "#ff9f43",
+    "Pab": "#e17055", "Pag": "#e17055", "Paa": "#e17055",
+    "HeI10830": "#4dd0e1", "HeI5877": "#4dd0e1",
+    "Lya": "#7aa2f7", "CIV": "#7aa2f7", "MgII": "#7aa2f7",
+}
+LINE_PRETTY = {"Ha": "Hα", "Hb": "Hβ", "Hg": "Hγ", "Lya": "Lyα",
+               "Pab": "Paβ", "Pag": "Paγ", "Paa": "Paα",
+               "[OIII]": "[OIII]5007", "[OIII]4959": "4959",
+               "[SIII]9069": "[SIII]9069", "[SIII]9531": "[SIII]9531",
+               "HeI10830": "HeI", "HeI5877": "HeI", "[NII]": "[NII]"}
+
+
+# markers drawn without a label (they sit on top of a stronger line's label)
+NO_LABEL = {"[NII]"}
+
+
+def pretty(name):
+    if "+" in name:
+        return " + ".join(pretty(n) for n in name.split("+"))
+    return LINE_PRETTY.get(name, name)
+
+
+def pick_font(size=10, weight=None):
+    fams = set(QtGui.QFontDatabase.families())
+    fam = next((f for f in FONT_STACK if f in fams), None)
+    f = QtGui.QFont(fam) if fam else QtGui.QFont()
+    f.setPointSizeF(size)
+    if weight is not None:
+        f.setWeight(weight)
+    f.setStyleHint(QtGui.QFont.StyleHint.SansSerif)
+    return f
+
+
+def stylesheet(T, family):
+    return f"""
+    * {{ font-family: "{family}"; }}
+    QMainWindow, QWidget {{ background: {T['bg']}; color: {T['text']};
+        font-size: 10pt; }}
+    QFrame#card {{ background: {T['panel']}; border: 1px solid {T['border']};
+        border-radius: 10px; }}
+    QLabel#title {{ font-size: 15pt; font-weight: 600; color: {T['text']}; }}
+    QLabel#subtitle {{ color: {T['muted']}; font-size: 9.5pt; }}
+    QLabel#section {{ color: {T['muted']}; font-size: 8.5pt;
+        font-weight: 600; letter-spacing: 1px; }}
+    QTableWidget {{ background: {T['panel']}; alternate-background-color:
+        {T['panel2']}; gridline-color: transparent; border: none;
+        selection-background-color: {T['accent']};
+        selection-color: {T['bg']}; font-size: 9.5pt; }}
+    QHeaderView::section {{ background: {T['panel2']}; color: {T['muted']};
+        border: none; border-bottom: 1px solid {T['border']};
+        padding: 5px 6px; font-weight: 600; font-size: 8.5pt; }}
+    QComboBox, QLineEdit, QDoubleSpinBox {{ background: {T['panel2']};
+        border: 1px solid {T['border']}; border-radius: 6px;
+        padding: 4px 8px; color: {T['text']}; }}
+    QComboBox:focus, QLineEdit:focus, QDoubleSpinBox:focus {{
+        border: 1px solid {T['accent']}; }}
+    QComboBox QAbstractItemView {{ background: {T['panel']};
+        selection-background-color: {T['accent']}; }}
+    QPushButton {{ background: {T['panel2']}; border: 1px solid
+        {T['border']}; border-radius: 7px; padding: 6px 12px;
+        color: {T['text']}; font-weight: 500; }}
+    QPushButton:hover {{ border-color: {T['accent']}; }}
+    QPushButton:checked {{ background: {T['accent']}; color: {T['bg']};
+        border-color: {T['accent']}; }}
+    QPushButton#good {{ background: {T['good']}; color: white;
+        border: none; font-weight: 600; }}
+    QPushButton#maybe {{ background: {T['maybe']}; color: white;
+        border: none; font-weight: 600; }}
+    QPushButton#bad {{ background: {T['bad']}; color: white;
+        border: none; font-weight: 600; }}
+    QPushButton#good:hover, QPushButton#maybe:hover, QPushButton#bad:hover
+        {{ border: 2px solid {T['text']}; }}
+    QProgressBar {{ background: {T['panel2']}; border: none;
+        border-radius: 4px; height: 8px; text-align: center;
+        color: transparent; }}
+    QProgressBar::chunk {{ background: {T['good']}; border-radius: 4px; }}
+    QStatusBar {{ background: {T['panel']}; color: {T['muted']};
+        border-top: 1px solid {T['border']}; }}
+    QSplitter::handle {{ background: {T['bg']}; }}
+    QScrollBar:vertical {{ background: {T['panel']}; width: 10px; }}
+    QScrollBar::handle:vertical {{ background: {T['border']};
+        border-radius: 5px; min-height: 30px; }}
+    QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
+    QToolTip {{ background: {T['panel2']}; color: {T['text']};
+        border: 1px solid {T['border']}; }}
+    """
+
+
+def badge(text, color, fg="white"):
+    return (f'<span style="background-color:{color}; color:{fg};">'
+            f'&nbsp;{text}&nbsp;</span>')
 
 
 # ------------------------------------------------------------------ data
@@ -141,18 +261,47 @@ class Session:
 
 
 # ------------------------------------------------------------------ GUI
+def card(widget_or_layout, title=None):
+    """Wrap a widget/layout in a rounded panel with an optional caption."""
+    fr = QtWidgets.QFrame()
+    fr.setObjectName("card")
+    v = QtWidgets.QVBoxLayout(fr)
+    v.setContentsMargins(10, 8, 10, 10)
+    v.setSpacing(6)
+    if title:
+        lab = QtWidgets.QLabel(title.upper())
+        lab.setObjectName("section")
+        v.addWidget(lab)
+    if isinstance(widget_or_layout, QtWidgets.QLayout):
+        v.addLayout(widget_or_layout)
+    else:
+        v.addWidget(widget_or_layout)
+    return fr
+
+
 class Inspector(QtWidgets.QMainWindow):
-    def __init__(self, S, subset="lines", start=None):
+    HELP = ("←/→ navigate · g/m/b verdict · click a feature then "
+            "h/o/2/l/e/s to identify it · r rest/observed · 1/3/5 smooth · "
+            "d 2D smoothing · Ctrl+S save")
+
+    def __init__(self, S, subset="lines", start=None, theme="dark"):
         super().__init__()
         from romangrism import zguess as zg
         self.zg = zg
         self.S = S
+        self.T = THEMES[theme]
         self.rest = True
         self.smooth = 1
+        self.smooth2d = True
         self.z = 0.0
         self.picked_obs = None
-        self.smooth2d = True
-        self.setWindowTitle("Roman grism inspector")
+        self.line_id = ""
+        self.font = pick_font(10)
+        self.setWindowTitle("Roman Grism Inspector")
+        T = self.T
+        pg.setConfigOptions(imageAxisOrder="row-major", antialias=True,
+                            background=T["panel"], foreground=T["muted"])
+        self.setStyleSheet(stylesheet(T, self.font.family()))
         self._build()
         self.set_subset(subset)
         if start is not None:
@@ -162,141 +311,237 @@ class Inspector(QtWidgets.QMainWindow):
                 return
         self.goto(0)
 
+    # ---------------------------------------------------------- styling
+    def _style_plot(self, p, left=None, bottom=None, show_bottom=True):
+        T = self.T
+        tick = pick_font(8)
+        for name in ("left", "bottom", "top", "right"):
+            ax = p.getAxis(name)
+            ax.setPen(pg.mkPen(T["border"]))
+            ax.setTextPen(pg.mkPen(T["muted"]))
+            ax.setStyle(tickFont=tick, tickLength=-4)
+        lab = {"color": T["muted"], "font-size": "9pt",
+               "font-family": self.font.family()}
+        if left:
+            p.setLabel("left", left, **lab)
+        if bottom:
+            p.setLabel("bottom", bottom, **lab)
+        if not show_bottom:
+            p.hideAxis("bottom")
+        p.getViewBox().setBackgroundColor(T["panel"])
+
+    def _cmap(self, name):
+        try:
+            return pg.colormap.get(name)
+        except Exception:
+            return pg.colormap.get("viridis")
+
     # ---------------------------------------------------------- layout
     def _build(self):
+        T = self.T
         cw = QtWidgets.QWidget()
         self.setCentralWidget(cw)
-        hl = QtWidgets.QHBoxLayout(cw)
-        # left: list + filter
-        left = QtWidgets.QVBoxLayout()
+        outer = QtWidgets.QVBoxLayout(cw)
+        outer.setContentsMargins(12, 10, 12, 6)
+        outer.setSpacing(8)
+
+        # header
+        hdr = QtWidgets.QHBoxLayout()
+        title = QtWidgets.QLabel("Roman Grism Inspector")
+        title.setObjectName("title")
+        hdr.addWidget(title)
+        sub = QtWidgets.QLabel(
+            f"{' · '.join(self.S.names)} &nbsp;·&nbsp; calibration "
+            f"{self.S.calver}")
+        sub.setObjectName("subtitle")
+        sub.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        hdr.addWidget(sub)
+        hdr.addStretch(1)
+        self.prog_lab = QtWidgets.QLabel()
+        self.prog_lab.setObjectName("subtitle")
+        hdr.addWidget(self.prog_lab)
+        self.prog = QtWidgets.QProgressBar()
+        self.prog.setFixedWidth(180)
+        self.prog.setFixedHeight(8)
+        hdr.addWidget(self.prog)
+        outer.addLayout(hdr)
+
+        split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        outer.addWidget(split, 1)
+
+        # left: subset + table
+        lw = QtWidgets.QVBoxLayout()
         self.subset_box = QtWidgets.QComboBox()
-        self.subset_box.addItems(["lines", "galaxies", "stars", "all",
-                                  "unvetted lines"])
+        self.subset_box.addItems(["lines", "unvetted lines", "galaxies",
+                                  "stars", "all"])
         self.subset_box.currentTextChanged.connect(self.set_subset)
-        left.addWidget(self.subset_box)
+        lw.addWidget(self.subset_box)
         self.table = QtWidgets.QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(
             ["ID", "F106", "z", "line", "S/N", "verdict"])
         self.table.setSelectionBehavior(
             QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(
+            QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(
             QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
         self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(24)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setHorizontalScrollBarPolicy(
+            QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.table.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
         self.table.cellClicked.connect(lambda r, c: self.goto(r))
-        self.table.setMinimumWidth(330)
-        left.addWidget(self.table)
-        hl.addLayout(left, 0)
+        lw.addWidget(self.table)
+        left = card(lw, "Sources")
+        left.setMinimumWidth(410)
+        left.setMaximumWidth(520)
+        split.addWidget(left)
 
-        right = QtWidgets.QVBoxLayout()
-        hl.addLayout(right, 1)
-        # top row: overview, direct cutout, info
+        right = QtWidgets.QWidget()
+        rv = QtWidgets.QVBoxLayout(right)
+        rv.setContentsMargins(0, 0, 0, 0)
+        rv.setSpacing(8)
+        split.addWidget(right)
+        split.setStretchFactor(1, 1)
+
+        # top row: overview | direct | info card
         top = QtWidgets.QHBoxLayout()
-        right.addLayout(top, 0)
+        top.setSpacing(8)
+        rv.addLayout(top, 0)
+
         self.ov = pg.PlotWidget()
         self.ov.setAspectLocked(True)
-        self.ov.setFixedSize(300, 300)
+        self.ov.setFixedSize(270, 270)
         self.ov.hideAxis("left")
         self.ov.hideAxis("bottom")
+        self.ov.setMenuEnabled(False)
         b = 4
         img = self.S.direct
         n = img.shape[0] // b * b
         small = img[:n, :n].reshape(n // b, b, n // b, b).mean((1, 3))
         self.ov_img = pg.ImageItem(np.arcsinh(np.clip(small, 0, None) / 0.05))
         self.ov_img.setRect(QtCore.QRectF(0, 0, n, n))
-        self.ov.addItem(self.ov_img)
-        lo, hi = np.percentile(self.ov_img.image, [30, 99.7])
+        self.ov_img.setColorMap(self._cmap(T["cmap_img"]))
+        lo, hi = np.percentile(self.ov_img.image, [35, 99.8])
         self.ov_img.setLevels([lo, hi])
-        self.ov_img.setLookupTable(self._gray_r())
-        self.ov_marks = pg.ScatterPlotItem(size=5, pen=pg.mkPen("g"),
-                                           brush=None)
+        self.ov.addItem(self.ov_img)
+        self.ov_marks = pg.ScatterPlotItem(size=7)
         self.ov.addItem(self.ov_marks)
-        self.ov_sel = pg.ScatterPlotItem(size=16, pen=pg.mkPen("r", width=2),
-                                         brush=None, symbol="s")
+        self.ov_sel = pg.ScatterPlotItem(size=20, symbol="s", brush=None,
+                                         pen=pg.mkPen(T["pick"], width=2.5))
         self.ov.addItem(self.ov_sel)
         self.ov.scene().sigMouseClicked.connect(self._ov_click)
-        top.addWidget(self.ov)
+        top.addWidget(card(self.ov, "Detector · F106"))
+
         self.dc = pg.PlotWidget()
         self.dc.setAspectLocked(True)
-        self.dc.setFixedSize(300, 300)
+        self.dc.setFixedSize(270, 270)
+        self._style_plot(self.dc.getPlotItem())
+        self.dc.setMenuEnabled(False)
         self.dc_img = pg.ImageItem()
+        self.dc_img.setColorMap(self._cmap(T["cmap_img"]))
         self.dc_seg = pg.ImageItem()
         self.dc.addItem(self.dc_img)
         self.dc.addItem(self.dc_seg)
-        top.addWidget(self.dc)
+        self.dc_cap = card(self.dc, "Direct image · F106")
+        top.addWidget(self.dc_cap)
+
         info = QtWidgets.QVBoxLayout()
-        top.addLayout(info, 1)
+        info.setSpacing(8)
         self.info = QtWidgets.QLabel()
         self.info.setTextFormat(QtCore.Qt.TextFormat.RichText)
         self.info.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
         self.info.setWordWrap(True)
+        self.info.setTextInteractionFlags(
+            QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
         info.addWidget(self.info, 1)
-        # redshift controls
         zrow = QtWidgets.QHBoxLayout()
-        zrow.addWidget(QtWidgets.QLabel("z"))
+        zl = QtWidgets.QLabel("z")
+        zl.setObjectName("section")
+        zrow.addWidget(zl)
         self.zspin = QtWidgets.QDoubleSpinBox()
         self.zspin.setDecimals(4)
         self.zspin.setRange(0.0, 16.0)
         self.zspin.setSingleStep(0.001)
+        self.zspin.setMinimumWidth(95)
         self.zspin.valueChanged.connect(self._z_changed)
         zrow.addWidget(self.zspin)
         self.hyp = QtWidgets.QComboBox()
+        self.hyp.setToolTip("line identifications for the strongest line")
         self.hyp.activated.connect(self._hyp_chosen)
         zrow.addWidget(self.hyp, 1)
-        self.rest_btn = QtWidgets.QPushButton("rest frame")
+        self.rest_btn = QtWidgets.QPushButton("Rest frame")
         self.rest_btn.setCheckable(True)
         self.rest_btn.setChecked(True)
         self.rest_btn.toggled.connect(self._toggle_rest)
         zrow.addWidget(self.rest_btn)
         info.addLayout(zrow)
         vrow = QtWidgets.QHBoxLayout()
-        for lab, v in (("good (g)", "good"), ("maybe (m)", "maybe"),
-                       ("bad (b)", "bad")):
+        for lab, v in (("✓  Good  (g)", "good"), ("?  Maybe  (m)", "maybe"),
+                       ("✕  Bad  (b)", "bad")):
             btn = QtWidgets.QPushButton(lab)
+            btn.setObjectName(v)
+            btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _, v=v: self.set_verdict(v))
             vrow.addWidget(btn)
+        info.addLayout(vrow)
+        crow = QtWidgets.QHBoxLayout()
         self.comment = QtWidgets.QLineEdit()
-        self.comment.setPlaceholderText("comment (saved with verdict); "
+        self.comment.setPlaceholderText("Comment (saved with the verdict) — "
                                         "Enter returns to the plots")
         self.comment.returnPressed.connect(lambda: self.glw.setFocus())
-        vrow.addWidget(self.comment, 1)
-        info.addLayout(vrow)
-        nrow = QtWidgets.QHBoxLayout()
-        for lab, fn in (("< prev", self.prev), ("next >", self.next)):
+        crow.addWidget(self.comment, 1)
+        for lab, fn in (("‹ Prev", self.prev), ("Next ›", self.next)):
             btn = QtWidgets.QPushButton(lab)
             btn.clicked.connect(fn)
-            nrow.addWidget(btn)
-        self.status = QtWidgets.QLabel("")
-        nrow.addWidget(self.status, 1)
-        info.addLayout(nrow)
+            crow.addWidget(btn)
+        info.addLayout(crow)
+        top.addWidget(card(info, "Source"), 1)
 
         # 2D + 1D panels share the wavelength axis
         self.glw = pg.GraphicsLayoutWidget()
-        right.addWidget(self.glw, 1)
+        self.glw.setBackground(T["panel"])
+        self.glw.ci.layout.setVerticalSpacing(2)
+        rv.addWidget(card(self.glw, "Spectra"), 1)
         self.p2d = []
-        labels = ["data - bkg", "contamination", "cleaned"]
+        labels = ["data − bkg", "contam", "cleaned"]
         for e, name in enumerate(self.S.names):
             for j, lab in enumerate(labels):
                 p = self.glw.addPlot(row=len(self.p2d), col=0)
-                p.hideAxis("bottom")
-                p.setLabel("left", f"{name[-5:]}<br>{lab}")
-                p.getAxis("left").setWidth(70)
+                short = f"exp {e + 1}"
+                self._style_plot(p, left=f"{short}<br>{lab}",
+                                 show_bottom=False)
+                p.getAxis("left").setWidth(74)
+                p.getAxis("left").setStyle(showValues=False)
                 p.setMouseEnabled(x=True, y=False)
+                p.setMenuEnabled(False)
                 im = pg.ImageItem()
-                im.setLookupTable(self._gray_r())
+                im.setColorMap(self._cmap(T["cmap_contam"] if j == 1
+                                          else T["cmap_2d"]))
                 p.addItem(im)
                 self.p2d.append((p, im, e, j))
         self.p1 = self.glw.addPlot(row=len(self.p2d), col=0)
-        self.p1.getAxis("left").setWidth(70)
-        self.p1.setLabel("left", "f_lambda [1e-19 cgs]")
-        self.p1.showGrid(x=True, y=False, alpha=0.2)
+        self._style_plot(self.p1, left="f<sub>λ</sub> [10<sup>-19</sup> "
+                         "erg s<sup>-1</sup> cm<sup>-2</sup> Å<sup>-1</sup>]")
+        self.p1.getAxis("left").setWidth(74)
+        self.p1.showGrid(x=True, y=True, alpha=0.12)
         for r in range(len(self.p2d)):
             self.glw.ci.layout.setRowStretchFactor(r, 1)
         self.glw.ci.layout.setRowStretchFactor(len(self.p2d), 7)
         for p, _, _, _ in self.p2d:
             p.setXLink(self.p1)
         self.p1.scene().sigMouseClicked.connect(self._spec_click)
+        self.p1.vb.sigRangeChanged.connect(self._place_labels)
+        self.legend = None
+        self._labels = []
 
-        # shortcuts
+        self.status = QtWidgets.QStatusBar()
+        self.setStatusBar(self.status)
+        self.status.showMessage(self.HELP)
+
         sc = {"Right": self.next, "n": self.next, "Left": self.prev,
               "p": self.prev, "g": lambda: self.set_verdict("good"),
               "m": lambda: self.set_verdict("maybe"),
@@ -312,12 +557,7 @@ class Inspector(QtWidgets.QMainWindow):
         for key, fn in sc.items():
             s = QtGui.QShortcut(QtGui.QKeySequence(key), self)
             s.activated.connect(fn)
-        self.resize(1600, 1000)
-
-    @staticmethod
-    def _gray_r():
-        return np.repeat(np.arange(255, -1, -1, dtype=np.uint8)[:, None], 3,
-                         axis=1)
+        self.resize(1680, 1040)
 
     # ---------------------------------------------------------- subsets
     def set_subset(self, mode):
@@ -328,13 +568,12 @@ class Inspector(QtWidgets.QMainWindow):
         star = ((conc > 0.83) & (conc < 0.92)) | (np.asarray(t["nsat"]) > 0)
         id2k = {int(v): k for k, v in enumerate(A["ID"])}
         line_k = [id2k[i] for i in S.zinfo]
+        by_snr = sorted(line_k, key=lambda k: -S.zinfo[int(A["ID"][k])][
+            "snr_primary"])
         if mode == "lines":
-            order = sorted(line_k, key=lambda k: -S.zinfo[int(A["ID"][k])][
-                "snr_primary"])
+            order = by_snr
         elif mode == "unvetted lines":
-            order = [k for k in sorted(line_k, key=lambda k: -S.zinfo[int(
-                A["ID"][k])]["snr_primary"]) if int(A["ID"][k])
-                not in S.verdicts]
+            order = [k for k in by_snr if int(A["ID"][k]) not in S.verdicts]
         elif mode == "stars":
             order = list(np.where(star)[0][np.argsort(
                 -np.asarray(t["flux_F106"])[star])])
@@ -348,26 +587,78 @@ class Inspector(QtWidgets.QMainWindow):
         if hasattr(self, "cur"):
             self.goto(0)
 
-    def _fill_table(self):
-        S = self.S
+    def _verdict_color(self, v):
+        return QtGui.QColor(self.T.get(v, self.T["muted"]))
+
+    def _row_items(self, r, k):
+        S, T = self.S, self.T
         A, t = S.spec[0], S.t[0]
+        ida = int(A["ID"][k])
+        zi = S.zinfo.get(ida)
+        v = S.verdicts.get(ida, {})
+        z = v.get("z_visual", zi["z"] if zi else None)
+        line = v.get("line_id", zi["line"] if zi else "")
+        vals = [str(ida), f"{t['flux_F106'][k]:.1f}",
+                f"{float(z):.3f}" if z is not None else "",
+                pretty(str(line)) if line else "",
+                f"{zi['snr_primary']:.0f}" if zi else "",
+                str(v.get("verdict", ""))]
+        for c, s in enumerate(vals):
+            it = QtWidgets.QTableWidgetItem(s)
+            if c in (1, 2, 4):
+                it.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignRight
+                                    | QtCore.Qt.AlignmentFlag.AlignVCenter)
+            if c == 3 and line:
+                first = str(line).split("+")[0]
+                it.setForeground(QtGui.QColor(LINE_FAMILY.get(first,
+                                                              T["text"])))
+            if c == 5 and s:
+                col = self._verdict_color(s)
+                it.setForeground(col)
+                f = it.font()
+                f.setBold(True)
+                it.setFont(f)
+            self.table.setItem(r, c, it)
+
+    def _fill_table(self):
         self.table.setRowCount(len(self.order))
         for r, k in enumerate(self.order):
-            ida = int(A["ID"][k])
-            zi = S.zinfo.get(ida)
-            v = S.verdicts.get(ida, {})
-            vals = [str(ida), f"{t['flux_F106'][k]:.1f}",
-                    f"{v.get('z_visual', zi['z'] if zi else np.nan):.3f}"
-                    if (zi or v) else "",
-                    str(v.get("line_id", zi["line"] if zi else "")),
-                    f"{zi['snr_primary']:.0f}" if zi else "",
-                    str(v.get("verdict", ""))]
-            for c, s in enumerate(vals):
-                self.table.setItem(r, c, QtWidgets.QTableWidgetItem(s))
+            self._row_items(r, k)
         self.table.resizeColumnsToContents()
-        # overview markers for line sources
-        ks = [k for k in self.order if int(A["ID"][k]) in S.zinfo]
-        self.ov_marks.setData(np.asarray(t["x"])[ks], np.asarray(t["y"])[ks])
+        self._update_marks()
+        self._update_progress()
+
+    def _update_marks(self):
+        S, T = self.S, self.T
+        A, t = S.spec[0], S.t[0]
+        xs, ys, brushes, pens = [], [], [], []
+        for ida in S.zinfo:
+            k = int(np.where(A["ID"] == ida)[0][0])
+            xs.append(float(t["x"][k]))
+            ys.append(float(t["y"][k]))
+            v = S.verdicts.get(ida, {}).get("verdict")
+            c = QtGui.QColor(T[v] if v else T["unvetted"])
+            pens.append(pg.mkPen(c, width=1.5))
+            fill = QtGui.QColor(c)
+            fill.setAlpha(170 if v else 0)
+            brushes.append(pg.mkBrush(fill))
+        self.ov_marks.setData(xs, ys, pen=pens, brush=brushes)
+
+    def _update_progress(self):
+        S = self.S
+        n = len(S.zinfo)
+        done = sum(1 for i in S.zinfo if i in S.verdicts)
+        self.prog.setMaximum(max(n, 1))
+        self.prog.setValue(done)
+        cnt = {v: sum(1 for i in S.zinfo if S.verdicts.get(i, {}).get(
+            "verdict") == v) for v in ("good", "maybe", "bad")}
+        T = self.T
+        self.prog_lab.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        self.prog_lab.setText(
+            f"vetted {done}/{n} &nbsp; "
+            f"<span style='color:{T['good']}'>● {cnt['good']}</span> "
+            f"<span style='color:{T['maybe']}'>● {cnt['maybe']}</span> "
+            f"<span style='color:{T['bad']}'>● {cnt['bad']}</span> &nbsp;")
 
     # ------------------------------------------------------ navigation
     def goto(self, row):
@@ -377,6 +668,7 @@ class Inspector(QtWidgets.QMainWindow):
         self.cur = row
         self.k = self.order[row]
         self.table.selectRow(row)
+        self.table.scrollToItem(self.table.item(row, 0))
         A = self.S.spec[0]
         ida = int(A["ID"][self.k])
         v = self.S.verdicts.get(ida)
@@ -385,12 +677,13 @@ class Inspector(QtWidgets.QMainWindow):
         self.hyp.clear()
         if zi:
             for h in zi["hypotheses"]:
-                self.hyp.addItem(f"{h['name']}  z={h['z']:.4f}  "
-                                 f"score {h['score']:.1f}  prior "
-                                 f"{h['prior']:.0f}", (h["name"], h["z"]))
+                self.hyp.addItem(f"{pretty(h['name'])}   z = {h['z']:.4f}   "
+                                 f"(score {h['score']:.1f}, prior "
+                                 f"{h['prior']:.0f})", (h["name"], h["z"]))
             if "+" in zi["line"]:
-                self.hyp.insertItem(0, f"{zi['line']}  z={zi['z']:.4f} "
-                                    "(line pair)", (zi["line"], zi["z"]))
+                self.hyp.insertItem(0, f"{pretty(zi['line'])}   z = "
+                                    f"{zi['z']:.4f}   (line pair)",
+                                    (zi["line"], zi["z"]))
             names = [self.hyp.itemData(i)[0] for i in range(self.hyp.count())]
             want = v["line_id"] if v else zi["line"]
             if want in names:
@@ -398,7 +691,8 @@ class Inspector(QtWidgets.QMainWindow):
         self.hyp.blockSignals(False)
         self.line_id = (v["line_id"] if v else (zi["line"] if zi else ""))
         z = float(v["z_visual"]) if v else (zi["z"] if zi else 0.0)
-        self.comment.setText(str(v["comment"]) if v else "")
+        self.comment.setText(str(v["comment"]) if v and str(v["comment"])
+                             not in ("--", "None") else "")
         self.picked_obs = zi["lam_primary"] if zi else None
         self.zspin.blockSignals(True)
         self.zspin.setValue(z)
@@ -425,6 +719,7 @@ class Inspector(QtWidgets.QMainWindow):
     # ---------------------------------------------------- z handling
     def _z_changed(self, z):
         self.z = float(z)
+        self._draw_info()
         self._draw_spectra()
 
     def _hyp_chosen(self, i):
@@ -438,8 +733,9 @@ class Inspector(QtWidgets.QMainWindow):
         x = self.p1.vb.mapSceneToView(ev.scenePos()).x()
         lam_obs = x * (1 + self.z) if self.rest else x
         self.picked_obs = float(lam_obs)
-        self.status.setText(f"picked {lam_obs:.0f} A (obs) - press h/o/2/"
-                            "l/e/s to identify")
+        self.status.showMessage(f"Picked {lam_obs:.0f} Å (observed) — press "
+                                "h Hα · o [OIII] · 2 [OII] · l Lyα · e Hβ · "
+                                "s [SIII] to identify")
         self._draw_spectra()
 
     def _line_key(self, key):
@@ -448,25 +744,26 @@ class Inspector(QtWidgets.QMainWindow):
         name = KEY_LINES[key]
         z = self.picked_obs / self.zg.REST[name] - 1
         if z < 0:
-            self.status.setText(f"{name} would give z<0")
+            self.status.showMessage(f"{pretty(name)} would give z < 0")
             return
         self.line_id = name
         self.zspin.setValue(z)
-        self.status.setText(f"{self.picked_obs:.0f} A = {name}: z={z:.4f}")
+        self.status.showMessage(f"{self.picked_obs:.0f} Å = {pretty(name)}  "
+                                f"→  z = {z:.4f}")
 
     def _toggle_rest(self, on):
         self.rest = bool(on)
-        self.rest_btn.setText("rest frame" if on else "observed")
+        self.rest_btn.setText("Rest frame" if on else "Observed")
         self._draw_spectra()
-        self.p1.autoRange()
-
-    def _toggle_smooth2d(self):
-        self.smooth2d = not self.smooth2d
-        self._draw_2d()
+        self._reset_view()
 
     def _set_smooth(self, n):
         self.smooth = n
         self._draw_spectra()
+
+    def _toggle_smooth2d(self):
+        self.smooth2d = not self.smooth2d
+        self._draw_2d()
 
     def set_verdict(self, verdict):
         A = self.S.spec[0]
@@ -482,12 +779,11 @@ class Inspector(QtWidgets.QMainWindow):
             time=datetime.datetime.now().isoformat(timespec="seconds"),
             calib_version=self.S.calver)
         self.S.save_verdicts()
-        self.table.setItem(self.cur, 5, QtWidgets.QTableWidgetItem(verdict))
-        self.table.setItem(self.cur, 2, QtWidgets.QTableWidgetItem(
-            f"{self.z:.3f}"))
-        self.table.setItem(self.cur, 3, QtWidgets.QTableWidgetItem(
-            str(self.line_id)))
-        self.status.setText(f"saved {verdict} for {ida}")
+        self._row_items(self.cur, k)
+        self._update_marks()
+        self._update_progress()
+        self.status.showMessage(f"Saved “{verdict}” for ID {ida} "
+                                f"(z = {self.z:.4f}, {pretty(self.line_id)})")
         self.next()
 
     # --------------------------------------------------------- drawing
@@ -503,50 +799,81 @@ class Inspector(QtWidgets.QMainWindow):
         inner = np.isfinite(w) & (w > 10250) & (w < 19050)
         return _robust_range(fl[inner])
 
+    def _reset_view(self):
+        f = 1.0 / (1 + self.z) if self.rest else 1.0
+        self.p1.setXRange(9950 * f, 19350 * f, padding=0)
+        yr = self._robust_yrange()
+        if yr is not None:
+            self.p1.setYRange(*yr, padding=0)
+
     def _draw_all(self):
         self._draw_info()
         self._draw_direct()
         self._draw_2d()
         self._draw_spectra()
-        self.p1.enableAutoRange(axis="x")
-        self.p1.autoRange()
-        if getattr(self, "_yrange", None) is not None:
-            self.p1.setYRange(*self._yrange, padding=0)
+        self._reset_view()
 
     def _draw_info(self):
-        S, k = self.S, self.k
+        S, k, T = self.S, self.k, self.T
         t, A = S.t[0], S.spec[0]
         ida = int(A["ID"][k])
         zi = S.zinfo.get(ida)
-        mag = lambda b: (f"{t['flux_' + b][k]:.2f}"
-                         if np.isfinite(t["flux_" + b][k]) else "nan")
-        lines = ""
+        v = S.verdicts.get(ida)
+
+        def fx(b):
+            val = t["flux_" + b][k]
+            return f"{val:.2f}" if np.isfinite(val) else "–"
+        mut = T["muted"]
+        rows = [
+            f"<span style='font-size:14pt; font-weight:600'>ID {ida}</span>"
+            f" <span style='color:{mut}'>&nbsp;{self.cur + 1} / "
+            f"{len(self.order)}</span>"]
+        chips = []
+        if zi:
+            col = LINE_FAMILY.get(self.line_id.split("+")[0], T["accent"])
+            chips.append(badge(f"{pretty(self.line_id)}  z = {self.z:.4f}",
+                               col, "#111"))
+            chips.append(badge("line pair" if zi["method"] == "line pair"
+                               else "single line", T["border"], T["text"]))
+            if zi["ambiguous"] and not v:
+                chips.append(badge("AMBIGUOUS", T["accent2"], "#111"))
+        if v:
+            chips.append(badge(f"{v['verdict'].upper()}", T[v["verdict"]]))
+        conc = float(t["concentration"][k])
+        if 0.83 < conc < 0.92 or t["nsat"][k] > 0:
+            chips.append(badge("point source", T["border"], T["text"]))
+        if chips:
+            rows.append(" ".join(chips))
+        rows.append(
+            f"<span style='color:{mut}'>RA, Dec</span> {A['RA'][k]:.6f}, "
+            f"{A['DEC'][k]:.6f} &nbsp; <span style='color:{mut}'>x, y</span> "
+            f"{A['X'][k]:.1f}, {A['Y'][k]:.1f}")
+        rows.append(
+            f"<span style='color:{mut}'>F106 · F146 · F158 · F213 "
+            f"[DN/s]</span> {fx('F106')} · {fx('F146')} · {fx('F158')} · "
+            f"{fx('F213')}")
+        rows.append(
+            f"<span style='color:{mut}'>contam ratio</span> "
+            f"{t['contam_ratio'][k]:.2f} &nbsp; <span style='color:{mut}'>"
+            f"on detector</span> {t['frac_on_detector'][k]:.2f} &nbsp; "
+            f"<span style='color:{mut}'>model scale</span> "
+            f"{t['fm_scale'][k]:.2f} &nbsp; <span style='color:{mut}'>"
+            f"concentration</span> {conc:.2f}")
         if S.lines is not None:
             L = S.lines[S.lines["id_a"] == ida]
-            lines = ", ".join(f"{w:.0f} A (S/N {s:.0f})"
-                              for w, s in zip(L["wave"], L["snr_min"]))
-        txt = (f"<b>ID {ida}</b> ({self.cur + 1}/{len(self.order)})"
-               f" &nbsp; RA {A['RA'][k]:.6f} Dec {A['DEC'][k]:.6f}"
-               f" &nbsp; x,y = {A['X'][k]:.1f}, {A['Y'][k]:.1f}<br>"
-               f"F106/F146/F158/F213 [DN/s]: {mag('F106')} / {mag('F146')}"
-               f" / {mag('F158')} / {mag('F213')} &nbsp; conc "
-               f"{t['concentration'][k]:.2f}<br>"
-               f"contam ratio {t['contam_ratio'][k]:.2f} &nbsp; on-detector "
-               f"{t['frac_on_detector'][k]:.2f} &nbsp; model scale "
-               f"{t['fm_scale'][k]:.2f}<br>")
-        if lines:
-            txt += f"lines (both exposures): {lines}<br>"
-        if zi:
-            txt += (f"line z: <b>{zi['z']:.4f}</b> ({zi['line']}; "
-                    f"{zi['method']}{'; AMBIGUOUS' if zi['ambiguous'] else ''}"
-                    ")<br>")
-        v = S.verdicts.get(ida)
-        if v:
-            txt += (f"verdict: <b>{v['verdict']}</b> z={v['z_visual']:.4f} "
-                    f"{v['line_id']} {v['comment']}")
-        self.info.setText(txt)
+            if len(L):
+                rows.append(f"<span style='color:{mut}'>lines (both "
+                            "exposures)</span> " + " · ".join(
+                                f"{w:.0f} Å <span style='color:{mut}'>S/N "
+                                f"{s:.0f}</span>" for w, s in
+                                zip(L["wave"], L["snr_min"])))
+        if v and str(v.get("comment", "")) not in ("", "--", "None"):
+            rows.append(f"<span style='color:{mut}'>comment</span> "
+                        f"{v['comment']}")
+        self.info.setText("<br>".join(rows))
 
     def _draw_direct(self):
+        T = self.T
         t = self.S.t[0]
         k = self.k
         x, y = float(t["x"][k]), float(t["y"][k])
@@ -557,31 +884,34 @@ class Inspector(QtWidgets.QMainWindow):
         cut = self.S.direct[y0:y1, x0:x1]
         self.dc_img.setImage(np.arcsinh(np.clip(cut, -1, None) / 0.05))
         self.dc_img.setRect(QtCore.QRectF(x0, y0, x1 - x0, y1 - y0))
-        lo, hi = np.percentile(self.dc_img.image, [5, 99.8])
+        lo, hi = np.percentile(self.dc_img.image, [8, 99.8])
         self.dc_img.setLevels([lo, hi])
-        self.dc_img.setLookupTable(self._gray_r())
         seg = self.S.segm[y0:y1, x0:x1] == int(t["id"][k])
         from scipy.ndimage import binary_erosion
         edge = seg & ~binary_erosion(seg)
         rgba = np.zeros(edge.shape + (4,), np.uint8)
-        rgba[edge] = (230, 30, 30, 255)
+        c = QtGui.QColor(T["accent"])
+        rgba[edge] = (c.red(), c.green(), c.blue(), 255)
         self.dc_seg.setImage(rgba)
         self.dc_seg.setRect(QtCore.QRectF(x0, y0, x1 - x0, y1 - y0))
-        self.dc.setTitle(f"F106 {x1 - x0}x{y1 - y0} px")
         self.ov_sel.setData([x], [y])
 
     def _cut_for(self, e):
         k = self.k if e == 0 else self.S.match.get(self.k)
         if k is None:
             return None, None
-        self.status.setText("building forward model (first time only)...")
-        QtWidgets.QApplication.processEvents()
+        if self.S._fm[e] is None:
+            self.status.showMessage(f"Building the forward model for "
+                                    f"exposure {e + 1} (first time only)…")
+            QtWidgets.QApplication.processEvents()
         c = self.S.cutout(e, k)
-        self.status.setText("")
+        if self.status.currentMessage().startswith("Building"):
+            self.status.showMessage(self.HELP)
         return c, k
 
     def _draw_2d(self):
         self._cuts = {}
+        from scipy.ndimage import gaussian_filter
         for p, im, e, j in self.p2d:
             if e not in self._cuts:
                 self._cuts[e] = self._cut_for(e)
@@ -592,16 +922,19 @@ class Inspector(QtWidgets.QMainWindow):
             arr = {0: c["sci"] + c["others"], 1: c["others"],
                    2: c["sci"]}[j]
             arr = np.where(c["good"], arr, 0.0).T        # (cols, rows)
+            clean = np.where(c["good"], c["sci"], 0.0)
             if self.smooth2d:
-                from scipy.ndimage import gaussian_filter
                 arr = gaussian_filter(arr, 0.8)
+                clean = gaussian_filter(clean, 0.8)
             im.setImage(arr)
-            clean = c["sci"][c["good"]]
-            if self.smooth2d:
-                from scipy.ndimage import gaussian_filter
-                clean = gaussian_filter(np.where(c["good"], c["sci"], 0.0),
-                                        0.8)[c["good"]]
-            lo, hi = np.percentile(clean, [2, 99.7]) if clean.size else (0, 1)
+            if j == 1:
+                vals = arr[arr > 0]
+                lo, hi = ((0.0, np.percentile(vals, 99.5)) if vals.size
+                          else (0, 1))
+            else:
+                vals = clean[c["good"]]
+                lo, hi = (np.percentile(vals, [2, 99.7]) if vals.size
+                          else (0, 1))
             im.setLevels([lo, hi + 1e-6])
         self._place_2d()
 
@@ -627,16 +960,40 @@ class Inspector(QtWidgets.QMainWindow):
 
     def _draw_spectra(self):
         from romangrism import zguess as zg
-        S, k = self.S, self.k
+        S, k, T = self.S, self.k, self.T
         p = self.p1
         p.clear()
+        self._labels = []
         f = 1.0 / (1 + self.z) if self.rest else 1.0
-        p.setLabel("bottom", "rest wavelength [A]" if self.rest
-                   else "observed wavelength [A]")
+        lab = {"color": T["muted"], "font-size": "9pt",
+               "font-family": self.font.family()}
+        p.setLabel("bottom", "rest wavelength [Å]" if self.rest
+                   else "observed wavelength [Å]", **lab)
         if hasattr(self, "_cuts"):
             self._place_2d()
+        p.addItem(pg.InfiniteLine(0, angle=0, pen=pg.mkPen(T["zero"],
+                                                           width=1)))
+        # line markers at rest wavelengths
+        for name in zg.DISPLAY_LINES:
+            lr = zg.REST[name]
+            lobs = lr * (1 + self.z)
+            if not (9900.0 < lobs < 19400.0) or self.z <= 0:
+                continue
+            col = QtGui.QColor(LINE_FAMILY.get(name, T["muted"]))
+            pen = pg.mkPen(col, width=1.2, style=QtCore.Qt.PenStyle.DashLine)
+            col_l = QtGui.QColor(col)
+            col_l.setAlpha(120)
+            pen.setColor(col_l)
+            xpos = lr if self.rest else lobs
+            p.addItem(pg.InfiniteLine(xpos, angle=90, pen=pen))
+            if name in NO_LABEL:
+                continue
+            ti = pg.TextItem(pretty(name), color=col, anchor=(1.0, 1.0),
+                             angle=90, fill=pg.mkBrush(*T["label_fill"]))
+            ti.setFont(pick_font(8, QtGui.QFont.Weight.DemiBold))
+            p.addItem(ti, ignoreBounds=True)
+            self._labels.append((ti, xpos))
         ks = [(0, k), (1, S.match.get(k))]
-        ymax = []
         for e, kk in ks:
             if kk is None or e >= len(S.spec):
                 continue
@@ -645,59 +1002,59 @@ class Inspector(QtWidgets.QMainWindow):
             fl = A["FLAM"][kk].astype(float) * 1e19
             er = A["FLAM_ERR"][kk].astype(float) * 1e19
             mo = A["FLAM_MODEL"][kk].astype(float) * 1e19
-            R = A["COUNTS"][kk] / np.where(A["FLAM"][kk] != 0,
-                                           A["FLAM"][kk], np.nan)
-            co = A["CONTAM"][kk] / R * 1e19
+            with np.errstate(all="ignore"):
+                R = A["COUNTS"][kk] / np.where(A["FLAM"][kk] != 0,
+                                               A["FLAM"][kk], np.nan)
+                co = A["CONTAM"][kk] / R * 1e19
             if self.smooth > 1:
                 kern = np.ones(self.smooth) / self.smooth
                 fl = np.convolve(np.nan_to_num(fl), kern, "same")
                 er = er / np.sqrt(self.smooth)
             ok = np.isfinite(w) & np.isfinite(fl)
             x = w[ok] * f
-            col = EXP_COLORS[e]
             if e == 0:
                 band = pg.FillBetweenItem(
                     pg.PlotDataItem(x, (fl - er)[ok]),
                     pg.PlotDataItem(x, (fl + er)[ok]),
-                    brush=pg.mkBrush(0, 0, 0, 30))
+                    brush=pg.mkBrush(*T["band"]))
                 p.addItem(band)
                 okc = ok & np.isfinite(co)
-                p.plot(w[okc] * f, co[okc], pen=pg.mkPen((150, 150, 150),
-                                                        width=1),
-                       name="contamination")
+                p.plot(w[okc] * f, co[okc], pen=pg.mkPen(T["contam"],
+                                                        width=1.2),
+                       name="contamination (subtracted)")
                 okm = ok & np.isfinite(mo)
-                p.plot(w[okm] * f, mo[okm], pen=pg.mkPen((220, 40, 40),
-                                                        width=1.5,
-                                                        style=QtCore.Qt.
-                                                        PenStyle.DashLine))
-            p.plot(x, fl[ok], pen=pg.mkPen(col, width=1.2))
-            ymax.append(np.nanpercentile(fl[ok], 99.5) if ok.any() else 1)
-        p.addItem(pg.InfiniteLine(0, angle=0, pen=pg.mkPen((180, 180, 180))))
-        # line markers at rest wavelengths
-        lo_obs, hi_obs = 9900.0, 19400.0
-        for name in zg.DISPLAY_LINES:
-            lr = zg.REST[name]
-            lobs = lr * (1 + self.z)
-            if not (lo_obs < lobs < hi_obs):
-                continue
-            xpos = lr if self.rest else lobs
-            ln = pg.InfiniteLine(xpos, angle=90, pen=pg.mkPen(
-                (40, 160, 40), width=1, style=QtCore.Qt.PenStyle.DotLine),
-                label=name, labelOpts=dict(position=0.93, color=(40, 120, 40),
-                                           rotateAxis=(1, 0)))
-            p.addItem(ln)
+                p.plot(w[okm] * f, mo[okm], pen=pg.mkPen(
+                    T["model"], width=1.8, style=QtCore.Qt.PenStyle.DashLine),
+                    name="continuum model")
+            p.plot(x, fl[ok], pen=pg.mkPen(T["exp"][e], width=1.1),
+                   name=f"exposure {e + 1}")
         if self.picked_obs is not None:
-            xp = self.picked_obs * f
-            p.addItem(pg.InfiniteLine(xp, angle=90, pen=pg.mkPen(
-                (230, 120, 0), width=1)))
-        if ymax:
-            self._yrange = self._robust_yrange()
-            if self._yrange is not None:
-                p.setYRange(*self._yrange, padding=0)
-        title = (f"z = {self.z:.4f} ({self.line_id})" if self.z > 0
-                 else "no redshift (z = 0: observed frame)")
-        p.setTitle(title + "  -  black: exp 1, blue: exp 2, red dashed: "
-                   "continuum model, grey: subtracted contamination")
+            p.addItem(pg.InfiniteLine(self.picked_obs * f, angle=90,
+                                      pen=pg.mkPen(T["pick"], width=1.5)))
+        title = (f"<span style='color:{T['text']}; font-size:11pt'>"
+                 f"z = {self.z:.4f}</span> <span style='color:{T['muted']}'>"
+                 f"&nbsp;{pretty(self.line_id)}</span>" if self.z > 0 else
+                 f"<span style='color:{T['muted']}'>no redshift — observed "
+                 f"frame</span>")
+        sw = lambda c, txt, dash=False: (
+            f"&nbsp;&nbsp;<span style='color:{c}'>"
+            f"{'╌╌' if dash else '━━'}</span>"
+            f"<span style='color:{T['muted']}; font-size:8.5pt'> {txt}</span>")
+        title += ("&nbsp;&nbsp;&nbsp;" + sw(T["exp"][0], "exposure 1")
+                  + sw(T["exp"][1], "exposure 2")
+                  + sw(T["model"], "continuum model", True)
+                  + sw(T["contam"], "subtracted contamination")
+                  + sw(T["pick"], "picked feature"))
+        p.setTitle(title)
+        self._place_labels()
+
+    def _place_labels(self, *args):
+        """Keep line labels just inside the top of the 1D plot."""
+        if not getattr(self, "_labels", None):
+            return
+        (x0, x1), (y0, y1) = self.p1.vb.viewRange()
+        for ti, x in self._labels:
+            ti.setPos(x, y1 - 0.02 * (y1 - y0))
 
 
 def _robust_range(vals, lo=0.5, hi=99.8, pad=0.15):
@@ -706,7 +1063,7 @@ def _robust_range(vals, lo=0.5, hi=99.8, pad=0.15):
         return None
     a, b = np.percentile(v, [lo, hi])
     d = (b - a) or 1.0
-    return a - pad * d, b + 2 * pad * d
+    return a - pad * d, b + 2.5 * pad * d
 
 
 def main():
@@ -715,17 +1072,20 @@ def main():
     ap.add_argument("datadir")
     ap.add_argument("-o", "--outdir", default="outputs")
     ap.add_argument("--subset", default="lines",
-                    choices=["lines", "galaxies", "stars", "all",
-                             "unvetted lines"])
+                    choices=["lines", "unvetted lines", "galaxies", "stars",
+                             "all"])
     ap.add_argument("--start", type=int, default=None,
                     help="source ID to show first")
+    ap.add_argument("--theme", default="dark", choices=list(THEMES))
     ap.add_argument("--screenshot", default=None,
                     help="render the start source to this PNG and exit")
     args = ap.parse_args()
     app = QtWidgets.QApplication(sys.argv)
+    app.setFont(pick_font(10))
+    app.setStyle("Fusion")
     print("loading pipeline products...")
     S = Session(args.datadir, args.outdir)
-    w = Inspector(S, subset=args.subset, start=args.start)
+    w = Inspector(S, subset=args.subset, start=args.start, theme=args.theme)
     w.show()
     if args.screenshot:
         for _ in range(5):

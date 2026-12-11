@@ -23,7 +23,9 @@ Data (`data/`) and products (`outputs/`) are not tracked in git.
 ## Inspection GUI (`grism_gui.py`)
 PyQt6 + pyqtgraph. Needs a display (run it on your own machine, or over X
 forwarding / VNC). The forward model is rebuilt on first use of each
-exposure (~15 s).
+exposure (~15 s). Dark theme by default; `--theme light` for a light one.
+Uses the first available of Inter, Helvetica Neue, Segoe UI, Roboto, Fira
+Sans, DejaVu Sans (Inter recommended: https://rsms.me/inter/).
 
 - **Left:** source list. Subsets: `lines` (sorted by line S/N), `unvetted lines`,
   `galaxies`, `stars`, `all`.
@@ -34,7 +36,12 @@ exposure (~15 s).
   and the cleaned 2D spectrum. These share the wavelength axis with the 1D plot.
 - **Bottom:** 1D spectra of both exposures in **rest wavelength** (from the line
   redshift), with the ±1σ band, the continuum model, the subtracted
-  contamination, and line markers.
+  contamination, and line markers coloured by family (Balmer pink, [OIII]
+  green, [OII]/[NeIII] violet, [NII]/[SII] yellow, [SIII] orange, Paschen
+  rust, HeI cyan, UV lines blue).
+- Verdicts are colour-coded in the table, on the overview markers and in the
+  header progress bar. Check the contamination panels: a "line" that sits on
+  a compact feature there (e.g. another source's zeroth order) is not real.
 
 Keys: `→`/`n` next, `←`/`p` previous; `g`/`m`/`b` verdict good / maybe / bad
 (saved at once, then moves on); click a feature in the 1D plot, then
