@@ -70,8 +70,14 @@ def main():
     ap.add_argument("--no-smooth2d", action="store_true",
                     help="do not smooth the 2D cutouts")
     ap.add_argument("--panels", default="all",
-                    choices=["all", "cleaned", "data+cleaned"],
-                    help="2D panels per exposure")
+                    help="2D panels per exposure: 'all' (data, contam, "
+                         "cleaned), or a comma list of raw, data, contam, "
+                         "cleaned (raw = no subtraction, asinh stretch); "
+                         "'data+cleaned' and 'cleaned' also work")
+    ap.add_argument("--no-photoz-prior", action="store_true",
+                    help="choose single-line identifications from the line "
+                         "evidence and prior only (default: also use the "
+                         "photo-z p(z) when available)")
     ap.add_argument("--out", default=None, help="output file name")
     a = ap.parse_args()
 
@@ -84,7 +90,8 @@ def main():
     import grism_gui as gg
     from romangrism import plotting as pl
 
-    S = gg.Session(a.datadir, a.outdir, group=a.group)
+    S = gg.Session(a.datadir, a.outdir, group=a.group,
+                   photoz_prior=not a.no_photoz_prior)
     if a.ids:
         missing = [i for i in a.ids if i not in S.zinfo]
         if missing:
@@ -98,8 +105,16 @@ def main():
     if not items:
         print("no line candidates to plot")
         return
-    kinds = {"all": (0, 1, 2), "cleaned": (2,),
-             "data+cleaned": (0, 2)}[a.panels]
+    names = {"raw": 3, "data": 0, "contam": 1, "cleaned": 2}
+    if a.panels == "all":
+        kinds = (0, 1, 2)
+    else:
+        try:
+            kinds = tuple(names[x.strip()] for x in
+                          a.panels.replace("+", ",").split(",") if x.strip())
+        except KeyError as err:
+            sys.exit(f"--panels: unknown panel {err}; use raw, data, "
+                     "contam, cleaned")
     if S.n_exp > 2 and a.panels == "all":
         kinds = (0, 2)          # keep blocks readable with many exposures
     n2d = S.n_exp * len(kinds)

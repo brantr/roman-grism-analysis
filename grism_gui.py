@@ -59,7 +59,8 @@ THEMES = {
         model="#ffb86c", contam="#7d879b", pick="#ffd166",
         good="#3fb27f", maybe="#e0a43a", bad="#e05561", unvetted="#4fb3bf",
         cmap_img="inferno", cmap_2d="inferno", cmap_contam="cividis",
-        label_fill=(20, 23, 31, 200)),
+        cmap_raw="CET-L1", window="#7ee0e8", noise="#ff6b6b",
+        stack="#ffffff", label_fill=(20, 23, 31, 200)),
     "light": dict(
         bg="#eef1f5", panel="#ffffff", panel2="#f6f8fb", border="#d5dbe5",
         text="#1d2330", muted="#5d6779", accent="#1f8a9a", accent2="#b7791f",
@@ -69,7 +70,8 @@ THEMES = {
         model="#e8590c", contam="#8a94a8", pick="#d9480f",
         good="#2f9e65", maybe="#c98a1a", bad="#d13c4b", unvetted="#1f8a9a",
         cmap_img="CET-L1", cmap_2d="CET-L1", cmap_contam="CET-L12",
-        label_fill=(255, 255, 255, 210)),
+        cmap_raw="CET-L1", window="#0b7285", noise="#e03131",
+        stack="#000000", label_fill=(255, 255, 255, 210)),
 }
 
 # line families -> colour (same in both themes; chosen to read on either)
@@ -205,7 +207,7 @@ class Session:
     loaded lazily. Exposures of a group share one source catalog, so a
     source has the same ID in every exposure."""
 
-    def __init__(self, datadir, outdir, group=None):
+    def __init__(self, datadir, outdir, group=None, photoz_prior=True):
         from astropy.io import fits
         from astropy.table import Table
 
@@ -248,6 +250,12 @@ class Session:
             self.lines.rename_column("id_a", "id")
         self.zinfo = self._zguess()
         self.photoz = self._load_photoz()
+        # issue #11: fold the photo-z into the choice between single-line
+        # identifications (posterior = companion lines + prior + photo-z)
+        self.photoz_prior = bool(photoz_prior and self.photoz is not None)
+        if self.photoz_prior:
+            from romangrism import zguess as zg_
+            zg_.apply_photoz(self.zinfo, self.photoz_of)
         self.verdicts = self._load_verdicts()
         ref = fr.load_direct(outdir, self.group, self.refband)
         self.direct = np.nan_to_num(ref.data)
@@ -264,6 +272,32 @@ class Session:
         t = self.t[0]
         self.xr = np.asarray(t["x_ref"] if "x_ref" in t.colnames else t["x"])
         self.yr = np.asarray(t["y_ref"] if "y_ref" in t.colnames else t["y"])
+
+    def exposure_pa(self, e):
+        """(telescope roll_ref, sky PA of the dispersion direction) of
+        exposure e, in degrees E of N. The dispersion PA is fitted from the
+        catalog's (x, y) -> (RA, Dec) mapping in that exposure: the sky
+        direction of increasing detector y (blue -> red along a trace)."""
+        if not hasattr(self, "_pa"):
+            self._pa = {}
+        if e not in self._pa:
+            roll = float(self.plans[e].get("roll", np.nan))
+            t = self.t[e]
+            x = np.asarray(t["x"], float)
+            y = np.asarray(t["y"], float)
+            ra = np.asarray(t["ra"], float)
+            dec = np.asarray(t["dec"], float)
+            ok = np.isfinite(x) & np.isfinite(y) & np.isfinite(ra) & \
+                np.isfinite(dec)
+            d0 = np.deg2rad(np.median(dec[ok]))
+            X = np.c_[x[ok], y[ok], np.ones(ok.sum())]
+            ce = np.linalg.lstsq(X, (ra[ok] - np.median(ra[ok]))
+                                 * np.cos(d0), rcond=None)[0]
+            cn = np.linalg.lstsq(X, dec[ok] - np.median(dec[ok]),
+                                 rcond=None)[0]
+            pa_disp = float(np.degrees(np.arctan2(ce[1], cn[1])) % 360)
+            self._pa[e] = (roll, pa_disp)
+        return self._pa[e]
 
     def band_image(self, band):
         """Coadd of `band` in µJy per pixel (cached), or None."""
@@ -662,9 +696,15 @@ class Inspector(QtWidgets.QMainWindow):
         self.dc.addItem(self.dc_mark)
         self._limit_view(self.dc, nx, ny)
         self.dc.scene().sigMouseClicked.connect(self._dc_click)
-        self.dc_cap = card(self._with_slider(
-            self.dc, "dc", self._slider_from_pct(99.8)),
-            f"Direct image · {self.S.refband}")
+        dbox = QtWidgets.QVBoxLayout()
+        dbox.setSpacing(3)
+        dbox.addWidget(self._with_slider(
+            self.dc, "dc", self._slider_from_pct(99.8)), 1)
+        dbox.addLayout(self._build_band_strip())
+        self.dc_cap = card(dbox, f"Direct image · {self.S.refband}")
+        self._dc_title = next((lab for lab in self.dc_cap.findChildren(
+            QtWidgets.QLabel) if lab.objectName() == "section"), None)
+        self._dc_band = self.S.refband
         self.top_split.addWidget(self.dc_cap)
         self._build_linked_grism()
         self.top_split.addWidget(self.gd_card)
@@ -749,38 +789,9 @@ class Inspector(QtWidgets.QMainWindow):
         self.top_split.addWidget(self.info_card)
         self.top_split.setStretchFactor(3, 1)
 
-        # spectra: 2D panels (each resizable) | 1D plot, sharing the
-        # wavelength axis
-        self.spec_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
-        self.p2d_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
-        self.spec_split.addWidget(self.p2d_split)
-        self.p2d = []
-        self.p2d_rows = []
-        labels = ["data − bkg", "contam", "cleaned"]
-        kinds = [0, 1, 2] if self.S.n_exp <= 2 else [2]
-        for e, name in enumerate(self.S.names):
-            for j in kinds:
-                lab = labels[j]
-                pw = pg.PlotWidget()
-                pw.setBackground(T["panel"])
-                pw.setMinimumHeight(28)
-                p = pw.getPlotItem()
-                self._style_plot(p, show_bottom=False)
-                p.getAxis("left").setWidth(int(self.AXW * self.fscale))
-                p.getAxis("left").setStyle(showValues=False)
-                p.setMouseEnabled(x=True, y=False)
-                p.setMenuEnabled(False)
-                im = pg.ImageItem()
-                im.setColorMap(self._cmap(T["cmap_contam"] if j == 1
-                                          else T["cmap_2d"]))
-                p.addItem(im)
-                row = self._panel_row(pw, f"exp {e + 1}\n{lab}",
-                                      key=f"p2d{len(self.p2d)}",
-                                      default=self._slider_from_pct(
-                                          99.5 if j == 1 else 99.7))
-                self.p2d_split.addWidget(row)
-                self.p2d_rows.append(row)
-                self.p2d.append((p, im, e, j))
+        # spectra: 2D panels (each resizable, scrollable when there are
+        # many) | 1D plot, sharing the wavelength axis
+        self._build_2d_area()
         self.p1_widget = pg.PlotWidget()
         self.p1_widget.setBackground(T["panel"])
         self.p1_widget.setMinimumHeight(120)
@@ -796,13 +807,16 @@ class Inspector(QtWidgets.QMainWindow):
                                       "double-click resets")
         self.spec_split.setStretchFactor(0, 1)
         self.spec_split.setStretchFactor(1, 1)
-        for p, _, _, _ in self.p2d:
-            p.setXLink(self.p1)
+        self._rebuild_2d()
         self.p1.scene().sigMouseClicked.connect(self._spec_click)
         self.p1.vb.sigRangeChanged.connect(self._place_labels)
         self.legend = None
         self._labels = []
-        self.spec_card = card(self.spec_split, "Spectra")
+        spec_box = QtWidgets.QVBoxLayout()
+        spec_box.setSpacing(4)
+        spec_box.addLayout(self._p2d_controls)
+        spec_box.addWidget(self.spec_split, 1)
+        self.spec_card = card(spec_box, "Spectra")
         self._build_grism_panel()
         self.vsplit.addWidget(self.gr_card)
         self.vsplit.addWidget(self.spec_card)
@@ -1438,6 +1452,283 @@ class Inspector(QtWidgets.QMainWindow):
         self.status.showMessage(f"Selected ID {sid} · \"Open in Inspector\" "
                                 f"(or Ctrl+1) to vet it")
 
+
+    # ------------------------------------------------------ 2D panels
+    P2D_KINDS = {3: ("data (no subtraction, asinh)", "raw"),
+                 0: ("data − background", "data − bkg"),
+                 1: ("contamination model", "contam"),
+                 2: ("cleaned: data − bkg − contamination", "cleaned")}
+    P2D_ORDER = (3, 0, 1, 2)
+    P2D_MIN_H = 50        # minimum height of a 2D panel (x font scale)
+
+    def _build_2d_area(self):
+        """The 2D-spectrum area: a row of switches for which panels each
+        exposure shows, then the panels themselves in a scroll area (they
+        share the 1D plot's wavelength axis)."""
+        self.spec_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        self.p2d_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        self.p2d_split.setChildrenCollapsible(False)
+        self.p2d_scroll = QtWidgets.QScrollArea()
+        self.p2d_scroll.setWidgetResizable(True)
+        self.p2d_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self.p2d_scroll.setHorizontalScrollBarPolicy(
+            QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.p2d_scroll.setWidget(self.p2d_split)
+        self.spec_split.addWidget(self.p2d_scroll)
+        self.p2d = []
+        self.p2d_rows = []
+        self._p2d_slider_vals = {}
+        saved = str(self.settings.value("panels2d/kinds", "")).strip()
+        if saved:
+            kinds = [int(v) for v in saved.split(",") if v.strip().isdigit()
+                     and int(v) in self.P2D_KINDS]
+        else:
+            kinds = [0, 1, 2] if self.S.n_exp <= 4 else [0, 2]
+        self.p2d_kinds = kinds or [2]
+        ctl = QtWidgets.QHBoxLayout()
+        ctl.setSpacing(4)
+        lab = QtWidgets.QLabel("2D panels per exposure:")
+        lab.setObjectName("subtitle")
+        ctl.addWidget(lab)
+        self.p2d_btns = {}
+        for j in self.P2D_ORDER:
+            full, short = self.P2D_KINDS[j]
+            b = QtWidgets.QPushButton(short)
+            b.setCheckable(True)
+            b.setChecked(j in self.p2d_kinds)
+            b.setToolTip(full)
+            b.toggled.connect(self._p2d_kinds_changed)
+            self.p2d_btns[j] = b
+            ctl.addWidget(b)
+        self.win_btn = QtWidgets.QPushButton("extraction window")
+        self.win_btn.setCheckable(True)
+        self.win_btn.setChecked(str(self.settings.value(
+            "panels2d/window", "true")).lower() == "true")
+        self.win_btn.setToolTip(
+            "dashed lines: the cross-dispersion range holding 90 % of the "
+            "source's model profile, which carries the optimal-extraction "
+            "weight; anything else inside it (an interloper) affects the "
+            "1D spectrum")
+        self.win_btn.toggled.connect(self._win_toggled)
+        ctl.addWidget(self.win_btn)
+        ctl.addStretch(1)
+        self.p2d_note = QtWidgets.QLabel()
+        self.p2d_note.setObjectName("subtitle")
+        ctl.addWidget(self.p2d_note)
+        self._p2d_controls = ctl
+
+    def _p2d_kinds_changed(self, *_):
+        kinds = [j for j in self.P2D_ORDER if self.p2d_btns[j].isChecked()]
+        if not kinds:                      # keep at least one
+            self.p2d_btns[2].blockSignals(True)
+            self.p2d_btns[2].setChecked(True)
+            self.p2d_btns[2].blockSignals(False)
+            kinds = [2]
+        self.p2d_kinds = kinds
+        self.settings.setValue("panels2d/kinds",
+                               ",".join(str(j) for j in kinds))
+        self._rebuild_2d()
+        if hasattr(self, "k"):
+            self._draw_2d()
+            self._place_2d()
+
+    def _win_toggled(self, on):
+        self.settings.setValue("panels2d/window", "true" if on else "false")
+        for row in self.p2d:
+            for ln in row[4]:
+                ln.setVisible(on and ln.property_ok)
+
+    def _rebuild_2d(self):
+        """(Re)create one 2D panel per exposure and selected kind."""
+        T = self.T
+        for key in list(self.sliders):
+            if key.startswith("p2d_"):
+                self._p2d_slider_vals[key] = self.sliders[key].value()
+                self.sliders.pop(key)
+                self._level_src.pop(key, None)
+        for row in self.p2d_rows:
+            row.setParent(None)
+            row.deleteLater()
+        for lab in list(self._panel_labels):
+            if getattr(lab, "is_p2d", False):
+                self._panel_labels.remove(lab)
+        self.p2d, self.p2d_rows = [], []
+        for e, name in enumerate(self.S.names):
+            roll, pa_d = self.S.exposure_pa(e)
+            for j in self.p2d_kinds:
+                short = self.P2D_KINDS[j][1]
+                pw = pg.PlotWidget()
+                pw.setBackground(T["panel"])
+                pw.setMinimumHeight(int(self.P2D_MIN_H * self.fscale))
+                p = pw.getPlotItem()
+                self._style_plot(p, show_bottom=False)
+                p.getAxis("left").setWidth(int(self.AXW * self.fscale))
+                p.getAxis("left").setStyle(showValues=False)
+                p.setMouseEnabled(x=True, y=False)
+                p.setMenuEnabled(False)
+                im = pg.ImageItem()
+                im.setColorMap(self._cmap(T["cmap_contam"] if j == 1 else
+                                          T["cmap_raw"] if j == 3 else
+                                          T["cmap_2d"]))
+                p.addItem(im)
+                lines = []
+                for _ in range(2):
+                    ln = pg.InfiniteLine(angle=0, pen=pg.mkPen(
+                        T["window"], width=1.2,
+                        style=QtCore.Qt.PenStyle.DashLine))
+                    ln.property_ok = False
+                    ln.setVisible(False)
+                    p.addItem(ln, ignoreBounds=True)
+                    lines.append(ln)
+                key = f"p2d_{e}_{j}"
+                default = self._p2d_slider_vals.get(
+                    key, self._slider_from_pct(99.5 if j == 1 else 99.7))
+                row = self._panel_row(
+                    pw, f"exp {e + 1}\n{short}\nPA {roll:.1f}°",
+                    key=key, default=default)
+                lab = row.findChild(QtWidgets.QLabel)
+                if lab is not None:
+                    lab.is_p2d = True
+                    lab.setToolTip(
+                        f"exposure {e + 1}: {name}\n"
+                        f"telescope position angle (roll_ref) {roll:.2f}°\n"
+                        f"dispersion direction on the sky: PA {pa_d:.1f}° "
+                        f"E of N\n(observation angles, not the source's "
+                        f"morphological PA)")
+                self.p2d_split.addWidget(row)
+                self.p2d_rows.append(row)
+                self.p2d.append((p, im, e, j, lines))
+                p.setXLink(self.p1)
+        n = len(self.p2d)
+        self.p2d_split.setMinimumHeight(
+            n * int((self.P2D_MIN_H + 4) * self.fscale))
+        self.p2d_split.setSizes([100] * n)
+        self.p2d_note.setText(
+            f"{self.S.n_exp} exposure(s) × {len(self.p2d_kinds)} = {n} "
+            "panels · scroll for more" if n > 6 else "")
+
+
+    # ------------------------------------------------ band cutouts (#13)
+    def _build_band_strip(self):
+        """A row of small cutouts, one per filter plus a colour (RGB)
+        composite, under the direct image: a source that drops out of a
+        band shows here. Click one to show that band in the panel above."""
+        from romangrism import plotting as pl_
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(3)
+        self.band_thumbs = []
+        bands = list(self.S.bands)
+        self._rgb_bands = pl_.pick_rgb_bands(bands)
+        items = bands + (["RGB"] if self._rgb_bands else [])
+        for b in items:
+            col = QtWidgets.QVBoxLayout()
+            col.setSpacing(0)
+            gw = pg.GraphicsLayoutWidget()
+            gw.setBackground(self.T["panel"])
+            sz = int(58 * self.fscale)
+            gw.setFixedSize(sz, sz)
+            vb = gw.addViewBox(lockAspect=True)
+            vb.setMouseEnabled(False, False)
+            vb.setMenuEnabled(False)
+            im = pg.ImageItem()
+            vb.addItem(im)
+            lab = QtWidgets.QLabel(b)
+            lab.setObjectName("panellabel")
+            lab.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+            col.addWidget(gw)
+            col.addWidget(lab)
+            row.addLayout(col)
+            gw.setToolTip(f"{b}: click to show this band above" if b != "RGB"
+                          else "colour composite (red/green/blue = "
+                          + "/".join(self._rgb_bands or ()) + ")")
+            gw.scene().sigMouseClicked.connect(
+                lambda ev, b=b: self._show_band(b))
+            self.band_thumbs.append((b, vb, im, lab))
+        row.addStretch(1)
+        return row
+
+    def _band_cut(self, b, x, y, h):
+        img = self.S.band_image(b)
+        if img is None:
+            return None
+        ny, nx = img.shape
+        ix, iy = int(round(x)), int(round(y))
+        y0, y1 = max(iy - h, 0), min(iy + h + 1, ny)
+        x0, x1 = max(ix - h, 0), min(ix + h + 1, nx)
+        return np.asarray(img[y0:y1, x0:x1], float)
+
+    def _draw_band_strip(self):
+        if not getattr(self, "band_thumbs", None):
+            return
+        S, k = self.S, self.k
+        t = S.t[0]
+        x, y = float(S.xr[k]), float(S.yr[k])
+        (xa, xb), _ = self._dc_home()
+        h = int(np.clip(0.5 * (xb - xa), 12, 60))
+        for b, vb, im, lab in self.band_thumbs:
+            if b == "RGB":
+                ims = [S.band_image(c) for c in self._rgb_bands]
+                if any(i is None for i in ims):
+                    im.clear()
+                    continue
+                rgb = _rgb_array(ims, x, y, h)
+                im.setImage(np.transpose(rgb, (1, 0, 2)), levels=(0, 255))
+            else:
+                c = self._band_cut(b, x, y, h)
+                if c is None or not np.isfinite(c).any():
+                    im.clear()
+                    lab.setText(f"{b}\nno data")
+                    continue
+                fin = np.isfinite(c)
+                med = np.median(c[fin])
+                sig = 1.4826 * np.median(np.abs(c[fin] - med)) or 1.0
+                d = np.arcsinh((np.where(fin, c, med) - med) / (2 * sig))
+                im.setImage(d.T, levels=(np.percentile(d, 5),
+                                         max(np.percentile(d, 99.7), 1.0)))
+                im.setColorMap(self._cmap(self.T["cmap_img"]))
+                f, fe = float(t[f"flux_{b}"][k]), float(t[f"fluxerr_{b}"][k])
+                sn = f / fe if np.isfinite(fe) and fe > 0 else np.nan
+                drop = np.isfinite(sn) and sn < 3
+                lab.setText(f"{b}\nS/N {sn:.0f}" if np.isfinite(sn) else b)
+                lab.setStyleSheet(f"color: {self.T['bad']};" if drop else "")
+                lab.setToolTip(f"{b}: {f:.2f} ± {fe:.2f} DN/s (segment)"
+                               + ("  — below 3σ: drop-out candidate"
+                                  if drop else ""))
+            vb.autoRange(padding=0)
+
+    def _show_band(self, b):
+        """Show filter `b` (or the RGB composite's red band) in the main
+        direct-image panel."""
+        if b == "RGB":
+            return
+        img = self.S.band_image(b)
+        if img is None:
+            return
+        if not hasattr(self, "_disp_cache"):
+            self._disp_cache = {self.S.refband: self.S.direct_disp}
+        if b not in self._disp_cache:
+            fin = np.isfinite(img) & (img != 0)
+            v = img[fin][::97]
+            med = np.median(v)
+            sig = 1.4826 * np.median(np.abs(v - med)) or 1.0
+            with np.errstate(invalid="ignore"):
+                self._disp_cache[b] = np.where(
+                    fin, np.arcsinh((img - med) / (2 * sig)),
+                    np.nan).astype(np.float32)
+        self._dc_band = b
+        self.dc_img.setImage(self._disp_cache[b], autoLevels=False)
+        if self._dc_title is not None:
+            self._dc_title.setText(f"DIRECT IMAGE · {b}")
+        x, y = float(self.S.xr[self.k]), float(self.S.yr[self.k])
+        ix, iy = int(round(x)), int(round(y))
+        cut = self._disp_cache[b][max(iy - 60, 0):iy + 61,
+                                  max(ix - 60, 0):ix + 61]
+        self._register_levels("dc", self.dc_img, cut, 8)
+        for bb, vb, im, lab in self.band_thumbs:
+            f = lab.font()
+            f.setBold(bb == b)
+            lab.setFont(f)
+
     # ------------------------------------------- linked image panels
     @staticmethod
     def _limit_view(pw, nx, ny):
@@ -1734,11 +2025,11 @@ class Inspector(QtWidgets.QMainWindow):
     def default_layout(self):
         W, H = max(self.width(), 1200), max(self.height(), 800)
         self.hsplit_main.setSizes([int(0.285 * W), int(0.715 * W)])
-        self.vsplit.setSizes([int(0.25 * H), int(0.24 * H), int(0.51 * H)])
+        self.vsplit.setSizes([int(0.25 * H), int(0.17 * H), int(0.58 * H)])
         self.top_split.setSizes([260, 300, 300,
                                  max(380, int(0.75 * W) - 860)])
         n2 = len(self.p2d)
-        self.spec_split.setSizes([int(0.22 * H), int(0.29 * H)])
+        self.spec_split.setSizes([int(0.31 * H), int(0.22 * H)])
         self.p2d_split.setSizes([100] * n2)
 
     def restore_layout(self, geometry=True):
@@ -1833,7 +2124,7 @@ class Inspector(QtWidgets.QMainWindow):
         for p, left, bottom, show_bottom in self._styled_plots:
             self._style_plot(p, left=left, bottom=bottom,
                              show_bottom=show_bottom, register=False)
-        for p, _, _, _ in self.p2d:
+        for p, *_ in self.p2d:
             p.getAxis("left").setWidth(int(self.AXW * self.fscale))
         self.p1.getAxis("left").setWidth(int(self.AXW * self.fscale))
         for lab in self._panel_labels:
@@ -2044,9 +2335,12 @@ class Inspector(QtWidgets.QMainWindow):
         self.hyp.clear()
         if zi:
             for h in zi["hypotheses"]:
-                self.hyp.addItem(f"{pretty(h['name'])}   z = {h['z']:.4f}   "
-                                 f"(score {h['score']:.1f}, prior "
-                                 f"{h['prior']:.0f})", (h["name"], h["z"]))
+                pz_ = (f", photo-z {h['lnp_phot']:+.1f}"
+                       if self.S.photoz_prior else "")
+                self.hyp.addItem(
+                    f"{pretty(h['name'])}   z = {h['z']:.4f}   (posterior "
+                    f"{h['posterior']:.1f} = lines {h['score']:.1f}, prior "
+                    f"{h['prior']:.1f}{pz_})", (h["name"], h["z"]))
             if "+" in zi["line"]:
                 self.hyp.insertItem(0, f"{pretty(zi['line'])}   z = "
                                     f"{zi['z']:.4f}   (line pair)",
@@ -2175,6 +2469,7 @@ class Inspector(QtWidgets.QMainWindow):
     def _draw_all(self):
         self._draw_info()
         self._draw_direct()
+        self._draw_band_strip()
         self._draw_2d()
         self._draw_grism()
         self._draw_spectra()
@@ -2216,6 +2511,25 @@ class Inspector(QtWidgets.QMainWindow):
             chips.append(badge("point source", T["border"], T["text"]))
         if chips:
             rows.append(" ".join(chips))
+        # issue #11: say where the displayed redshift comes from
+        if zi or v:
+            if v:
+                how = (f"your visual redshift ({v['verdict']}); pipeline: "
+                       f"{pretty(zi['line'])} z {zi['z']:.4f}" if zi else
+                       "your visual redshift")
+            elif abs(self.z - zi["z"]) > 1e-4 or self.line_id != zi["line"]:
+                how = "your current choice (not saved yet)"
+            else:
+                how = zi.get("basis", zi["method"])
+                if zi.get("line_lines_only") and \
+                        zi["line_lines_only"] != zi["line"]:
+                    how += (f"; lines alone prefer "
+                            f"{pretty(zi['line_lines_only'])}")
+            rows.append(f"<span style='color:{mut}'>z shown:</span> "
+                        f"<span style='color:{T['text']}'>{how}</span>")
+            self.info.setToolTip(
+                "<pre>" + (zi.get("basis_detail", "") if zi else "")
+                + "</pre>")
         pzi = S.photoz_of(ida)
         if pzi is not None:
             zp, z16, z84, zgrid, pz = pzi
@@ -2342,31 +2656,61 @@ class Inspector(QtWidgets.QMainWindow):
     def _draw_2d(self):
         self._cuts = {}
         from scipy.ndimage import gaussian_filter
-        for p, im, e, j in self.p2d:
+
+        from romangrism.extract import extraction_window
+        win_on = self.win_btn.isChecked()
+        for p, im, e, j, lines in self.p2d:
             if e not in self._cuts:
                 self._cuts[e] = self._cut_for(e)
             c, k = self._cuts[e]
+            key = f"p2d_{e}_{j}"
             if c is None:
                 im.clear()
+                for ln in lines:
+                    ln.property_ok = False
+                    ln.setVisible(False)
                 continue
-            arr = {0: c["sci"] + c["others"], 1: c["others"],
-                   2: c["sci"]}[j]
-            arr = np.where(c["good"], arr, 0.0).T        # (cols, rows)
-            clean = np.where(c["good"], c["sci"], 0.0)
-            if self.smooth2d:
-                arr = gaussian_filter(arr, 0.8)
-                clean = gaussian_filter(clean, 0.8)
-            im.setImage(arr, autoLevels=False)
-            key = f"p2d{[q[1] for q in self.p2d].index(im)}"
-            if j == 1:
-                self._register_levels(key, im, arr[arr > 0], 0, abs_lo=0.0)
+            if j == 3:
+                # issue #10: the data as observed (no background or
+                # contamination subtraction), asinh stretch about the
+                # cutout's own sky level and noise
+                raw = np.asarray(c["raw"], float)
+                fin = np.isfinite(raw)
+                med = np.nanmedian(raw[fin]) if fin.any() else 0.0
+                sig = 1.4826 * np.nanmedian(np.abs(raw[fin] - med)) \
+                    if fin.any() else 1.0
+                sig = sig if sig > 0 else 1.0
+                arr = np.arcsinh((np.where(fin, raw, med) - med)
+                                 / (2.0 * sig)).T
+                if self.smooth2d:
+                    arr = gaussian_filter(arr, 0.8)
+                im.setImage(arr, autoLevels=False)
+                self._register_levels(key, im, arr[fin.T], 1)
             else:
-                self._register_levels(key, im, clean[c["good"]], 2)
+                arr = {0: c["sci"] + c["others"], 1: c["others"],
+                       2: c["sci"]}[j]
+                arr = np.where(c["good"], arr, 0.0).T    # (cols, rows)
+                clean = np.where(c["good"], c["sci"], 0.0)
+                if self.smooth2d:
+                    arr = gaussian_filter(arr, 0.8)
+                    clean = gaussian_filter(clean, 0.8)
+                im.setImage(arr, autoLevels=False)
+                if j == 1:
+                    self._register_levels(key, im, arr[arr > 0], 0,
+                                          abs_lo=0.0)
+                else:
+                    self._register_levels(key, im, clean[c["good"]], 2)
+            # issue #8: the extraction window
+            lo, hi = extraction_window(c)
+            for ln, v in zip(lines, (lo, hi)):
+                ln.setValue(v)
+                ln.property_ok = True
+                ln.setVisible(win_on)
         self._place_2d()
 
     def _place_2d(self):
         """Map each 2D image's row axis onto the current wavelength axis."""
-        for p, im, e, j in self.p2d:
+        for p, im, e, j, _ in self.p2d:
             c, k = self._cuts.get(e, (None, None))
             if c is None or im.image is None:
                 continue
@@ -2421,6 +2765,14 @@ class Inspector(QtWidgets.QMainWindow):
             self._labels.append((ti, xpos))
         sid = int(S.spec[0]["ID"][k])
         ks = [(e, S.row(e, sid)) for e in range(S.n_exp)]
+        # inverse-variance stack of all exposures (bold), and the 1-sigma
+        # noise of what is shown as the reference spectrum, in red
+        # (issue #12)
+        from romangrism.combine import stack_spectra
+        have = [(e, kk) for e, kk in ks if kk is not None and e < len(S.spec)]
+        stk = (stack_spectra([(S.spec[e]["WAVE"][kk], S.spec[e]["FLAM"][kk],
+                               S.spec[e]["FLAM_ERR"][kk]) for e, kk in have])
+               if len(have) > 1 else None)
         for e, kk in ks:
             if kk is None or e >= len(S.spec):
                 continue
@@ -2440,11 +2792,10 @@ class Inspector(QtWidgets.QMainWindow):
             ok = np.isfinite(w) & np.isfinite(fl)
             x = w[ok] * f
             if e == 0:
-                band = pg.FillBetweenItem(
-                    pg.PlotDataItem(x, (fl - er)[ok]),
-                    pg.PlotDataItem(x, (fl + er)[ok]),
-                    brush=pg.mkBrush(*T["band"]))
-                p.addItem(band)
+                if stk is None:
+                    oke = ok & np.isfinite(er)
+                    p.plot(w[oke] * f, er[oke], pen=pg.mkPen(
+                        T["noise"], width=1.2), name="1σ noise")
                 okc = ok & np.isfinite(co)
                 p.plot(w[okc] * f, co[okc], pen=pg.mkPen(T["contam"],
                                                         width=1.2),
@@ -2454,8 +2805,19 @@ class Inspector(QtWidgets.QMainWindow):
                     T["model"], width=1.8, style=QtCore.Qt.PenStyle.DashLine),
                     name="continuum model")
             p.plot(x, fl[ok], pen=pg.mkPen(T["exp"][e % len(T["exp"])],
-                                           width=1.1),
+                                           width=1.1 if stk is None else 0.9),
                    name=f"exposure {e + 1}")
+        if stk is not None:
+            ws, fs_, es = stk["wave"], stk["flam"] * 1e19, stk["err"] * 1e19
+            if self.smooth > 1:
+                kern = np.ones(self.smooth) / self.smooth
+                fs_ = np.convolve(np.nan_to_num(fs_), kern, "same")
+                es = es / np.sqrt(self.smooth)
+            oks = np.isfinite(fs_) & np.isfinite(es)
+            p.plot(ws[oks] * f, es[oks], pen=pg.mkPen(T["noise"], width=1.3),
+                   name="1σ noise (stack)")
+            p.plot(ws[oks] * f, fs_[oks], pen=pg.mkPen(T["stack"], width=2.6),
+                   name="stack")
         if self.picked_obs is not None:
             p.addItem(pg.InfiniteLine(self.picked_obs * f, angle=90,
                                       pen=pg.mkPen(T["pick"], width=1.5)))
@@ -2473,6 +2835,10 @@ class Inspector(QtWidgets.QMainWindow):
         title += ("&nbsp;&nbsp;&nbsp;" + "".join(
             sw(T["exp"][e % len(T["exp"])], f"exposure {e + 1}")
             for e in range(S.n_exp))
+                  + (sw(T["stack"], "<b>inverse-variance stack</b>")
+                     if stk is not None else "")
+                  + sw(T["noise"], "1σ noise" + (" (stack)" if stk is not None
+                                                 else ""))
                   + sw(T["model"], "continuum model", True)
                   + sw(T["contam"], "subtracted contamination")
                   + sw(T["pick"], "picked feature"))
@@ -2486,6 +2852,12 @@ class Inspector(QtWidgets.QMainWindow):
         (x0, x1), (y0, y1) = self.p1.vb.viewRange()
         for ti, x in self._labels:
             ti.setPos(x, y1 - 0.02 * (y1 - y0))
+
+
+def _rgb_array(images, x, y, half):
+    """8-bit RGB cutout, as in the PDF report's colour stamp."""
+    from romangrism import plotting as pl_
+    return pl_.rgb_cutout(images, x, y, half)[0]
 
 
 def _robust_range(vals, lo=0.5, hi=99.8, pad=0.15):
@@ -2513,6 +2885,10 @@ def main():
     ap.add_argument("--group", default=None,
                     help="exposure group (detector + roll, e.g. "
                          "wfi01_pa164p9); default: the first")
+    ap.add_argument("--no-photoz-prior", action="store_true",
+                    help="choose between single-line identifications from "
+                         "the line evidence and prior only (default: also "
+                         "use the photo-z p(z), when available)")
     ap.add_argument("--screenshot", default=None,
                     help="render the start source to this PNG and exit")
     args = ap.parse_args()
@@ -2520,7 +2896,8 @@ def main():
     app.setFont(pick_font(10 * DEFAULT_FONT_SCALE))
     app.setStyle("Fusion")
     print("loading pipeline products...")
-    S = Session(args.datadir, args.outdir, group=args.group)
+    S = Session(args.datadir, args.outdir, group=args.group,
+                photoz_prior=not args.no_photoz_prior)
     if len(S.groups) > 1:
         print(f"groups: {', '.join(S.groups)}; showing {S.group} "
               "(use --group to choose)")

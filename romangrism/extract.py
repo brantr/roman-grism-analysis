@@ -59,7 +59,8 @@ def cutout(fm, i, data, bkg, err, bad, half=None, col_offset=0):
     """Rectified (trace-following) 2D cutout for source i.
 
     Returns dict with rows (detector y), rprime, xcen, cols (2D detector x),
-    sci, own, others, var, good (all nrow x ncol), or None."""
+    sci, own, others, var, good, raw (the data before any background or
+    contamination subtraction) and bkg (all nrow x ncol), or None."""
     pieces = fm.source_image(i)
     if not pieces:
         return None
@@ -98,9 +99,27 @@ def cutout(fm, i, data, bkg, err, bad, half=None, col_offset=0):
         var > 0)
     sci = np.where(good, sci, 0.0)
     var = np.where(good, var, np.inf)
+    raw = np.where(inside, data[rc, cc], np.nan)
     return dict(rows=rows, rprime=rprime, xcen=xcen, cols=cols, sci=sci,
                 own=own, others=np.where(inside, others, 0.0), var=var,
-                good=good, half=half)
+                good=good, half=half, raw=raw,
+                bkg=np.where(inside, bkg[rc, cc], np.nan))
+
+
+def extraction_window(c, frac=0.9):
+    """Cross-dispersion offsets (pixels from the trace centre) enclosing
+    `frac` of the source's model profile, summed along the trace: the
+    region that carries the optimal-extraction weight. The optimal weights
+    extend over the whole cutout (+-half) but fall to ~0 outside this."""
+    prof = np.clip(np.asarray(c["own"], float), 0, None).sum(0)
+    half = c["half"]
+    offs = np.arange(-half, half + 1, dtype=float)
+    if prof.sum() <= 0:
+        return -2.0, 2.0
+    cdf = np.cumsum(prof) / prof.sum()
+    lo = np.interp(0.5 - frac / 2, cdf, offs + 0.5) - 0.5
+    hi = np.interp(0.5 + frac / 2, cdf, offs + 0.5) + 0.5
+    return float(lo), float(hi)
 
 
 def optimal_1d(c, min_profile_frac=0.5):

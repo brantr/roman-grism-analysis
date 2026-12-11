@@ -191,7 +191,11 @@ def source_redshifts(C, specs, t0):
                         method="single line, companion test")
         else:
             continue
-        margin = (hyps[0]["score"] - max(h["score"] for h in hyps[1:])
+        for h in hyps:
+            h["lnp_phot"] = 0.0
+            h["posterior"] = h["total"]
+        # margin in the same quantity as the ranking (data + prior)
+        margin = (hyps[0]["total"] - max(h["total"] for h in hyps[1:])
                   if len(hyps) > 1 else np.inf)
         res[sid] = dict(z=best["z"], line=best["name"], method=best["method"],
                         lam_primary=float(prim["wave"]),
@@ -201,5 +205,84 @@ def source_redshifts(C, specs, t0):
                         if "single_exposure" in rows.colnames else False,
                         margin=margin,
                         ambiguous=bool("z=" not in pair and len(hyps) > 1
-                                       and margin < 2.0))
+                                       and margin < AMBIGUOUS_MARGIN),
+                        basis=_basis(best["method"], best["name"], hyps,
+                                     pair, False)[0],
+                        basis_detail=_basis(best["method"], best["name"],
+                                            hyps, pair, False)[1])
     return res
+
+
+AMBIGUOUS_MARGIN = 2.0   # ln-odds below which the best ID is "ambiguous"
+
+
+def _basis(method, name, hyps, pair, with_photoz):
+    """How the adopted redshift was chosen: (short, detailed) text."""
+    if method == "line pair":
+        return (f"line pair ({pair.strip()})",
+                f"two lines at the wavelength ratio of a known pair "
+                f"({pair.strip()}) fix the redshift")
+    h = hyps[0] if hyps else None
+    if h is None:
+        return "single line", "single line"
+    terms = "lines + prior" + (" + photo-z" if with_photoz else "")
+    short = f"single line, best posterior ({terms})"
+    rows = []
+    for x in hyps:
+        rows.append(f"{x['name']:>11s} z={x['z']:.4f}  posterior "
+                    f"{x['posterior']:6.1f} = lnL {x['score']:6.1f} "
+                    f"+ prior {x['prior']:4.1f}"
+                    + (f" + photo-z {x['lnp_phot']:5.1f}" if with_photoz
+                       else ""))
+    detail = ("single line: each identification is scored by\n"
+              "  ln L (do its companion lines appear at the expected\n"
+              "  ratios?) + ln prior (how common the line is)"
+              + ("\n  + ln p_phot (photo-z probability near that z,\n"
+                 "    relative to the best)" if with_photoz else "")
+              + "\nthe highest posterior is shown:\n" + "\n".join(rows))
+    return short, detail
+
+
+def apply_photoz(res, photoz_of, dz=0.05, floor=1e-4):
+    """Fold photometric-redshift information into the choice between line
+    identifications of single-line sources.
+
+    For each hypothesis the photo-z probability that z lies within
+    +-dz(1+z) of the hypothesis redshift is computed; relative to the best
+    hypothesis, its log is added to the line evidence and prior:
+
+        posterior = ln L(companion lines) + ln prior(line) + ln p_phot
+
+    Hypotheses are re-ranked by this posterior, the adopted z/line follow
+    the best one, and `ambiguous` is recomputed from the posterior margin.
+    Line pairs are unchanged (their redshift is fixed by the pair).
+    `photoz_of(sid)` returns (z_phot, z16, z84, zgrid, p) or None.
+    Returns the number of sources whose identification changed."""
+    from .photoz import p_at
+    changed = 0
+    for sid, info in res.items():
+        hyps = info.get("hypotheses") or []
+        info["line_lines_only"] = info["line"]
+        info["z_lines_only"] = info["z"]
+        if info["method"] == "line pair" or not hyps:
+            continue
+        pzi = photoz_of(sid)
+        if pzi is None:
+            continue
+        ph = p_at(pzi[3], pzi[4], [h["z"] for h in hyps], dz=dz)
+        top = max(ph.max(), floor)
+        for h, p in zip(hyps, ph):
+            h["lnp_phot"] = float(np.log(max(p, floor) / top))
+            h["posterior"] = h["total"] + h["lnp_phot"]
+        hyps.sort(key=lambda d: (-d["posterior"], -d["n_tested"]))
+        best = hyps[0]
+        if best["name"] != info["line"]:
+            changed += 1
+        info["z"], info["line"] = best["z"], best["name"]
+        info["margin"] = (best["posterior"] - hyps[1]["posterior"]
+                          if len(hyps) > 1 else np.inf)
+        info["ambiguous"] = bool(len(hyps) > 1
+                                 and info["margin"] < AMBIGUOUS_MARGIN)
+        info["basis"], info["basis_detail"] = _basis(
+            info["method"], best["name"], hyps, "", True)
+    return changed

@@ -62,15 +62,22 @@ def _smooth(fl, n):
     return np.convolve(np.nan_to_num(fl), k, "same")
 
 
+NOISE_COLOR = "#e03131"
+STACK_COLOR = "#000000"
+
+
 def plot_spectrum(ax, spectra, z, title="", line_label="", rest=True,
                   smooth=1, show_model=True, units=1e-19,
                   lam_obs_range=(9900.0, 19400.0), fs=None, top_axis=True,
-                  line_names=True):
+                  line_names=True, stack=None):
     """One source's 1D spectra.
 
     spectra: list of dict(wave, flam, err, model=None, label, color) in
     observed Å and erg/s/cm²/Å. z: redshift (0 -> observed frame).
-    fs: font size (pt) for labels; default from rcParams."""
+    stack: optional dict(wave, flam, err) — the inverse-variance stack of
+    the exposures, drawn bold; its 1-sigma noise is drawn in red (without
+    a stack, the noise of the first spectrum is). fs: font size (pt) for
+    labels; default from rcParams."""
     import matplotlib as mpl
     fs = fs or mpl.rcParams["font.size"]
     f = 1.0 / (1 + z) if (rest and z > 0) else 1.0
@@ -81,10 +88,13 @@ def plot_spectrum(ax, spectra, z, title="", line_label="", rest=True,
         er = (np.asarray(s["err"], float) / units / np.sqrt(max(smooth, 1))
               if s.get("err") is not None else None)
         ok = np.isfinite(w) & np.isfinite(fl)
-        if i == 0 and er is not None:
-            ax.fill_between(w[ok] * f, (fl - er)[ok], (fl + er)[ok],
-                            color="0.86", lw=0, label="1σ (exp 1)")
-        ax.plot(w[ok] * f, fl[ok], color=s.get("color", "k"), lw=0.8,
+        if i == 0 and er is not None and stack is None:
+            oke = ok & np.isfinite(er)
+            ax.plot(w[oke] * f, er[oke], color=NOISE_COLOR, lw=0.9,
+                    label="1σ noise", drawstyle="steps-mid")
+        ax.plot(w[ok] * f, fl[ok], color=s.get("color", "k"),
+                lw=0.8 if stack is None else 0.6,
+                alpha=1.0 if stack is None else 0.75,
                 label=s.get("label"), drawstyle="steps-mid")
         if show_model and s.get("model") is not None and i == 0:
             mo = np.asarray(s["model"], float) / units
@@ -94,6 +104,17 @@ def plot_spectrum(ax, spectra, z, title="", line_label="", rest=True,
         inner = ok & (w > lam_obs_range[0] + 350) & (w < lam_obs_range[1]
                                                      - 350)
         ys.append(fl[inner])
+    if stack is not None:
+        ws = np.asarray(stack["wave"], float)
+        fsk = _smooth(np.asarray(stack["flam"], float) / units, smooth)
+        esk = np.asarray(stack["err"], float) / units / np.sqrt(
+            max(smooth, 1))
+        oks = np.isfinite(ws) & np.isfinite(fsk) & np.isfinite(esk)
+        ax.plot(ws[oks] * f, esk[oks], color=NOISE_COLOR, lw=0.9,
+                label="1σ noise (stack)", drawstyle="steps-mid")
+        ax.plot(ws[oks] * f, fsk[oks], color=STACK_COLOR, lw=1.7,
+                label="inverse-variance stack", drawstyle="steps-mid",
+                zorder=5)
     ax.axhline(0, color="0.6", lw=0.6)
     yy = np.concatenate(ys) if ys else np.array([0, 1])
     yy = yy[np.isfinite(yy)]
@@ -164,7 +185,8 @@ def plot_2d(ax, arr, good, wave, z, half, vmin, vmax, cmap="magma",
     ax.tick_params(labelbottom=False, length=2)
 
 
-def plot_stamp(ax, img, x, y, segm=None, sid=None, half=24, label=""):
+def plot_stamp(ax, img, x, y, segm=None, sid=None, half=24, label="",
+               scalebar=True):
     """Direct-image stamp centred on (x, y) with the segment outlined."""
     ny, nx = img.shape
     ix, iy = int(round(x)), int(round(y))
@@ -185,11 +207,12 @@ def plot_stamp(ax, img, x, y, segm=None, sid=None, half=24, label=""):
     ax.set_ylim(iy - half - 0.5, iy + half + 0.5)
     ax.set_xticks([])
     ax.set_yticks([])
-    # 1 arcsec scale bar (0.11 arcsec/px)
-    bx, by = ix - half + 3, iy - half + 3
-    ax.plot([bx, bx + 1 / 0.11], [by, by], color="k", lw=1.8)
-    ax.text(bx + 0.5 / 0.11, by + 1.5, '1"', ha="center", va="bottom",
-            fontsize="small")
+    if scalebar:
+        # 1 arcsec scale bar (0.11 arcsec/px)
+        bx, by = ix - half + 3, iy - half + 3
+        ax.plot([bx, bx + 1 / 0.11], [by, by], color="k", lw=1.8)
+        ax.text(bx + 0.5 / 0.11, by + 1.5, '1"', ha="center", va="bottom",
+                fontsize="small")
     if label:
         ax.set_title(label, fontsize="medium")
 
@@ -214,12 +237,13 @@ def pick_rgb_bands(available):
     return r, g, bl
 
 
-def plot_rgb(ax, images, x, y, half=24, bands=("R", "G", "B"), Q=6.0,
-             smooth=0.9, label=True):
-    """Colour stamp (Lupton et al. 2004 asinh stretch) from three images
-    in the same flux units (e.g. µJy/pix), red = longest wavelength.
-    A local background is removed per band; the stretch follows the
-    source's brightness so faint and bright sources both look right."""
+def rgb_cutout(images, x, y, half=24, Q=6.0, smooth=0.9):
+    """8-bit colour cutout centred on (x, y) from three images in the same
+    flux units (red = longest wavelength), Lupton et al. (2004) asinh
+    stretch. A local background is removed per band and each band's black
+    point is set at ~1 sigma of its own noise, so the noisier (redder)
+    bands do not speckle the background; the stretch follows the source's
+    brightness. Returns (rgb [ny, nx, 3] uint8, (x0, x1, y0, y1))."""
     from astropy.stats import sigma_clipped_stats
     from astropy.visualization import make_lupton_rgb
     from scipy.ndimage import gaussian_filter
@@ -232,20 +256,26 @@ def plot_rgb(ax, images, x, y, half=24, bands=("R", "G", "B"), Q=6.0,
         c = np.nan_to_num(np.asarray(im[y0:y1, x0:x1], float))
         if smooth:
             c = gaussian_filter(c, smooth)
-        # background level and noise of the smoothed band
         _, med, sd = sigma_clipped_stats(c, sigma=2.5)
         chans.append(c - med)
         sig.append(sd)
-    # black point ~1 sigma of each band's own noise: the noisier (redder)
-    # bands do not speckle the background
     chans = [np.clip(c - 1.0 * s_, 0, None) for c, s_ in zip(chans, sig)]
     tot = (chans[0] + chans[1] + chans[2]) / 3
     cy, cx = iy - y0, ix - x0
     core = tot[max(cy - 3, 0):cy + 4, max(cx - 3, 0):cx + 4]
     peak = np.nanmax(core) if core.size else np.nanmax(tot)
     stretch = max(0.12 * peak, 2.0 * float(np.mean(sig)), 1e-6)
-    rgb = make_lupton_rgb(chans[0], chans[1], chans[2], minimum=0.0,
-                          stretch=stretch, Q=Q)
+    with np.errstate(invalid="ignore", divide="ignore"):  # 0/0 = black
+        rgb = make_lupton_rgb(chans[0], chans[1], chans[2], minimum=0.0,
+                              stretch=stretch, Q=Q)
+    return rgb, (x0, x1, y0, y1)
+
+
+def plot_rgb(ax, images, x, y, half=24, bands=("R", "G", "B"), Q=6.0,
+             smooth=0.9, label=True):
+    """Draw `rgb_cutout` on a matplotlib axis, with a 1" scale bar."""
+    rgb, (x0, x1, y0, y1) = rgb_cutout(images, x, y, half, Q, smooth)
+    ix, iy = int(round(x)), int(round(y))
     ax.imshow(rgb, origin="lower", interpolation="nearest",
               extent=[x0 - 0.5, x1 - 0.5, y0 - 0.5, y1 - 0.5])
     ax.set_xlim(ix - half - 0.5, ix + half + 0.5)
@@ -304,7 +334,7 @@ def source_block(fig, spec, S, sid, zi, fs, rest=True, smooth=1,
     # block works at any size: header, the 2D title and the 1D legend
     bh = spec.get_position(fig).height * fig.get_figheight()
     pt = fs / 72.0
-    head_in = 5.0 * pt
+    head_in = 6.3 * pt
     title_in = 1.9 * pt
     leg_in = 2.0 * pt
     body_in = max(bh - head_in, 1.0)
@@ -324,7 +354,7 @@ def source_block(fig, spec, S, sid, zi, fs, rest=True, smooth=1,
     method = "line pair" if zi["method"] == "line pair" else "single line"
     head = (f"ID {sid}   ·   z = {z:.4f}  ({pretty(line)}, {method})")
     lc = LINE_COLORS.get(line.split("+")[0], "k")
-    hax.text(0.0, 0.86, head, fontsize=1.25 * fs, fontweight="bold",
+    hax.text(0.0, 0.88, head, fontsize=1.25 * fs, fontweight="bold",
              color=lc, va="center", transform=hax.transAxes)
     t = S.t[0]
     fl = "  ".join(f"{b} {t['flux_' + b][k0]:.2f}" for b in S.bands
@@ -337,12 +367,25 @@ def source_block(fig, spec, S, sid, zi, fs, rest=True, smooth=1,
         *_lines_of(S, sid)))
     if pzi is not None:
         l2 += f"   ·   photo-z {pzi[0]:.2f}  [{pzi[1]:.2f}–{pzi[2]:.2f}]"
-    hax.text(0.0, 0.50, l1, fontsize=0.8 * fs, color="0.3", va="center",
+    hax.text(0.0, 0.60, l1, fontsize=0.8 * fs, color="0.3", va="center",
              transform=hax.transAxes)
-    hax.text(0.0, 0.25, l2, fontsize=0.8 * fs, color="0.3", va="center",
+    hax.text(0.0, 0.40, l2, fontsize=0.8 * fs, color="0.3", va="center",
              transform=hax.transAxes)
+    # issue #11: how the redshift shown was chosen
+    if v:
+        how = (f"your visual redshift (verdict {v['verdict']}); pipeline: "
+               f"{pretty(zi['line'])} z {zi['z']:.4f}, "
+               f"{zi.get('basis', zi['method'])}")
+    else:
+        how = zi.get("basis", zi["method"])
+        if zi.get("line_lines_only") and zi["line_lines_only"] != zi["line"]:
+            how += (f" — lines alone would prefer "
+                    f"{pretty(zi['line_lines_only'])} "
+                    f"(z {zi['z_lines_only']:.4f})")
+    hax.text(0.0, 0.20, "z shown: " + how, fontsize=0.8 * fs, color="0.15",
+             va="center", transform=hax.transAxes)
     if flags:
-        hax.text(1.0, 0.86, "   ".join(flags).upper(), fontsize=0.85 * fs,
+        hax.text(1.0, 0.88, "   ".join(flags).upper(), fontsize=0.85 * fs,
                  color="white", fontweight="bold", ha="right", va="center",
                  transform=hax.transAxes,
                  bbox=dict(boxstyle="round,pad=0.3", fc="#e67700",
@@ -357,28 +400,44 @@ def source_block(fig, spec, S, sid, zi, fs, rest=True, smooth=1,
     w_src = max(float(t["bbox_xmax"][k0] - t["bbox_xmin"][k0]),
                 float(t["bbox_ymax"][k0] - t["bbox_ymin"][k0])) + 1
     half = int(np.clip(1.6 * w_src + 6, 14, 40))
+    # issue #13: a stamp in every band (drop-outs show), plus colour
     rgbb = pick_rgb_bands(S.bands) if hasattr(S, "band_image") else None
     ims = [S.band_image(b) for b in rgbb] if rgbb else None
     if ims is not None and any(im is None for im in ims):
         ims = None
-    if ims is not None:
-        st = gridspec.GridSpecFromSubplotSpec(1, 2, subplot_spec=left[1],
-                                              wspace=0.06)
-        sax = fig.add_subplot(st[0])
-        rax = fig.add_subplot(st[1])
-    else:
-        sax = fig.add_subplot(left[1])
-        rax = None
-    plot_stamp(sax, S.direct, S.xr[k0], S.yr[k0], S.segm, sid, half=half,
-               label="")
-    sax.set_title(f"{S.refband}", fontsize=0.85 * fs, pad=0.35 * fs)
-    sax.set_aspect("equal", adjustable="box")
-    if rax is not None:
-        plot_rgb(rax, ims, S.xr[k0], S.yr[k0], half=half, bands=rgbb,
-                 label=False)
-        rax.set_title(f"RGB = {rgbb[0]}/{rgbb[1]}/{rgbb[2]}",
-                      fontsize=0.85 * fs, pad=0.35 * fs)
-        rax.set_aspect("equal", adjustable="box")
+    tiles = list(S.bands) + (["RGB"] if ims is not None else [])
+    ncol = 3 if len(tiles) > 4 else 2 if len(tiles) > 1 else 1
+    nrow = int(np.ceil(len(tiles) / ncol))
+    st = gridspec.GridSpecFromSubplotSpec(nrow, ncol, subplot_spec=left[1],
+                                          wspace=0.06, hspace=0.18)
+    sax = rax = None
+    for j, b in enumerate(tiles):
+        ax_ = fig.add_subplot(st[j // ncol, j % ncol])
+        if b == "RGB":
+            plot_rgb(ax_, ims, S.xr[k0], S.yr[k0], half=half, bands=rgbb,
+                     label=False)
+            ax_.set_title("RGB " + "/".join(x[1:] for x in rgbb),
+                          fontsize=0.7 * fs, pad=0.2 * fs)
+            rax = ax_
+        else:
+            img = S.direct if b == S.refband else (
+                S.band_image(b) if hasattr(S, "band_image") else None)
+            if img is None:
+                ax_.axis("off")
+                continue
+            plot_stamp(ax_, img, S.xr[k0], S.yr[k0],
+                       S.segm if b == S.refband else None, sid, half=half,
+                       label="", scalebar=(j == 0))
+            f_, fe_ = float(t[f"flux_{b}"][k0]), float(t[f"fluxerr_{b}"][k0])
+            sn = f_ / fe_ if np.isfinite(fe_) and fe_ > 0 else np.nan
+            drop = np.isfinite(sn) and sn < 3
+            ax_.set_title(f"{b} · S/N {sn:.0f}" if np.isfinite(sn) else b,
+                          fontsize=0.7 * fs, pad=0.2 * fs,
+                          color="#c92a2a" if drop else "0.1",
+                          fontweight="bold" if drop else "normal")
+            if sax is None:
+                sax = ax_
+        ax_.set_aspect("equal", adjustable="box")
     pax = fig.add_subplot(left[3])
     if pzi is not None:
         hyps = [(h["name"], h["z"]) for h in zi.get("hypotheses", [])]
@@ -400,7 +459,9 @@ def source_block(fig, spec, S, sid, zi, fs, rest=True, smooth=1,
         height_ratios=[title_in] + [h2d] * n2d + [leg_in, h1d, 2.6 * pt],
         hspace=0.0)
     labels = {0: "data − background", 1: "contamination model",
-              2: "cleaned (data − bkg − contamination)"}
+              2: "cleaned (data − bkg − contamination)",
+              3: "data, no subtraction (asinh)"}
+    from .extract import extraction_window
     ax1 = fig.add_subplot(right[n2d + 2])
     axes2d = []
     ip = 0
@@ -418,22 +479,44 @@ def source_block(fig, spec, S, sid, zi, fs, rest=True, smooth=1,
         vals = clean[np.isfinite(clean)]
         vmin, vmax = (np.percentile(vals, [3, 99.6]) if vals.size
                       else (0, 1))
+        roll = (S.exposure_pa(e) if hasattr(S, "exposure_pa")
+                else (np.nan, np.nan))
+        lo_w, hi_w = extraction_window(c)
         for j in kinds:
             ax = fig.add_subplot(right[ip + 1], sharex=ax1)
-            arr = {0: c["sci"] + c["others"], 1: c["others"],
-                   2: c["sci"]}[j]
-            plot_2d(ax, arr, good, S.spec[e]["WAVE"][k], z, c["half"],
-                    vmin, vmax, cmap="magma", rest=rest, smooth=smooth2d)
-            ax.text(0.004, 0.9, f"exp {e + 1} · {labels[j]}",
+            if j == 3:
+                raw = np.asarray(c["raw"], float)
+                fin = np.isfinite(raw)
+                med = np.nanmedian(raw[fin]) if fin.any() else 0.0
+                sg = (1.4826 * np.nanmedian(np.abs(raw[fin] - med))
+                      if fin.any() else 1.0) or 1.0
+                arr = np.arcsinh((np.where(fin, raw, med) - med) / (2 * sg))
+                plot_2d(ax, arr, fin, S.spec[e]["WAVE"][k], z, c["half"],
+                        np.percentile(arr[fin], 1) if fin.any() else 0,
+                        np.percentile(arr[fin], 99.7) if fin.any() else 1,
+                        cmap="gray", rest=rest, smooth=smooth2d)
+            else:
+                arr = {0: c["sci"] + c["others"], 1: c["others"],
+                       2: c["sci"]}[j]
+                plot_2d(ax, arr, good, S.spec[e]["WAVE"][k], z, c["half"],
+                        vmin, vmax, cmap="magma", rest=rest,
+                        smooth=smooth2d)
+            # issue #8: extraction window (90 % of the model profile)
+            for yv in (lo_w, hi_w):
+                ax.axhline(yv, color="#66d9e8", lw=0.8, ls=(0, (4, 3)))
+            pa_txt = (f" · PA {roll[0]:.1f}°" if np.isfinite(roll[0])
+                      else "")
+            ax.text(0.004, 0.9, f"exp {e + 1}{pa_txt} · {labels[j]}",
                     transform=ax.transAxes, ha="left", va="top",
                     fontsize=0.72 * fs, color="white",
                     bbox=dict(boxstyle="round,pad=0.18",
                               fc=EXP_COLORS[e % 6], ec="none", alpha=0.85))
             ax.tick_params(labelleft=False, labelbottom=False)
             if ip == 0:
-                ax.set_title("extracted 2D grism spectra (same stretch per "
-                             "exposure; cross-dispersion ±"
-                             f"{c['half']} px)", fontsize=0.82 * fs,
+                ax.set_title(f"extracted 2D spectra · ±{c['half']} px · "
+                             "same stretch per exposure · dashed: "
+                             "extraction window · PA: telescope position "
+                             "angle", fontsize=0.78 * fs,
                              loc="left", color="0.3", pad=0.35 * fs)
             axes2d.append(ax)
             ip += 1
@@ -445,10 +528,17 @@ def source_block(fig, spec, S, sid, zi, fs, rest=True, smooth=1,
                           model=A["FLAM_MODEL"][k] if j == 0 else None,
                           label=f"exp {e + 1} ({S.names[e]})",
                           color=EXP_COLORS[e % 6]))
+    from .combine import stack_spectra
+    stk = (stack_spectra([(S.spec[e]["WAVE"][k], S.spec[e]["FLAM"][k],
+                           S.spec[e]["FLAM_ERR"][k]) for e, k in rows])
+           if len(rows) > 1 else None)
+    if stk is not None:
+        for sp in specs:
+            sp["err"] = None
     plot_spectrum(ax1, specs, z, rest=rest, smooth=smooth, fs=fs,
-                  top_axis=False)
+                  top_axis=False, stack=stk)
     ax1.legend(loc="lower left", bbox_to_anchor=(0.0, 1.0),
-               ncol=len(specs) + 2, frameon=False, fontsize=0.75 * fs,
+               ncol=len(specs) + 4, frameon=False, fontsize=0.75 * fs,
                handlelength=1.6, columnspacing=1.2, borderaxespad=0.15)
     return dict(header=hax, stamp=sax, rgb=rax, pz=pax, spec=ax1,
                 panels2d=axes2d)
