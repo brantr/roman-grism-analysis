@@ -26,6 +26,7 @@ python grism_extract.py calibrate -i data/L2 -o outputs
 python grism_extract.py model     -i data/L2 -o outputs
 python grism_extract.py extract   -i data/L2 -o outputs
 python grism_extract.py lines     -i data/L2 -o outputs
+python grism_extract.py limits    -i data/L2 -o outputs   # optional: line-flux sensitivity
 python grism_extract.py photoz    -i data/L2 -o outputs   # optional: EAZY photo-z
 
 python grism_gui.py -i data/L2 -o outputs                    # inspect and vet
@@ -313,7 +314,75 @@ are single lines, read by default as Hα at 0.5 < z < 1.9. With one line,
 [OIII] at higher redshift is often equally plausible, and the GUI is where
 that is decided.
 
-### 7. `photoz` – photometric redshifts and the grism comparison
+### 7. `limits` – emission-line flux sensitivity
+
+(`romangrism/linelimits.py`)
+
+This step measures how faint a line the data can detect, three ways.
+
+**Limits from the error arrays.** The line search runs a Gaussian matched
+filter, as wide as the source, on each count-rate spectrum. Its noise for
+a line of that profile k is σ_C = 1/√(Σ kᵢ²/eᵢ²), where eᵢ are the
+per-row count-rate errors. The row calibration converts this to flux,
+σ_F = σ_C × (FLAM_ERR/COUNTS_ERR) × Δλ. This is computed for every source
+and wavelength, and for each exposure.
+
+The catalog needs S/N ≥ 5 in each exposure, so its 5σ limit is
+5 × σ_F of the worse exposure. The 5σ limit of the combined spectrum is
+also given.
+
+**Noise calibration.** The matched-filter S/N of line-free stretches has a
+core width of 1.064, so the errors are about 6 % too small. The tails are
+heavy: |S/N| > 5 occurs in 0.66 % of independent elements, about 10⁴ times
+more often than for Gaussian noise. Both signs occur equally, so these are
+artefacts, not lines; it is what the cleanliness tests and the
+two-exposure confirmation are for.
+
+**Completeness.** 2293 Gaussian lines, as wide as their source, were added
+to the real spectra of 1200 galaxies. The detection was then rerun with
+the catalog's criteria. The detector-position tests (structure map and
+shared features) cannot be applied to 1D injections; they remove a few per
+cent more.
+
+![Line-flux sensitivity](docs/images/11_line_limits.png)
+
+**For the test data** (2 × 190 s), at 1.5 µm:
+
+| sources | catalog 5σ (both exposures) | 5σ, combined spectrum | 50 % complete | 90 % complete |
+|---|---|---|---|---|
+| compact (2669) | 1.3 | 0.94 | 1.9 | 3.5 |
+| small (961) | 1.9 | – | 2.6 | 4.7 |
+| medium (672) | 2.7 | – | 4.3 | 8.8 |
+| extended (584) | 4.7 | – | 8.9 | – |
+| all galaxies | 1.6 | 1.15 | 2.4 | 9.4 |
+
+All fluxes are in units of 10⁻¹⁶ erg s⁻¹ cm⁻². The limits are about 1.6×
+higher at the blue end (1.05 µm) and 1.3× higher at the red end (1.9 µm),
+where the throughput is lower.
+
+**Reading the numbers:**
+- **Recovery needs more than 5σ.** It reaches 50 % at about 6.5 × σ_F of
+  the worse exposure, because a line at "5σ" fails the S/N ≥ 5 cut in
+  each exposure about half the time.
+- **Bright lines are not all recovered.** Recovery levels off at 95–97 %,
+  because the cleanliness tests reject lines that sit on contamination or
+  neighbours' features.
+- **Detected lines match the predicted limits.** The confirmed lines all
+  lie above the compact-source curve, and the faintest sit on it, at about
+  1.3×10⁻¹⁶.
+- **Comparison with the Roman HLSS reference.** The reference survey
+  design reaches 1×10⁻¹⁶ at 6.5σ, which is 1.5×10⁻¹⁷ per σ. The combined
+  spectrum here gives 1.9–2.3×10⁻¹⁷ per σ for compact to median galaxies.
+
+Outputs:
+- `line_limits_<group>.fits`: σ_F per source and exposure on a wavelength
+  grid, with the 5σ limits.
+- `line_completeness_<group>.fits`: the completeness curves.
+- `line_fluxes_<group>.fits` and `.csv`: measured fluxes and errors of the
+  confirmed lines.
+- The plot is made by `scripts/plot_line_limits.py`.
+
+### 8. `photoz` – photometric redshifts and the grism comparison
 
 (`romangrism/photoz.py`)
 
@@ -360,7 +429,7 @@ z = 2.80, but its photometry clearly prefers z ≈ 0.5, which is
 identification by more than 5:1. The GUI shows each source's p(z) next to
 its line hypotheses.
 
-### 8. Inspection GUI
+### 9. Inspection GUI
 
 (`grism_gui.py`)
 
@@ -405,6 +474,9 @@ Verdicts, visual redshifts and comments are saved to
 | `unmodelled_<grism>.fits` | model | residual features not on any trace |
 | `spec1d_<grism>.fits` | extract | 1D spectra of every source |
 | `line_candidates_<group>.fits`, `.csv` | lines | confirmed lines, identifications, redshifts |
+| `line_limits_<group>.fits` | limits | 1σ line flux per source, exposure and wavelength; 5σ limits; noise calibration |
+| `line_completeness_<group>.fits` | limits | completeness of injected lines vs flux, by source size |
+| `line_fluxes_<group>.fits`, `.csv` | limits | measured fluxes of the confirmed lines |
 | `photoz_<group>.fits` | photoz | photo-z of every source (PHOTOZ table, ZGRID, PZ = p(z) per source) |
 | `photoz_specz_<group>.fits`, `.csv`, `.png` | photoz | photo-z vs grism redshift and line-ID odds for the line galaxies |
 | `eazy_<group>/` | photoz | EAZY inputs: photometry, filter file, translate file |
@@ -442,10 +514,11 @@ grism_extract.py           pipeline command line (one sub-command per step)
 grism_gui.py               inspection GUI
 romangrism/                library: io, frames, detect, trace, sensitivity,
                            calibrate, forward, extract, lines, zguess,
-                           photoz, plotting
+                           linelimits, photoz, plotting
 romangrism/refdata/        official effective areas, dispersion and edge tables,
                            BT-Settl dwarf templates
-scripts/                   metadata summary, line-candidate and photo-z plots,
+scripts/                   metadata summary, line-candidate, line-limit and
+                           photo-z plots,
                            README figures
 docs/findings.md           detailed results log
 docs/images/               figures used in this README

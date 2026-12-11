@@ -535,3 +535,55 @@ near-infrared bands at S/N ≈ 10–25, not a bias.
 
 These are the first candidates to re-check in the GUI. ID 4419 ([OII],
 z = 2.80, against a photo-z of 0.55–0.65) is the clearest case.
+
+## Emission-line flux sensitivity
+
+`grism_extract.py limits` computes the line-flux sensitivity from the
+search's own matched-filter noise:
+σ_F = Δλ · (FLAM_ERR/COUNTS_ERR) / √(Σ k²/e²), for a Gaussian line as
+wide as the source. It then checks the result two ways.
+
+**Noise calibration.** The S/N of line-free elements has a core width of
+1.064, so the errors are about 6 % too small. The tails are heavy and
+symmetric: |S/N| > 5 occurs in 0.66 % of elements, against 6×10⁻⁷ for
+Gaussian noise. This sets the false-positive floor that the cleanliness
+tests and the two-exposure confirmation have to remove.
+
+**5σ limits at 1.5 µm,** in 10⁻¹⁷ erg s⁻¹ cm⁻², for S/N ≥ 5 in each of
+the two 190 s exposures:
+
+| sources | 5σ limit |
+|---|---|
+| compact | 13.3 |
+| small | 18.7 |
+| medium | 27.2 |
+| extended | 47.3 |
+| median galaxy | 16.3 |
+
+The combined spectrum would reach 11.5 for the median galaxy and 9.4 for
+compact ones. Relative to 1.5 µm, the limits are 1.6× higher at 1.1 µm and
+1.33× higher at 1.9 µm.
+
+**Injection–recovery.** Lines were injected into 1200 galaxies (2293
+trials) and the search rerun with the catalog's criteria. The completeness
+is:
+
+| sources | 50 % | 80 % | 90 % |
+|---|---|---|---|
+| all galaxies | 2.44 | 5.0 | 9.4 |
+| compact | 1.9 | – | 3.5 |
+| extended | 8.9 | – | – |
+
+These are in units of 10⁻¹⁶ erg s⁻¹ cm⁻²; for extended sources 90 % is
+not reached. Recovery is 50 % at 6.5 × σ_F of the worse exposure, and it
+levels off at 95 %; the remaining loss comes from the cleanliness tests on
+contaminated positions.
+
+**Consistency.** The 52 confirmed lines have measured fluxes of 1.3×10⁻¹⁶
+to about 1.5×10⁻¹⁴ (median 2.6×10⁻¹⁶). They all lie above the
+compact-source limit curve.
+
+**Comparison with the Roman HLSS reference.** The reference survey
+(Wang et al. 2022) reaches 1×10⁻¹⁶ at 6.5σ, which is 1.5×10⁻¹⁷ per σ. These
+two exposures give 1.9 (compact) to 2.3 (median) ×10⁻¹⁷ per σ in the
+combined spectrum.

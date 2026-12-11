@@ -15,6 +15,10 @@ Steps (run in order; each writes to the output directory):
               (spec1d_<name>.fits).
     lines   - emission-line candidates, confirmed across exposures
               (line_candidates.fits / .csv).
+    limits  - emission-line flux sensitivity: 1-sigma line-flux errors of
+              every source vs wavelength, the noise calibration of the
+              line search, and its completeness from injected lines
+              (line_limits_<group>.fits, line_completeness_<group>.fits).
     photoz  - photometric redshifts of every source from the direct-image
               photometry with EAZY (needs only `detect`); if `lines` has
               been run, compares them with the grism line redshifts
@@ -27,6 +31,7 @@ Example:
     python grism_extract.py model -i data/L2 -o outputs
     python grism_extract.py extract -i data/L2 -o outputs
     python grism_extract.py lines -i data/L2 -o outputs
+    python grism_extract.py limits -i data/L2 -o outputs
     python grism_extract.py photoz -i data/L2 -o outputs
 """
 import argparse
@@ -255,6 +260,170 @@ def run_lines(args):
               f" with a line-pair identification")
 
 
+SIZE_CLASSES = (("compact", 0.0, 1.31), ("small", 1.31, 2.0),
+                ("medium", 2.0, 3.0), ("extended", 3.0, 1e9))
+
+
+def run_limits(args):
+    """Line-flux sensitivity per group: per-source limits, noise
+    calibration and injection-recovery completeness."""
+    from astropy.table import Table
+    from romangrism import lines as L
+    from romangrism import linelimits as LL
+    from romangrism import trace as tr
+    from romangrism.util import load_json, nan_ok
+    groups = groups_of(plan(args.datadir, args.ref))
+    for gname, ps in groups.items():
+        t0 = time.time()
+        names = [tag(p["grism"], p) for p in ps]
+        have = [os.path.exists(os.path.join(args.outdir,
+                                            f"spec1d_{n}.fits"))
+                for n in names]
+        names = [n for n, h in zip(names, have) if h]
+        if not names:
+            print(f"{gname}: no spectra (run extract first)")
+            continue
+        specs = [Table(fits.getdata(os.path.join(args.outdir,
+                                                 f"spec1d_{n}.fits")))
+                 for n in names]
+        t = Table.read(os.path.join(args.outdir, f"sources_{names[0]}.fits"))
+        cals = [load_json(os.path.join(args.outdir, f"calib_{n}.json"))
+                for n in names]
+        lam = (max(c["adopted"]["lam_blue_edge_A"] for c in cals),
+               min(c["adopted"]["lam_red_edge_predicted_A"] for c in cals))
+        star = tr.point_like(t)
+        id2k = [{int(v): k for k, v in enumerate(A["ID"])} for A in specs]
+        nexp = len(specs)
+        grid = LL.WAVE_GRID
+        rows_all, recs = [], []
+        for i in range(len(t)):
+            sid = int(t["id"][i])
+            rows = [(e, m[sid]) for e, m in enumerate(id2k) if sid in m]
+            if not rows:
+                continue
+            sg = L.source_sigma_rows(t, i)
+            sf = LL.source_limits(specs, rows, sg, grid)
+            full = np.full((nexp, len(grid)), np.nan)
+            for j, (e, _) in enumerate(rows):
+                full[e] = sf[j]
+            with nan_ok():       # wavelengths an exposure does not cover
+                worst = np.where(np.isfinite(full).all(0),
+                                 np.nanmax(full, 0), np.nan)
+                comb = 1 / np.sqrt(np.nansum(1 / full ** 2, 0))
+                comb[~np.isfinite(full).any(0)] = np.nan
+            size = next(n for n, lo, hi in SIZE_CLASSES if lo <= sg < hi)
+            recs.append(dict(id=sid, sigma_rows=sg, size_class=size,
+                             is_star=bool(star[i]), n_exp=len(rows),
+                             sig1_F=full, lim5_catalog=5 * worst,
+                             lim5_combined=5 * comb))
+            if len(rows) == nexp and not star[i]:
+                rows_all.append((sid, rows, sg))
+        T = Table(rows=[{k: v for k, v in r.items()} for r in recs])
+        T.meta["GROUP"] = gname
+        T.meta["WAVEGRID"] = ",".join(f"{g:.0f}" for g in grid)
+        T.meta["NOTE"] = ("sig1_F: 1-sigma line flux [erg/s/cm2] per "
+                          "exposure on WAVEGRID for a line with the source's "
+                          "width; lim5_catalog = 5 x worst exposure (the "
+                          "catalog needs S/N>=5 in each); lim5_combined = "
+                          "5-sigma of the combined spectrum")
+        # noise calibration of the matched-filter S/N
+        Cpath = os.path.join(args.outdir, f"line_candidates_{gname}.fits")
+        excl = {}
+        if os.path.exists(Cpath):
+            for r in Table.read(Cpath):
+                excl.setdefault(int(r["id"]), []).append(float(r["wave"]))
+        width, med, v = LL.snr_noise_width(specs, t, rows_all, lam,
+                                           exclude=excl)
+        T.meta["SNRWIDTH"] = round(width, 4)
+        T.meta["SNRMED"] = round(med, 4)
+        T.meta["TAIL5"] = float(np.mean(np.abs(v) > 5))
+        hy, hx = np.histogram(np.clip(v, -9.99, 9.99),
+                              bins=np.arange(-10, 10.01, 0.25), density=True)
+        T.meta["HISTY"] = ",".join(f"{y:.3e}" for y in hy)
+        T.write(os.path.join(args.outdir, f"line_limits_{gname}.fits"),
+                overwrite=True)
+        # measured fluxes of the confirmed lines (same matched filter)
+        if os.path.exists(Cpath):
+            C = Table.read(Cpath)
+            sg_of = {r["id"]: r["sigma_rows"] for r in recs}
+            rows_of = {int(t["id"][i]): [(e, m[int(t["id"][i])]) for e, m in
+                                         enumerate(id2k) if int(t["id"][i])
+                                         in m] for i in range(len(t))}
+            fx = [LL.measure_line(specs, rows_of[int(r["id"])],
+                                  sg_of[int(r["id"])], float(r["wave"]))
+                  for r in C]
+            F = Table()
+            for c in ("id", "wave", "snr_min", "is_star", "pair_id"):
+                F[c] = C[c]
+            F["flux"] = [f[0] for f in fx]
+            F["flux_err"] = [f[1] for f in fx]
+            F["snr_combined"] = [f[0] / f[1] if f[1] > 0 else np.nan
+                                 for f in fx]
+            F["flux_exp"] = [",".join(f"{v:.3e}" for v in f[2]) for f in fx]
+            F.meta["NOTE"] = ("line flux [erg/s/cm2] from the matched filter "
+                              "(Gaussian of the source's width) on the "
+                              "continuum-subtracted spectrum, inverse-"
+                              "variance mean of the exposures")
+            for ext in ("fits", "csv"):
+                F.write(os.path.join(args.outdir,
+                                     f"line_fluxes_{gname}.{ext}"),
+                        overwrite=True)
+        # completeness from injected lines (needs >= 2 exposures for the
+        # catalog's confirmation criterion; otherwise single exposure)
+        rng = np.random.default_rng(5)
+        cand = rows_all if nexp >= 2 else [
+            (r["id"], [(0, id2k[0][r["id"]])], r["sigma_rows"])
+            for r in recs if not r["is_star"]]
+        cand = [cand[i] for i in rng.permutation(len(cand))[:1200]]
+        fl = np.geomspace(3e-17, 3e-15, 21)
+        R = LL.inject_recover(specs, cand, lam, fl, n_per=2,
+                              nsig=5.0 if nexp >= 2 else 7.0)
+        size_of = {r["id"]: r["size_class"] for r in recs}
+        sz = np.array([size_of[s] for s in R["sid"]])
+        out = Table()
+        out["flux"] = fl
+        out["complete_all"] = R["rec"].mean(1)
+        for n, _, _ in SIZE_CLASSES:
+            m = sz == n
+            out[f"complete_{n}"] = (R["rec"][:, m].mean(1) if m.any()
+                                    else np.nan)
+        x = fl[:, None] / R["pred"][None, :]
+        bins = np.array([2, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20, 30, 50, 100])
+        rec_x = [R["rec"][(x >= a) & (x < b)].mean() if ((x >= a) & (x < b)
+                                                         ).any() else np.nan
+                 for a, b in zip(bins[:-1], bins[1:])]
+        out.meta["GROUP"] = gname
+        out.meta["NTRIAL"] = int(R["rec"].shape[1])
+        out.meta["NSRC"] = len(cand)
+        for lev in (0.5, 0.8, 0.9):
+            out.meta[f"F{int(lev * 100)}"] = LL.completeness_flux(
+                fl, out["complete_all"], lev)
+        out.meta["PLATEAU"] = float(out["complete_all"][-1])
+        out.meta["XBINS"] = ",".join(str(b) for b in bins)
+        out.meta["XREC"] = ",".join(f"{r:.4f}" for r in rec_x)
+        out.write(os.path.join(args.outdir,
+                               f"line_completeness_{gname}.fits"),
+                  overwrite=True)
+        gal = ~T["is_star"] & (T["n_exp"] == nexp)
+        j15 = int(np.argmin(np.abs(grid - 15000)))
+        print(f"{gname}: {nexp} exposure(s); matched-filter S/N noise width "
+              f"{width:.3f} (|S/N|>5 in {100 * T.meta['TAIL5']:.2f} % of "
+              f"line-free elements)")
+        print(f"  5-sigma line flux at 1.5 um (median galaxy): catalog "
+              f"{np.nanmedian(T['lim5_catalog'][gal][:, j15]):.2e}, combined "
+              f"{np.nanmedian(T['lim5_combined'][gal][:, j15]):.2e} "
+              f"erg/s/cm2")
+        for n, _, _ in SIZE_CLASSES:
+            m = gal & (T["size_class"] == n)
+            if m.any():
+                print(f"    {n:9s} ({m.sum():4d}): catalog "
+                      f"{np.nanmedian(T['lim5_catalog'][m][:, j15]):.2e}")
+        print(f"  completeness (injected lines, {out.meta['NTRIAL']} trials): "
+              f"50 % at {out.meta['F50']:.2e}, 80 % at {out.meta['F80']:.2e},"
+              f" 90 % at {out.meta['F90']:.2e}; plateau "
+              f"{100 * out.meta['PLATEAU']:.0f} % ({time.time() - t0:.0f}s)")
+
+
 def run_photoz(args):
     """EAZY photometric redshifts per group, and the comparison with the
     grism redshifts of the line galaxies."""
@@ -363,7 +532,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("step", choices=["detect", "trace", "calibrate", "model",
-                                    "extract", "lines", "photoz"])
+                                    "extract", "lines", "limits",
+                                    "photoz"])
     ap.add_argument("-i", "--input", dest="datadir", default="data/L2",
                     help="directory of L2 *_cal.asdf files (searched "
                          "recursively; default data/L2)")
@@ -378,7 +548,7 @@ def main():
     {"detect": run_detect, "trace": run_trace,
      "calibrate": run_calibrate, "model": run_model,
      "extract": run_extract, "lines": run_lines,
-     "photoz": run_photoz}[args.step](args)
+     "limits": run_limits, "photoz": run_photoz}[args.step](args)
 
 
 if __name__ == "__main__":

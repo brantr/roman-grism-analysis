@@ -51,7 +51,8 @@ def setup_style(base=10.0):
         "savefig.bbox": None, "figure.dpi": 100,
         "axes.unicode_minus": True, "mathtext.fontset": "custom",
         "mathtext.rm": "sans", "mathtext.it": "sans:italic",
-        "mathtext.bf": "sans:bold"})
+        "mathtext.bf": "sans:bold", "mathtext.cal": "sans",
+        "mathtext.sf": "sans", "mathtext.tt": "sans"})
 
 
 def _smooth(fl, n):

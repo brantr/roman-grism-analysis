@@ -222,6 +222,13 @@ def main():
                         os.path.join(a.dest, "10_photoz_specz.png")],
                        check=False, capture_output=True)
 
+    # 11. line-flux sensitivity (if `limits` has been run)
+    if os.path.exists(os.path.join(a.outdir, f"line_limits_{group}.fits")):
+        subprocess.run([sys.executable, "scripts/plot_line_limits.py", "-o",
+                        a.outdir, "--group", group, "--out",
+                        os.path.join(a.dest, "11_line_limits.png"),
+                        "--dpi", "100"], check=False, capture_output=True)
+
     # 9. GUI screenshot (off-screen)
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
     subprocess.run([sys.executable, "grism_gui.py", "-i", a.datadir, "-o",
