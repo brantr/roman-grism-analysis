@@ -11,3 +11,4 @@ PyQt6
 pyqtgraph
 packaging
 eazy
+dust_attenuation @ git+https://github.com/karllark/dust_attenuation.git
