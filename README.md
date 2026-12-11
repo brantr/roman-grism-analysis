@@ -52,6 +52,10 @@ Sans, DejaVu Sans (Inter recommended: https://rsms.me/inter/).
   header progress bar. Check the contamination panels: a "line" that sits on
   a compact feature there (e.g. another source's zeroth order) is not real.
 
+Fonts default to 125 %; use the **Format** menu (or `Ctrl+=` / `Ctrl+-` /
+`Ctrl+0`) to make them larger, smaller or reset them. The size is remembered
+between sessions.
+
 Keys: `→`/`n` next, `←`/`p` previous; `g`/`m`/`b` verdict good / maybe / bad
 (saved at once, then moves on); click a feature in the 1D plot, then
 `h` Hα, `o` [OIII]5007, `2` [OII], `l` Lyα, `e` Hβ, `s` [SIII]9531 to set z

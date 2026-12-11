@@ -28,6 +28,8 @@ Keys
   r           toggle rest / observed wavelength
   1 / 3 / 5   1D smoothing (boxcar rows)     d   toggle 2D display smoothing
   Ctrl+S      save verdicts (also saved on every verdict)
+  Ctrl+= / Ctrl+- / Ctrl+0   font size larger / smaller / reset
+              (Format menu; remembered between sessions)
 Verdicts are written to <outdir>/inspection_<group>.fits and .csv.
 """
 import argparse
@@ -109,24 +111,30 @@ def pick_font(size=10, weight=None):
     return f
 
 
-def stylesheet(T, family):
+DEFAULT_FONT_SCALE = 1.25        # issue #1: larger default fonts
+FONT_SCALES = (0.8, 0.9, 1.0, 1.1, 1.25, 1.4, 1.6, 1.8, 2.0, 2.3)
+
+
+def stylesheet(T, family, sc=1.0):
+    def z(pt):
+        return f"{pt * sc:.1f}pt"
     return f"""
     * {{ font-family: "{family}"; }}
     QMainWindow, QWidget {{ background: {T['bg']}; color: {T['text']};
-        font-size: 10pt; }}
+        font-size: {z(10)}; }}
     QFrame#card {{ background: {T['panel']}; border: 1px solid {T['border']};
         border-radius: 10px; }}
-    QLabel#title {{ font-size: 15pt; font-weight: 600; color: {T['text']}; }}
-    QLabel#subtitle {{ color: {T['muted']}; font-size: 9.5pt; }}
-    QLabel#section {{ color: {T['muted']}; font-size: 8.5pt;
+    QLabel#title {{ font-size: {z(15)}; font-weight: 600; color: {T['text']}; }}
+    QLabel#subtitle {{ color: {T['muted']}; font-size: {z(9.5)}; }}
+    QLabel#section {{ color: {T['muted']}; font-size: {z(8.5)};
         font-weight: 600; letter-spacing: 1px; }}
     QTableWidget {{ background: {T['panel']}; alternate-background-color:
         {T['panel2']}; gridline-color: transparent; border: none;
         selection-background-color: {T['accent']};
-        selection-color: {T['bg']}; font-size: 9.5pt; }}
+        selection-color: {T['bg']}; font-size: {z(9.5)}; }}
     QHeaderView::section {{ background: {T['panel2']}; color: {T['muted']};
         border: none; border-bottom: 1px solid {T['border']};
-        padding: 5px 6px; font-weight: 600; font-size: 8.5pt; }}
+        padding: 5px 6px; font-weight: 600; font-size: {z(8.5)}; }}
     QComboBox, QLineEdit, QDoubleSpinBox {{ background: {T['panel2']};
         border: 1px solid {T['border']}; border-radius: 6px;
         padding: 4px 8px; color: {T['text']}; }}
@@ -161,6 +169,11 @@ def stylesheet(T, family):
     QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
     QToolTip {{ background: {T['panel2']}; color: {T['text']};
         border: 1px solid {T['border']}; }}
+    QMenuBar {{ background: {T['bg']}; color: {T['text']}; }}
+    QMenuBar::item:selected {{ background: {T['panel2']}; }}
+    QMenu {{ background: {T['panel']}; color: {T['text']};
+        border: 1px solid {T['border']}; }}
+    QMenu::item:selected {{ background: {T['accent']}; color: {T['bg']}; }}
     """
 
 
@@ -316,13 +329,23 @@ class Inspector(QtWidgets.QMainWindow):
         self.z = 0.0
         self.picked_obs = None
         self.line_id = ""
-        self.font = pick_font(10)
+        self.settings = QtCore.QSettings("roman-grism-analysis",
+                                         "grism_gui")
+        try:
+            self.fscale = float(self.settings.value("font_scale",
+                                                    DEFAULT_FONT_SCALE))
+        except (TypeError, ValueError):
+            self.fscale = DEFAULT_FONT_SCALE
+        self.font = pick_font(10 * self.fscale)
+        QtWidgets.QApplication.instance().setFont(self.font)
+        self._styled_plots = []
         self.setWindowTitle("Roman Grism Inspector")
         T = self.T
         pg.setConfigOptions(imageAxisOrder="row-major", antialias=True,
                             background=T["panel"], foreground=T["muted"])
-        self.setStyleSheet(stylesheet(T, self.font.family()))
+        self.setStyleSheet(stylesheet(T, self.font.family(), self.fscale))
         self._build()
+        self._build_menu()
         self.set_subset(subset)
         if start is not None:
             ids = [int(S.spec[0]["ID"][k]) for k in self.order]
@@ -332,15 +355,22 @@ class Inspector(QtWidgets.QMainWindow):
         self.goto(0)
 
     # ---------------------------------------------------------- styling
-    def _style_plot(self, p, left=None, bottom=None, show_bottom=True):
+    def fs(self, pt):
+        """Font size scaled by the current Format setting."""
+        return pt * self.fscale
+
+    def _style_plot(self, p, left=None, bottom=None, show_bottom=True,
+                    register=True):
         T = self.T
-        tick = pick_font(8)
+        if register:
+            self._styled_plots.append((p, left, bottom, show_bottom))
+        tick = pick_font(self.fs(8))
         for name in ("left", "bottom", "top", "right"):
             ax = p.getAxis(name)
             ax.setPen(pg.mkPen(T["border"]))
             ax.setTextPen(pg.mkPen(T["muted"]))
             ax.setStyle(tickFont=tick, tickLength=-4)
-        lab = {"color": T["muted"], "font-size": "9pt",
+        lab = {"color": T["muted"], "font-size": f"{self.fs(9):.1f}pt",
                "font-family": self.font.family()}
         if left:
             p.setLabel("left", left, **lab)
@@ -409,7 +439,8 @@ class Inspector(QtWidgets.QMainWindow):
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(24)
+        self.table.verticalHeader().setDefaultSectionSize(
+            int(24 * self.fscale))
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setHorizontalScrollBarPolicy(
             QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -537,7 +568,7 @@ class Inspector(QtWidgets.QMainWindow):
                 short = f"exp {e + 1}"
                 self._style_plot(p, left=f"{short}<br>{lab}",
                                  show_bottom=False)
-                p.getAxis("left").setWidth(74)
+                p.getAxis("left").setWidth(int(74 * self.fscale))
                 p.getAxis("left").setStyle(showValues=False)
                 p.setMouseEnabled(x=True, y=False)
                 p.setMenuEnabled(False)
@@ -549,7 +580,7 @@ class Inspector(QtWidgets.QMainWindow):
         self.p1 = self.glw.addPlot(row=len(self.p2d), col=0)
         self._style_plot(self.p1, left="f<sub>λ</sub> [10<sup>-19</sup> "
                          "erg s<sup>-1</sup> cm<sup>-2</sup> Å<sup>-1</sup>]")
-        self.p1.getAxis("left").setWidth(74)
+        self.p1.getAxis("left").setWidth(int(74 * self.fscale))
         self.p1.showGrid(x=True, y=True, alpha=0.12)
         for r in range(len(self.p2d)):
             self.glw.ci.layout.setRowStretchFactor(r, 1)
@@ -581,6 +612,57 @@ class Inspector(QtWidgets.QMainWindow):
             s = QtGui.QShortcut(QtGui.QKeySequence(key), self)
             s.activated.connect(fn)
         self.resize(1680, 1040)
+
+    # ------------------------------------------------------------ menus
+    def _build_menu(self):
+        mb = self.menuBar()
+        fmt = mb.addMenu("&Format")
+        for text, keys, fn in (
+                ("Larger font", ["Ctrl+=", "Ctrl++"],
+                 lambda: self.step_font(+1)),
+                ("Smaller font", ["Ctrl+-"], lambda: self.step_font(-1)),
+                ("Reset font size", ["Ctrl+0"],
+                 lambda: self.set_font_scale(DEFAULT_FONT_SCALE))):
+            act = QtGui.QAction(text, self)
+            act.setShortcuts([QtGui.QKeySequence(k) for k in keys])
+            act.triggered.connect(fn)
+            fmt.addAction(act)
+        fmt.addSeparator()
+        self.font_label = QtGui.QAction("", self)
+        self.font_label.setEnabled(False)
+        fmt.addAction(self.font_label)
+        self._update_font_label()
+
+    def _update_font_label(self):
+        self.font_label.setText(f"Current size: {100 * self.fscale:.0f} %")
+
+    def step_font(self, d):
+        sc = list(FONT_SCALES)
+        i = min(range(len(sc)), key=lambda j: abs(sc[j] - self.fscale))
+        self.set_font_scale(sc[int(np.clip(i + d, 0, len(sc) - 1))])
+
+    def set_font_scale(self, sc):
+        """Apply a new font scale everywhere (widgets, table, plot axes and
+        labels, the info card) and remember it."""
+        self.fscale = float(sc)
+        self.settings.setValue("font_scale", self.fscale)
+        self.font = pick_font(10 * self.fscale)
+        QtWidgets.QApplication.instance().setFont(self.font)
+        self.setStyleSheet(stylesheet(self.T, self.font.family(),
+                                      self.fscale))
+        self.table.verticalHeader().setDefaultSectionSize(
+            int(24 * self.fscale))
+        for p, left, bottom, show_bottom in self._styled_plots:
+            self._style_plot(p, left=left, bottom=bottom,
+                             show_bottom=show_bottom, register=False)
+            if left:
+                p.getAxis("left").setWidth(int(74 * self.fscale))
+        self._update_font_label()
+        self.table.resizeColumnsToContents()
+        if hasattr(self, "k"):
+            self._draw_info()
+            self._draw_spectra()
+        self.status.showMessage(f"Font size {100 * self.fscale:.0f} %")
 
     # ---------------------------------------------------------- subsets
     def set_subset(self, mode):
@@ -847,7 +929,8 @@ class Inspector(QtWidgets.QMainWindow):
             return f"{val:.2f}" if np.isfinite(val) else "–"
         mut = T["muted"]
         rows = [
-            f"<span style='font-size:14pt; font-weight:600'>ID {ida}</span>"
+            f"<span style='font-size:{self.fs(14):.1f}pt; font-weight:600'>"
+            f"ID {ida}</span>"
             f" <span style='color:{mut}'>&nbsp;{self.cur + 1} / "
             f"{len(self.order)}</span>"]
         chips = []
@@ -989,7 +1072,7 @@ class Inspector(QtWidgets.QMainWindow):
         p.clear()
         self._labels = []
         f = 1.0 / (1 + self.z) if self.rest else 1.0
-        lab = {"color": T["muted"], "font-size": "9pt",
+        lab = {"color": T["muted"], "font-size": f"{self.fs(9):.1f}pt",
                "font-family": self.font.family()}
         p.setLabel("bottom", "rest wavelength [Å]" if self.rest
                    else "observed wavelength [Å]", **lab)
@@ -1014,7 +1097,7 @@ class Inspector(QtWidgets.QMainWindow):
                 continue
             ti = pg.TextItem(pretty(name), color=col, anchor=(1.0, 1.0),
                              angle=90, fill=pg.mkBrush(*T["label_fill"]))
-            ti.setFont(pick_font(8, QtGui.QFont.Weight.DemiBold))
+            ti.setFont(pick_font(self.fs(8), QtGui.QFont.Weight.DemiBold))
             p.addItem(ti, ignoreBounds=True)
             self._labels.append((ti, xpos))
         sid = int(S.spec[0]["ID"][k])
@@ -1057,7 +1140,8 @@ class Inspector(QtWidgets.QMainWindow):
         if self.picked_obs is not None:
             p.addItem(pg.InfiniteLine(self.picked_obs * f, angle=90,
                                       pen=pg.mkPen(T["pick"], width=1.5)))
-        title = (f"<span style='color:{T['text']}; font-size:11pt'>"
+        title = (f"<span style='color:{T['text']}; "
+                 f"font-size:{self.fs(11):.1f}pt'>"
                  f"z = {self.z:.4f}</span> <span style='color:{T['muted']}'>"
                  f"&nbsp;{pretty(self.line_id)}</span>" if self.z > 0 else
                  f"<span style='color:{T['muted']}'>no redshift — observed "
@@ -1065,7 +1149,8 @@ class Inspector(QtWidgets.QMainWindow):
         sw = lambda c, txt, dash=False: (
             f"&nbsp;&nbsp;<span style='color:{c}'>"
             f"{'╌╌' if dash else '━━'}</span>"
-            f"<span style='color:{T['muted']}; font-size:8.5pt'> {txt}</span>")
+            f"<span style='color:{T['muted']}; font-size:"
+            f"{self.fs(8.5):.1f}pt'> {txt}</span>")
         title += ("&nbsp;&nbsp;&nbsp;" + "".join(
             sw(T["exp"][e % len(T["exp"])], f"exposure {e + 1}")
             for e in range(S.n_exp))
@@ -1113,7 +1198,7 @@ def main():
                     help="render the start source to this PNG and exit")
     args = ap.parse_args()
     app = QtWidgets.QApplication(sys.argv)
-    app.setFont(pick_font(10))
+    app.setFont(pick_font(10 * DEFAULT_FONT_SCALE))
     app.setStyle("Fusion")
     print("loading pipeline products...")
     S = Session(args.datadir, args.outdir, group=args.group)
