@@ -294,6 +294,21 @@ class Session:
         return dict(rows={int(v): k for k, v in enumerate(tab["id"])},
                     tab=tab, zgrid=zgrid, pz=pz)
 
+    def photoz_odds(self, sid, line, zi):
+        """Photo-z odds of the identification `line` against the line
+        hypothesis the photo-z favours (1 = favoured; None if unknown)."""
+        pzi = self.photoz_of(sid)
+        if pzi is None or not zi or not zi.get("hypotheses"):
+            return None
+        from romangrism.photoz import p_at
+        hz = [(h["name"], h["z"]) for h in zi["hypotheses"]]
+        names = [n for n, _ in hz]
+        if line not in names:
+            return None
+        ph = p_at(pzi[3], pzi[4], [z for _, z in hz])
+        return float(ph[names.index(line)] / ph.max()) if ph.max() > 0 \
+            else None
+
     def photoz_of(self, sid):
         """(z_phot, z16, z84, zgrid, p(z)) or None."""
         P = self.photoz
@@ -346,7 +361,13 @@ class Session:
         from astropy.table import Table
         if not self.verdicts:
             return
-        rows = [self.verdicts[k] for k in sorted(self.verdicts)]
+        rows = []
+        for k in sorted(self.verdicts):
+            r = dict(self.verdicts[k])
+            pzi = self.photoz_of(k)
+            r["z_phot"], r["z_phot_16"], r["z_phot_84"] = (
+                pzi[:3] if pzi is not None else (np.nan, np.nan, np.nan))
+            rows.append(r)
         T = Table(rows=rows)
         T.meta["CALVER"] = self.calver
         T.meta["GROUP"] = self.group
@@ -506,9 +527,9 @@ class Inspector(QtWidgets.QMainWindow):
                                   "stars", "all"])
         self.subset_box.currentTextChanged.connect(self.set_subset)
         lw.addWidget(self.subset_box)
-        self.table = QtWidgets.QTableWidget(0, 6)
+        self.table = QtWidgets.QTableWidget(0, 7)
         self.table.setHorizontalHeaderLabels(
-            ["ID", self.S.refband, "z", "line", "S/N", "verdict"])
+            ["ID", self.S.refband, "z", "z_phot", "line", "S/N", "verdict"])
         self.table.setSelectionBehavior(
             QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(
@@ -1319,7 +1340,7 @@ class Inspector(QtWidgets.QMainWindow):
 
     def default_layout(self):
         W, H = max(self.width(), 1200), max(self.height(), 800)
-        self.hsplit_main.setSizes([int(0.25 * W), int(0.75 * W)])
+        self.hsplit_main.setSizes([int(0.285 * W), int(0.715 * W)])
         self.vsplit.setSizes([int(0.25 * H), int(0.24 * H), int(0.51 * H)])
         self.top_split.setSizes([260, 300, 300,
                                  max(380, int(0.75 * W) - 860)])
@@ -1466,7 +1487,7 @@ class Inspector(QtWidgets.QMainWindow):
         return QtGui.QColor(self.T.get(v, self.T["muted"]))
 
     # ------------------------------------------------------- sorting
-    SORT_COLS = ("ID", "flux", "z", "line", "S/N", "verdict")
+    SORT_COLS = ("ID", "flux", "z", "z_phot", "line", "S/N", "verdict")
 
     def _sort_key(self, k, col):
         """(missing?, value) so that empty cells always sort last."""
@@ -1484,9 +1505,12 @@ class Inspector(QtWidgets.QMainWindow):
             z = v.get("z_visual", zi["z"] if zi else None)
             return (0, float(z)) if z is not None else (1, 0.0)
         if col == 3:
+            pzi = S.photoz_of(ida)
+            return (0, pzi[0]) if pzi is not None else (1, 0.0)
+        if col == 4:
             line = v.get("line_id", zi["line"] if zi else "")
             return (0, pretty(str(line))) if line else (1, "")
-        if col == 4:
+        if col == 5:
             return (0, zi["snr_primary"]) if zi else (1, 0.0)
         verdict = str(v.get("verdict", ""))
         rank = {"good": 0, "maybe": 1, "bad": 2}
@@ -1533,21 +1557,36 @@ class Inspector(QtWidgets.QMainWindow):
         v = S.verdicts.get(ida, {})
         z = v.get("z_visual", zi["z"] if zi else None)
         line = v.get("line_id", zi["line"] if zi else "")
+        pzi = S.photoz_of(ida)
         vals = [str(ida), f"{t['flux_' + S.refband][k]:.1f}",
                 f"{float(z):.3f}" if z is not None else "",
+                f"{pzi[0]:.2f}" if pzi is not None else "",
                 pretty(str(line)) if line else "",
                 f"{zi['snr_primary']:.0f}" if zi else "",
                 str(v.get("verdict", ""))]
+        odds = S.photoz_odds(ida, str(line), zi) if line else None
         for c, s in enumerate(vals):
             it = QtWidgets.QTableWidgetItem(s)
-            if c in (1, 2, 4):
+            if c in (1, 2, 3, 5):
                 it.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignRight
                                     | QtCore.Qt.AlignmentFlag.AlignVCenter)
-            if c == 3 and line:
+            if c == 3 and pzi is not None:
+                tip = (f"photo-z {pzi[0]:.2f}, 68 % range "
+                       f"{pzi[1]:.2f}–{pzi[2]:.2f}")
+                if odds is not None and odds < 0.2:
+                    it.setForeground(QtGui.QColor(T["accent2"]))
+                    o = ("< 1:100" if odds < 0.01
+                         else f"1:{1 / odds:.0f}")
+                    tip += (f"\nphotometry disfavours {pretty(str(line))} "
+                            f"(odds {o})")
+                else:
+                    it.setForeground(QtGui.QColor(T["muted"]))
+                it.setToolTip(tip)
+            if c == 4 and line:
                 first = str(line).split("+")[0]
                 it.setForeground(QtGui.QColor(LINE_FAMILY.get(first,
                                                               T["text"])))
-            if c == 5 and s:
+            if c == 6 and s:
                 col = self._verdict_color(s)
                 it.setForeground(col)
                 f = it.font()

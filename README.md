@@ -469,6 +469,11 @@ The source list has these subsets:
 - `stars`
 - `all`
 
+Columns: ID, reference-band flux, z, `z_phot`, line, S/N and verdict.
+`z_phot` is the EAZY photo-z peak, shown once `photoz` has been run. Its
+tooltip gives the 68 % range. It is highlighted when the photometry
+disfavours the current line identification by more than 5:1.
+
 Click a column header to sort by it, and click again to reverse.
 Next/previous follow the sorted order.
 
@@ -551,6 +556,8 @@ on the next start. Each row holds:
 - `z_visual` and the line ID
 - verdict and comment
 - time and calibration version
+- the photo-z: `z_phot`, `z_phot_16`, `z_phot_84` (NaN if `photoz` has
+  not been run)
 
 ### Command line
 
