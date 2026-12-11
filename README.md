@@ -29,7 +29,7 @@ python grism_extract.py lines     -i data/L2 -o outputs
 python grism_extract.py photoz    -i data/L2 -o outputs   # optional: EAZY photo-z
 
 python grism_gui.py -i data/L2 -o outputs                    # inspect and vet
-python scripts/plot_line_candidates.py -i data/L2 -o outputs # rest-frame summary plot
+python scripts/plot_line_candidates.py -i data/L2 -o outputs --per-page 1 --landscape  # PDF, one source per page
 ```
 
 `-i` is a directory of L2 `*_cal.asdf` files, searched recursively. `-o` is
@@ -280,6 +280,30 @@ The best identification and the alternatives are written to
 marked `is_star`.
 
 ![Rest-frame line candidates](docs/images/08_line_candidates.png)
+
+`scripts/plot_line_candidates.py` makes the figure above. Each source gets
+a block with:
+
+- a header: redshift, line ID, flags, position, fluxes and photo-z;
+- the direct-image stamp with the segment outlined;
+- the photo-z p(z) with the line hypotheses marked;
+- each exposure's extracted 2D spectrum: data − background, contamination
+  model and cleaned, on the same stretch;
+- the 1D spectra, on the same rest-wavelength axis as the 2D panels.
+
+The fonts are sans-serif (Inter if installed). Options:
+
+| option | effect |
+|---|---|
+| `--per-page N` | pages of N sources in one multi-page PDF (`line_candidates_<group>.pdf`); without it, one tall PNG |
+| `--landscape` | landscape pages |
+| `--paper letter\|a4` | paper size |
+| `--format png` | numbered PNG pages instead of a PDF |
+| `--dpi` | PNG resolution (default 200) |
+| `--font-size` | base font size in pt |
+| `-n` / `--ids` | how many sources (0 = all), or which ones |
+| `--panels` | which 2D panels to show |
+| `--observed` | observed instead of rest wavelength |
 
 The test data set yields 52 non-stellar sources with confirmed lines. Most
 are single lines, read by default as Hα at 0.5 < z < 1.9. With one line,

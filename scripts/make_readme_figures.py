@@ -210,11 +210,10 @@ def main():
 
     # 8. rest-frame line candidates
     subprocess.run([sys.executable, "scripts/plot_line_candidates.py", "-i",
-                    a.datadir, "-o", a.outdir, "-n", "6"], check=False,
-                   capture_output=True)
-    src = os.path.join(a.outdir, f"line_candidates_rest_{group}.png")
-    if os.path.exists(src):
-        shutil.copy(src, os.path.join(a.dest, "08_line_candidates.png"))
+                    a.datadir, "-o", a.outdir, "-n", "4", "--dpi", "110",
+                    "--out", os.path.join(a.dest, "08_line_candidates.png")],
+                   check=False, capture_output=True,
+                   env=dict(os.environ, QT_QPA_PLATFORM="offscreen"))
 
     # 10. photo-z vs grism redshift (if `photoz` has been run)
     if os.path.exists(os.path.join(a.outdir, f"photoz_specz_{group}.fits")):

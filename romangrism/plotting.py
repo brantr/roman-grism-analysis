@@ -1,72 +1,374 @@
-"""Static (matplotlib) spectrum plots. Spectra are drawn in REST
-wavelength by default, using the redshift from the emission lines, with an
-observed-wavelength axis on top."""
+"""Static (matplotlib) plots of sources and their spectra, for print.
+
+Spectra are drawn in REST wavelength by default, using the redshift from
+the emission lines, with an observed-wavelength axis on top. The building
+blocks (1D spectrum, 2D cutouts, direct-image stamp, photo-z p(z)) are
+combined per source by `source_block`, which fills any SubplotSpec, so the
+same block works for one source per page or many.
+"""
 import numpy as np
 
 from . import zguess as zg
 
+SANS = ["Inter", "Helvetica Neue", "Helvetica", "Arial", "Roboto",
+        "Fira Sans", "Liberation Sans", "DejaVu Sans"]
+
+# print-friendly line-family colours (same families as the GUI)
+LINE_COLORS = {"Lya": "#1c7ed6", "CIV": "#1c7ed6", "MgII": "#1c7ed6",
+               "[OII]": "#7048e8", "[NeIII]": "#7048e8",
+               "Hg": "#d6336c", "Hb": "#d6336c", "Ha": "#d6336c",
+               "[OIII]4959": "#2b8a3e", "[OIII]": "#2b8a3e",
+               "[NII]": "#b08800", "[SII]": "#b08800",
+               "[SIII]9069": "#d9480f", "[SIII]9531": "#d9480f",
+               "HeI5877": "#0c8599", "HeI10830": "#0c8599",
+               "Pag": "#9c4221", "Pab": "#9c4221", "Paa": "#9c4221"}
+EXP_COLORS = ["#212529", "#1971c2", "#2f9e44", "#e8590c", "#7048e8",
+              "#c2255c"]
+PRETTY = {"Ha": "Hα", "Hb": "Hβ", "Hg": "Hγ", "Lya": "Lyα", "Pag": "Paγ",
+          "Pab": "Paβ", "Paa": "Paα", "[OIII]4959": "[OIII]4959",
+          "HeI5877": "HeI", "HeI10830": "HeI"}
+
+
+SUPERSCRIPT = str.maketrans("-0123456789", "⁻⁰¹²³⁴⁵⁶⁷⁸⁹")
+
+
+def pretty(name):
+    return "+".join(PRETTY.get(n, n) for n in str(name).split("+"))
+
+
+def setup_style(base=10.0):
+    """Sans-serif fonts and print sizes, scaled from `base` (pt)."""
+    import matplotlib as mpl
+    mpl.rcParams.update({
+        "font.family": "sans-serif", "font.sans-serif": SANS,
+        "font.size": base, "axes.titlesize": base,
+        "axes.labelsize": base * 0.92, "xtick.labelsize": base * 0.82,
+        "ytick.labelsize": base * 0.82, "legend.fontsize": base * 0.8,
+        "axes.linewidth": 0.7, "xtick.major.width": 0.7,
+        "ytick.major.width": 0.7, "xtick.direction": "in",
+        "ytick.direction": "in", "xtick.top": False, "ytick.right": True,
+        "axes.spines.top": True, "pdf.fonttype": 42, "ps.fonttype": 42,
+        "savefig.bbox": None, "figure.dpi": 100,
+        "axes.unicode_minus": True, "mathtext.fontset": "custom",
+        "mathtext.rm": "sans", "mathtext.it": "sans:italic",
+        "mathtext.bf": "sans:bold"})
+
+
+def _smooth(fl, n):
+    if n <= 1:
+        return fl
+    k = np.ones(n) / n
+    return np.convolve(np.nan_to_num(fl), k, "same")
+
 
 def plot_spectrum(ax, spectra, z, title="", line_label="", rest=True,
                   smooth=1, show_model=True, units=1e-19,
-                  lam_obs_range=(9900.0, 19400.0)):
-    """Plot one source's spectra.
+                  lam_obs_range=(9900.0, 19400.0), fs=None, top_axis=True,
+                  line_names=True):
+    """One source's 1D spectra.
 
     spectra: list of dict(wave, flam, err, model=None, label, color) in
-    observed Angstrom and erg/s/cm2/A. z: redshift (0 -> observed frame).
-    """
+    observed Å and erg/s/cm²/Å. z: redshift (0 -> observed frame).
+    fs: font size (pt) for labels; default from rcParams."""
+    import matplotlib as mpl
+    fs = fs or mpl.rcParams["font.size"]
     f = 1.0 / (1 + z) if (rest and z > 0) else 1.0
     ys = []
     for i, s in enumerate(spectra):
         w = np.asarray(s["wave"], float)
-        fl = np.asarray(s["flam"], float) / units
-        er = np.asarray(s["err"], float) / units if s.get("err") is not None \
-            else None
-        if smooth > 1:
-            k = np.ones(smooth) / smooth
-            fl = np.convolve(np.nan_to_num(fl), k, "same")
-            if er is not None:
-                er = er / np.sqrt(smooth)
+        fl = _smooth(np.asarray(s["flam"], float) / units, smooth)
+        er = (np.asarray(s["err"], float) / units / np.sqrt(max(smooth, 1))
+              if s.get("err") is not None else None)
         ok = np.isfinite(w) & np.isfinite(fl)
         if i == 0 and er is not None:
             ax.fill_between(w[ok] * f, (fl - er)[ok], (fl + er)[ok],
-                            color="0.85", lw=0)
-        ax.plot(w[ok] * f, fl[ok], color=s.get("color", "k"), lw=0.7,
-                label=s.get("label"))
+                            color="0.86", lw=0, label="1σ (exp 1)")
+        ax.plot(w[ok] * f, fl[ok], color=s.get("color", "k"), lw=0.8,
+                label=s.get("label"), drawstyle="steps-mid")
         if show_model and s.get("model") is not None and i == 0:
             mo = np.asarray(s["model"], float) / units
             okm = ok & np.isfinite(mo)
-            ax.plot(w[okm] * f, mo[okm], color="r", lw=0.8, ls="--",
+            ax.plot(w[okm] * f, mo[okm], color="#e03131", lw=1.0, ls="--",
                     label="continuum model")
         inner = ok & (w > lam_obs_range[0] + 350) & (w < lam_obs_range[1]
                                                      - 350)
         ys.append(fl[inner])
-    ax.axhline(0, color="0.7", lw=0.5)
+    ax.axhline(0, color="0.6", lw=0.6)
     yy = np.concatenate(ys) if ys else np.array([0, 1])
     yy = yy[np.isfinite(yy)]
     if yy.size:
         lo, hi = np.percentile(yy, [0.5, 99.8])
         d = (hi - lo) or 1
-        ax.set_ylim(lo - 0.15 * d, hi + 0.35 * d)
+        ax.set_ylim(lo - 0.12 * d, hi + 0.42 * d)
     ax.set_xlim(lam_obs_range[0] * f, lam_obs_range[1] * f)
     if z > 0:
         for name in zg.DISPLAY_LINES:
             lr = zg.REST[name]
             if lam_obs_range[0] < lr * (1 + z) < lam_obs_range[1]:
                 x = lr if rest else lr * (1 + z)
-                ax.axvline(x, color="g", ls=":", lw=0.8)
-                ax.text(x, 0.97, name, rotation=90, va="top", ha="right",
-                        fontsize=6, color="darkgreen",
-                        transform=ax.get_xaxis_transform())
+                c = LINE_COLORS.get(name, "0.4")
+                ax.axvline(x, color=c, ls=":", lw=0.9, alpha=0.9)
+                if line_names:
+                    ax.text(x, 0.975, pretty(name), rotation=90, va="top",
+                            ha="right", fontsize=0.72 * fs, color=c,
+                            transform=ax.get_xaxis_transform())
     if rest and z > 0:
-        ax.set_xlabel("rest wavelength [A]", fontsize=8)
-        sec = ax.secondary_xaxis("top", functions=(lambda x: x * (1 + z),
-                                                   lambda x: x / (1 + z)))
-        sec.tick_params(labelsize=6)
-        sec.set_xlabel("observed [A]", fontsize=6)
+        ax.set_xlabel("rest wavelength [Å]")
+        if top_axis:
+            sec = ax.secondary_xaxis(
+                "top", functions=(lambda x: x * (1 + z),
+                                  lambda x: x / (1 + z)))
+            sec.tick_params(labelsize=0.75 * fs, direction="in")
+            sec.set_xlabel("observed wavelength [Å]", fontsize=0.78 * fs)
     else:
-        ax.set_xlabel("observed wavelength [A]", fontsize=8)
-    ax.set_ylabel(f"f_lambda [{units:.0e}]", fontsize=7)
-    ax.tick_params(labelsize=7)
-    ztxt = f"z = {z:.4f} ({line_label})" if z > 0 else "z unknown"
-    ax.set_title(f"{title}   {ztxt}", fontsize=8)
+        ax.set_xlabel("observed wavelength [Å]")
+    sup = str(int(np.log10(units))).translate(SUPERSCRIPT)
+    ax.set_ylabel(f"fλ  [10{sup} erg s⁻¹ cm⁻² Å⁻¹]", fontsize=0.8 * fs)
+    if title or line_label:
+        ztxt = f"z = {z:.4f} ({line_label})" if z > 0 else "z unknown"
+        ax.set_title(f"{title}   {ztxt}".strip())
     return ax
+
+
+def wave_extent(wave, z, rest=True):
+    """Linear wavelength mapping of a cutout's rows (as in the GUI):
+    (x of the first row's left edge, x of the last row's right edge)."""
+    w = np.asarray(wave, float)
+    ok = np.isfinite(w)
+    i0, i1 = np.where(ok)[0][[0, -1]]
+    dl = (w[i1] - w[i0]) / (i1 - i0)
+    l0 = w[i0] - i0 * dl
+    f = 1.0 / (1 + z) if (rest and z > 0) else 1.0
+    return (l0 - 0.5 * dl) * f, (l0 + (len(w) - 0.5) * dl) * f
+
+
+def plot_2d(ax, arr, good, wave, z, half, vmin, vmax, cmap="magma",
+            rest=True, smooth=0.8):
+    """A 2D cutout (rows along dispersion) drawn with dispersion
+    horizontal, on the same wavelength axis as the 1D spectrum."""
+    from scipy.ndimage import gaussian_filter
+    a = np.where(good, arr, 0.0)
+    if smooth:
+        a = gaussian_filter(a, smooth)
+    a = np.where(good, a, np.nan).T
+    x0, x1 = wave_extent(wave, z, rest)
+    import matplotlib as mpl
+    cm = mpl.colormaps[cmap].copy()
+    cm.set_bad("#6c6f7d")          # masked pixels / off the detector
+    ax.set_facecolor("#6c6f7d")
+    ax.imshow(a, origin="lower", aspect="auto", cmap=cm,
+              extent=[x0, x1, -half - 0.5, half + 0.5], vmin=vmin,
+              vmax=vmax, interpolation="nearest")
+    ax.set_yticks([-half + 2, 0, half - 2])
+    ax.tick_params(labelbottom=False, length=2)
+
+
+def plot_stamp(ax, img, x, y, segm=None, sid=None, half=24, label=""):
+    """Direct-image stamp centred on (x, y) with the segment outlined."""
+    ny, nx = img.shape
+    ix, iy = int(round(x)), int(round(y))
+    y0, y1 = max(iy - half, 0), min(iy + half + 1, ny)
+    x0, x1 = max(ix - half, 0), min(ix + half + 1, nx)
+    cut = img[y0:y1, x0:x1]
+    v = np.arcsinh(np.clip(np.nan_to_num(cut), -1, None) / 0.05)
+    lo, hi = np.percentile(v, [10, 99.7])
+    ax.imshow(v, origin="lower", cmap="gray_r", vmin=lo, vmax=hi,
+              extent=[x0 - 0.5, x1 - 0.5, y0 - 0.5, y1 - 0.5],
+              interpolation="nearest")
+    if segm is not None and sid is not None:
+        s = (segm[y0:y1, x0:x1] == sid).astype(float)
+        if s.any():
+            ax.contour(np.arange(x0, x1), np.arange(y0, y1), s, levels=[0.5],
+                       colors="#e8590c", linewidths=0.9)
+    ax.set_xlim(ix - half - 0.5, ix + half + 0.5)
+    ax.set_ylim(iy - half - 0.5, iy + half + 0.5)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    # 1 arcsec scale bar (0.11 arcsec/px)
+    bx, by = ix - half + 3, iy - half + 3
+    ax.plot([bx, bx + 1 / 0.11], [by, by], color="k", lw=1.8)
+    ax.text(bx + 0.5 / 0.11, by + 1.5, '1"', ha="center", va="bottom",
+            fontsize="small")
+    if label:
+        ax.set_title(label, fontsize="medium")
+
+
+def plot_pz(ax, zgrid, pz, hyps=(), z_now=None, zmax=6.0):
+    """Photo-z p(z) with the line hypotheses (coloured) and the adopted z
+    (dashed)."""
+    p = np.asarray(pz, float)
+    p = p / max(p.max(), 1e-30)
+    ax.fill_between(zgrid, 0, p, color="0.82", lw=0)
+    ax.plot(zgrid, p, color="0.25", lw=0.8)
+    for name, z in hyps:
+        if z < zmax:
+            c = LINE_COLORS.get(name, "0.4")
+            ax.axvline(z, color=c, lw=1.6, alpha=0.9)
+            ax.text(z + 0.06, 1.04, pretty(name), rotation=90, ha="left",
+                    va="top", fontsize="x-small", color=c)
+    if z_now is not None and z_now < zmax:
+        ax.axvline(z_now, color="k", lw=1.0, ls="--")
+    ax.set_xlim(0, zmax)
+    ax.set_ylim(0, 1.08)
+    ax.set_yticks([])
+    ax.set_xlabel("redshift")
+
+
+def source_block(fig, spec, S, sid, zi, fs, rest=True, smooth=1,
+                 smooth2d=0.8, kinds=(0, 1, 2), cuts=None):
+    """Everything about one line source in a SubplotSpec: header, direct
+    stamp, photo-z p(z), each exposure's 2D cutouts (data − background,
+    contamination model, cleaned) and the 1D spectra, sharing the
+    rest-wavelength axis.
+
+    S: a grism_gui.Session; cuts: dict exposure -> cutout (optional
+    cache)."""
+    from matplotlib import gridspec
+    k0 = S.row(0, sid)
+    v = S.verdicts.get(sid)
+    z = float(v["z_visual"]) if v else float(zi["z"])
+    line = str(v["line_id"]) if v else zi["line"]
+    rows = [(e, k) for e, k in zi["rows"]]
+    n2d = len(rows) * len(kinds)
+    # fixed (inch) heights for text rows, scaled with the font, so the
+    # block works at any size: header, the 2D title and the 1D legend
+    bh = spec.get_position(fig).height * fig.get_figheight()
+    pt = fs / 72.0
+    head_in = 5.0 * pt
+    title_in = 1.9 * pt
+    leg_in = 2.0 * pt
+    body_in = max(bh - head_in, 1.0)
+    outer = gridspec.GridSpecFromSubplotSpec(
+        2, 2, subplot_spec=spec, height_ratios=[head_in, body_in],
+        width_ratios=[0.2, 0.8], wspace=0.2, hspace=0.0)
+    # header
+    hax = fig.add_subplot(outer[0, :])
+    hax.axis("off")
+    flags = []
+    if not v and zi.get("ambiguous"):
+        flags.append("ambiguous ID")
+    if zi.get("single_exposure"):
+        flags.append("single exposure")
+    if v:
+        flags.append(f"verdict: {v['verdict']}")
+    method = "line pair" if zi["method"] == "line pair" else "single line"
+    head = (f"ID {sid}   ·   z = {z:.4f}  ({pretty(line)}, {method})")
+    lc = LINE_COLORS.get(line.split("+")[0], "k")
+    hax.text(0.0, 0.86, head, fontsize=1.25 * fs, fontweight="bold",
+             color=lc, va="center", transform=hax.transAxes)
+    t = S.t[0]
+    fl = "  ".join(f"{b} {t['flux_' + b][k0]:.2f}" for b in S.bands
+                   if np.isfinite(t["flux_" + b][k0]))
+    pzi = S.photoz_of(sid) if hasattr(S, "photoz_of") else None
+    l1 = (f"RA, Dec {S.spec[0]['RA'][k0]:.6f}, {S.spec[0]['DEC'][k0]:.6f}"
+          f"   ·   x, y (ref. frame) {S.xr[k0]:.0f}, {S.yr[k0]:.0f}"
+          f"   ·   flux [DN/s]  {fl}")
+    l2 = "lines: " + ", ".join(f"{w:.0f} Å (S/N {s:.0f})" for w, s in zip(
+        *_lines_of(S, sid)))
+    if pzi is not None:
+        l2 += f"   ·   photo-z {pzi[0]:.2f}  [{pzi[1]:.2f}–{pzi[2]:.2f}]"
+    hax.text(0.0, 0.50, l1, fontsize=0.8 * fs, color="0.3", va="center",
+             transform=hax.transAxes)
+    hax.text(0.0, 0.25, l2, fontsize=0.8 * fs, color="0.3", va="center",
+             transform=hax.transAxes)
+    if flags:
+        hax.text(1.0, 0.86, "   ".join(flags).upper(), fontsize=0.85 * fs,
+                 color="white", fontweight="bold", ha="right", va="center",
+                 transform=hax.transAxes,
+                 bbox=dict(boxstyle="round,pad=0.3", fc="#e67700",
+                           ec="none"))
+    # left column: stamp + p(z)
+    pz_in = 0.34 * body_in
+    stamp_in = max(body_in - 2.9 * title_in - pz_in - 2.8 * pt, 0.5)
+    left = gridspec.GridSpecFromSubplotSpec(
+        5, 1, subplot_spec=outer[1, 0],
+        height_ratios=[title_in, stamp_in, 1.9 * title_in, pz_in,
+                       2.8 * pt], hspace=0.0)
+    sax = fig.add_subplot(left[1])
+    w_src = max(float(t["bbox_xmax"][k0] - t["bbox_xmin"][k0]),
+                float(t["bbox_ymax"][k0] - t["bbox_ymin"][k0])) + 1
+    plot_stamp(sax, S.direct, S.xr[k0], S.yr[k0], S.segm, sid,
+               half=int(np.clip(1.6 * w_src + 6, 14, 40)),
+               label="")
+    sax.set_title(f"{S.refband} direct image", fontsize=0.85 * fs,
+                  pad=0.35 * fs)
+    sax.set_aspect("equal", adjustable="box")
+    pax = fig.add_subplot(left[3])
+    if pzi is not None:
+        hyps = [(h["name"], h["z"]) for h in zi.get("hypotheses", [])]
+        plot_pz(pax, pzi[3], pzi[4], hyps, z_now=z)
+        pax.set_title("photo-z p(z) and line hypotheses",
+                      fontsize=0.85 * fs, pad=0.35 * fs)
+        pax.tick_params(labelsize=0.75 * fs)
+    else:
+        pax.axis("off")
+        pax.text(0.5, 0.5, "no photo-z\n(run grism_extract.py photoz)",
+                 ha="center", va="center", fontsize=0.75 * fs,
+                 color="0.4", transform=pax.transAxes)
+    # right column: 2D panels + 1D
+    avail = body_in - title_in - leg_in - 2.6 * pt   # minus x-axis labels
+    h1d = max(0.48 * avail, 1.0)
+    h2d = max((avail - h1d) / max(n2d, 1), 0.12)
+    right = gridspec.GridSpecFromSubplotSpec(
+        n2d + 4, 1, subplot_spec=outer[1, 1],
+        height_ratios=[title_in] + [h2d] * n2d + [leg_in, h1d, 2.6 * pt],
+        hspace=0.0)
+    labels = {0: "data − background", 1: "contamination model",
+              2: "cleaned (data − bkg − contamination)"}
+    ax1 = fig.add_subplot(right[n2d + 2])
+    axes2d = []
+    ip = 0
+    for e, k in rows:
+        c = cuts.get(e) if cuts is not None else None
+        if c is None:
+            c = S.cutout(e, k)
+            if cuts is not None:
+                cuts[e] = c
+        if c is None:
+            ip += len(kinds)
+            continue
+        good = c["good"]
+        clean = np.where(good, c["sci"], np.nan)
+        vals = clean[np.isfinite(clean)]
+        vmin, vmax = (np.percentile(vals, [3, 99.6]) if vals.size
+                      else (0, 1))
+        for j in kinds:
+            ax = fig.add_subplot(right[ip + 1], sharex=ax1)
+            arr = {0: c["sci"] + c["others"], 1: c["others"],
+                   2: c["sci"]}[j]
+            plot_2d(ax, arr, good, S.spec[e]["WAVE"][k], z, c["half"],
+                    vmin, vmax, cmap="magma", rest=rest, smooth=smooth2d)
+            ax.text(0.004, 0.9, f"exp {e + 1} · {labels[j]}",
+                    transform=ax.transAxes, ha="left", va="top",
+                    fontsize=0.72 * fs, color="white",
+                    bbox=dict(boxstyle="round,pad=0.18",
+                              fc=EXP_COLORS[e % 6], ec="none", alpha=0.85))
+            ax.tick_params(labelleft=False, labelbottom=False)
+            if ip == 0:
+                ax.set_title("extracted 2D grism spectra (same stretch per "
+                             "exposure; cross-dispersion ±"
+                             f"{c['half']} px)", fontsize=0.82 * fs,
+                             loc="left", color="0.3", pad=0.35 * fs)
+            axes2d.append(ax)
+            ip += 1
+    specs = []
+    for j, (e, k) in enumerate(rows):
+        A = S.spec[e]
+        specs.append(dict(wave=A["WAVE"][k], flam=A["FLAM"][k],
+                          err=A["FLAM_ERR"][k] if j == 0 else None,
+                          model=A["FLAM_MODEL"][k] if j == 0 else None,
+                          label=f"exp {e + 1} ({S.names[e]})",
+                          color=EXP_COLORS[e % 6]))
+    plot_spectrum(ax1, specs, z, rest=rest, smooth=smooth, fs=fs,
+                  top_axis=False)
+    ax1.legend(loc="lower left", bbox_to_anchor=(0.0, 1.0),
+               ncol=len(specs) + 2, frameon=False, fontsize=0.75 * fs,
+               handlelength=1.6, columnspacing=1.2, borderaxespad=0.15)
+    return dict(header=hax, stamp=sax, pz=pax, spec=ax1, panels2d=axes2d)
+
+
+def _lines_of(S, sid):
+    if S.lines is None:
+        return [], []
+    L = S.lines[S.lines["id"] == sid]
+    return list(L["wave"]), list(L["snr_min"])

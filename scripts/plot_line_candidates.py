@@ -1,66 +1,183 @@
 #!/usr/bin/env python
-"""Rest-frame plots of the strongest emission-line sources.
+"""Rest-frame plots of the emission-line sources, for print or the web.
 
     python scripts/plot_line_candidates.py -i data/L2 -o outputs [-n 12]
+    python scripts/plot_line_candidates.py -i data/L2 -o outputs \\
+           --per-page 1 --landscape            # one source per page (PDF)
+    python scripts/plot_line_candidates.py -i data/L2 -o outputs \\
+           --per-page 3 --paper a4 --ids 4419 1879 1752
 
-Uses the line-based redshifts (romangrism.zguess); single-line sources are
-shown under the default (prior-weighted) identification and labelled
-AMBIGUOUS. Writes <outdir>/line_candidates_rest.png.
+Each source gets a block with
+  - a header: ID, redshift and line identification (flagged if
+    ambiguous), position, fluxes, detected lines and photo-z;
+  - the reference-band direct-image stamp with the segment outlined;
+  - the photo-z p(z) with the line hypotheses marked (if `grism_extract.py
+    photoz` has been run);
+  - for every exposure, the extracted 2D grism spectrum: data − background,
+    the contamination model and the cleaned spectrum (same stretch within
+    an exposure);
+  - the 1D spectra of all exposures with the continuum model and line
+    markers, on the same rest-wavelength axis as the 2D panels.
+
+Single-line sources are shown under the default (prior-weighted)
+identification or the visual one from the GUI, if vetted.
+
+Output
+  --per-page 0 (default): all sources in one tall figure,
+      <outdir>/line_candidates_rest_<group>.png (or .pdf with --format pdf)
+  --per-page N: pages of N sources on --paper (letter or a4), portrait or
+      --landscape; one multi-page <outdir>/line_candidates_<group>.pdf, or
+      numbered PNGs with --format png.
 """
 import argparse
 import os
 import sys
-
-import numpy as np
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+PAPER = {"letter": (8.5, 11.0), "a4": (8.27, 11.69)}
+
 
 def main():
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    import grism_gui as gg
-    from romangrism import plotting as pl
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("-i", "--input", dest="datadir", default="data/L2",
                     help="directory of L2 *_cal.asdf files (searched "
                          "recursively; default data/L2)")
     ap.add_argument("-o", "--outdir", default="outputs")
-    ap.add_argument("-n", type=int, default=12)
-    ap.add_argument("--smooth", type=int, default=1)
+    ap.add_argument("-n", type=int, default=12,
+                    help="number of sources (strongest first; 0 = all)")
+    ap.add_argument("--ids", type=int, nargs="+", default=None,
+                    help="plot these source IDs (in this order)")
     ap.add_argument("--group", default=None)
+    ap.add_argument("--per-page", type=int, default=0,
+                    help="sources per page (0 = one tall figure)")
+    ap.add_argument("--landscape", action="store_true",
+                    help="landscape pages (with --per-page)")
+    ap.add_argument("--paper", choices=sorted(PAPER), default="letter")
+    ap.add_argument("--format", choices=["pdf", "png"], default=None,
+                    help="default: pdf for pages, png for one figure")
+    ap.add_argument("--dpi", type=int, default=200,
+                    help="resolution of PNG output (default 200)")
+    ap.add_argument("--font-size", type=float, default=None,
+                    help="base font size in pt (default chosen from the "
+                         "layout)")
+    ap.add_argument("--observed", action="store_true",
+                    help="observed instead of rest wavelength")
+    ap.add_argument("--smooth", type=int, default=1,
+                    help="1D boxcar smoothing (pixels)")
+    ap.add_argument("--no-smooth2d", action="store_true",
+                    help="do not smooth the 2D cutouts")
+    ap.add_argument("--panels", default="all",
+                    choices=["all", "cleaned", "data+cleaned"],
+                    help="2D panels per exposure")
+    ap.add_argument("--out", default=None, help="output file name")
     a = ap.parse_args()
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib import gridspec
+    from matplotlib.backends.backend_pdf import PdfPages
+
+    import grism_gui as gg
+    from romangrism import plotting as pl
+
     S = gg.Session(a.datadir, a.outdir, group=a.group)
-    items = sorted(S.zinfo.items(), key=lambda kv: (
-        "+" not in kv[1]["line"], -kv[1]["snr_primary"]))[:a.n]
+    if a.ids:
+        missing = [i for i in a.ids if i not in S.zinfo]
+        if missing:
+            print("no line redshift for IDs", missing, "(skipped)")
+        items = [(i, S.zinfo[i]) for i in a.ids if i in S.zinfo]
+    else:
+        items = sorted(S.zinfo.items(), key=lambda kv: (
+            "+" not in kv[1]["line"], -kv[1]["snr_primary"]))
+        if a.n > 0:
+            items = items[:a.n]
     if not items:
         print("no line candidates to plot")
         return
-    colors = ["k", "royalblue", "seagreen", "darkorange", "purple", "brown"]
-    fig, axs = plt.subplots(len(items), 1, figsize=(11, 2.3 * len(items)))
-    for ax, (sid, zi) in zip(np.atleast_1d(axs), items):
-        specs = []
-        for j, (e, k) in enumerate(zi["rows"]):
-            A = S.spec[e]
-            specs.append(dict(wave=A["WAVE"][k], flam=A["FLAM"][k],
-                              err=A["FLAM_ERR"][k] if j == 0 else None,
-                              model=A["FLAM_MODEL"][k] if j == 0 else None,
-                              label=S.names[e], color=colors[e % 6]))
-        v = S.verdicts.get(sid)
-        z = float(v["z_visual"]) if v else zi["z"]
-        lab = (v["line_id"] if v else zi["line"]) + (
-            "" if v else ("  AMBIGUOUS" if zi["ambiguous"] else ""))
-        k0 = zi["rows"][0][1]
-        pl.plot_spectrum(ax, specs, z, title=f"id {sid} ({S.xr[k0]:.0f},"
-                         f"{S.yr[k0]:.0f})", line_label=lab,
-                         smooth=a.smooth)
-    np.atleast_1d(axs)[0].legend(fontsize=6, loc="upper right")
-    plt.tight_layout()
-    out = os.path.join(a.outdir, f"line_candidates_rest_{S.group}.png")
-    plt.savefig(out, dpi=70)
-    print("wrote", out)
+    kinds = {"all": (0, 1, 2), "cleaned": (2,),
+             "data+cleaned": (0, 2)}[a.panels]
+    if S.n_exp > 2 and a.panels == "all":
+        kinds = (0, 2)          # keep blocks readable with many exposures
+    n2d = S.n_exp * len(kinds)
+    fmt = a.format or ("pdf" if a.per_page else "png")
+    rest = not a.observed
+    smooth2d = 0 if a.no_smooth2d else 0.8
+    cuts = {}
+
+    def block(fig, spec, sid, zi, fs):
+        c = cuts.setdefault(sid, {})
+        pl.source_block(fig, spec, S, sid, zi, fs, rest=rest,
+                        smooth=a.smooth, smooth2d=smooth2d, kinds=kinds,
+                        cuts=c)
+
+    t0 = time.time()
+    if a.per_page <= 0:
+        # one tall figure, a fixed-height block per source
+        fs = a.font_size or 10.5
+        pl.setup_style(fs)
+        bh = 1.35 + 0.42 * n2d + 2.1
+        fig = plt.figure(figsize=(15, bh * len(items)))
+        gs = gridspec.GridSpec(len(items), 1, figure=fig, hspace=0.45 / bh,
+                               left=0.075, right=0.985,
+                               top=1 - 0.25 / (bh * len(items)),
+                               bottom=0.55 / (bh * len(items)))
+        for j, (sid, zi) in enumerate(items):
+            block(fig, gs[j], sid, zi, fs)
+        out = a.out or os.path.join(
+            a.outdir, f"line_candidates_rest_{S.group}.{fmt}")
+        fig.savefig(out, dpi=a.dpi)
+        plt.close(fig)
+        print(f"wrote {out} ({len(items)} sources, {time.time() - t0:.0f}s)")
+        return
+
+    W, H = PAPER[a.paper]
+    if a.landscape:
+        W, H = H, W
+    per = a.per_page
+    fs = a.font_size or (11.0 if per == 1 else 9.5 if per == 2 else 8.0)
+    pl.setup_style(fs)
+    pages = [items[i:i + per] for i in range(0, len(items), per)]
+    stem = a.out or os.path.join(a.outdir, f"line_candidates_{S.group}")
+    if stem.endswith((".pdf", ".png")):
+        stem = stem[:-4]
+    pdf = PdfPages(stem + ".pdf") if fmt == "pdf" else None
+    m = 0.45                                   # page margins (inch)
+    outs = []
+    for ip, page in enumerate(pages):
+        fig = plt.figure(figsize=(W, H))
+        usable = H - (2 * m + 0.55)
+        gap = 0.35                              # inch between blocks
+        bh = (usable - gap * (per - 1)) / per
+        gs = gridspec.GridSpec(
+            per, 1, figure=fig, hspace=gap / bh if per > 1 else 0.0,
+            left=(m + 0.1) / W, right=1 - m / W, top=1 - m / H,
+            bottom=(m + 0.55) / H)
+        for j, (sid, zi) in enumerate(page):
+            block(fig, gs[j], sid, zi, fs)
+        fig.text(1 - m / W, 0.3 / H, f"{S.group} · page {ip + 1} of "
+                 f"{len(pages)}", ha="right", va="bottom",
+                 fontsize=0.7 * fs, color="0.45")
+        fig.text(m / W, 0.3 / H, "Roman grism line candidates · "
+                 f"calibration {S.calver}", ha="left", va="bottom",
+                 fontsize=0.7 * fs, color="0.45")
+        if pdf is not None:
+            pdf.savefig(fig)
+        else:
+            out = f"{stem}_p{ip + 1:03d}.png"
+            fig.savefig(out, dpi=a.dpi)
+            outs.append(out)
+        plt.close(fig)
+    if pdf is not None:
+        pdf.close()
+        outs = [stem + ".pdf"]
+    print(f"wrote {', '.join(outs) if len(outs) < 4 else outs[0] + ' …'} "
+          f"({len(items)} sources on {len(pages)} page(s), "
+          f"{a.paper} {'landscape' if a.landscape else 'portrait'}, "
+          f"{time.time() - t0:.0f}s)")
 
 
 if __name__ == "__main__":
