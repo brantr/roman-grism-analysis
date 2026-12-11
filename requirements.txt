@@ -10,5 +10,5 @@ gdown
 PyQt6
 pyqtgraph
 packaging
-eazy
+eazy>=0.8.7
 dust_attenuation @ git+https://github.com/karllark/dust_attenuation.git
