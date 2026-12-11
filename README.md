@@ -60,6 +60,11 @@ Sans, DejaVu Sans (Inter recommended: https://rsms.me/inter/).
   header progress bar. Check the contamination panels: a "line" that sits on
   a compact feature there (e.g. another source's zeroth order) is not real.
 
+A slim slider beside every image panel (detector overview, direct cutout,
+grism image, each 2D spectrum) sets its stretch: drag up to brighten and
+boost faint features, down to see bright structure. The slider beside the 1D
+spectrum scales its vertical range. Double-click a slider to reset it.
+
 Every panel can be resized: drag the dividers between the source list and
 the main area, between the top row and the spectra, between the three top
 panels, between the 2D panels and the 1D spectrum, and between individual 2D

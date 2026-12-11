@@ -165,6 +165,12 @@ def stylesheet(T, family, sc=1.0):
         border-top: 1px solid {T['border']}; }}
     QSplitter::handle {{ background: {T['bg']}; }}
     QSplitter::handle:hover {{ background: {T['accent']}; }}
+    QSlider::groove:vertical {{ background: {T['panel2']}; width: 4px;
+        border-radius: 2px; }}
+    QSlider::handle:vertical {{ background: {T['accent']}; height: 12px;
+        margin: 0 -5px; border-radius: 6px; }}
+    QSlider::sub-page:vertical {{ background: {T['panel2']}; }}
+    QSlider::add-page:vertical {{ background: {T['border']}; }}
     QScrollBar:vertical {{ background: {T['panel']}; width: 10px; }}
     QScrollBar::handle:vertical {{ background: {T['border']};
         border-radius: 5px; min-height: 30px; }}
@@ -296,6 +302,18 @@ class Session:
 
 
 # ------------------------------------------------------------------ GUI
+class ResetSlider(QtWidgets.QSlider):
+    """QSlider that returns to its default value on double-click."""
+
+    def __init__(self, orientation, default):
+        super().__init__(orientation)
+        self.default = default
+
+    def mouseDoubleClickEvent(self, ev):
+        self.setValue(self.default)
+        ev.accept()
+
+
 def card(widget_or_layout, title=None):
     """Wrap a widget/layout in a rounded panel with an optional caption."""
     fr = QtWidgets.QFrame()
@@ -342,6 +360,8 @@ class Inspector(QtWidgets.QMainWindow):
         QtWidgets.QApplication.instance().setFont(self.font)
         self._styled_plots = []
         self._panel_labels = []
+        self.sliders = {}
+        self._level_src = {}
         self.setWindowTitle("Roman Grism Inspector")
         T = self.T
         pg.setConfigOptions(imageAxisOrder="row-major", antialias=True,
@@ -487,8 +507,7 @@ class Inspector(QtWidgets.QMainWindow):
         self.ov_img = pg.ImageItem(np.arcsinh(np.clip(small, 0, None) / 0.05))
         self.ov_img.setRect(QtCore.QRectF(0, 0, n, n))
         self.ov_img.setColorMap(self._cmap(T["cmap_img"]))
-        lo, hi = np.percentile(self.ov_img.image, [35, 99.8])
-        self.ov_img.setLevels([lo, hi])
+        self._ov_vals = self.ov_img.image
         self.ov.addItem(self.ov_img)
         self.ov_marks = pg.ScatterPlotItem(size=7)
         self.ov.addItem(self.ov_marks)
@@ -496,7 +515,10 @@ class Inspector(QtWidgets.QMainWindow):
                                          pen=pg.mkPen(T["pick"], width=2.5))
         self.ov.addItem(self.ov_sel)
         self.ov.scene().sigMouseClicked.connect(self._ov_click)
-        self.ov_card = card(self.ov, f"Detector · {self.S.refband} coadd")
+        self.ov_card = card(self._with_slider(
+            self.ov, "ov", self._slider_from_pct(99.8)),
+            f"Detector · {self.S.refband} coadd")
+        self._register_levels("ov", self.ov_img, self._ov_vals, 35)
         self.top_split.addWidget(self.ov_card)
 
         self.dc = pg.PlotWidget()
@@ -510,7 +532,9 @@ class Inspector(QtWidgets.QMainWindow):
         self.dc.addItem(self.dc_img)
         self.dc.addItem(self.dc_seg)
         self.dc.scene().sigMouseClicked.connect(self._dc_click)
-        self.dc_cap = card(self.dc, f"Direct image · {self.S.refband}")
+        self.dc_cap = card(self._with_slider(
+            self.dc, "dc", self._slider_from_pct(99.8)),
+            f"Direct image · {self.S.refband}")
         self.top_split.addWidget(self.dc_cap)
 
         info = QtWidgets.QVBoxLayout()
@@ -594,7 +618,10 @@ class Inspector(QtWidgets.QMainWindow):
                 im.setColorMap(self._cmap(T["cmap_contam"] if j == 1
                                           else T["cmap_2d"]))
                 p.addItem(im)
-                row = self._panel_row(pw, f"exp {e + 1}\n{lab}")
+                row = self._panel_row(pw, f"exp {e + 1}\n{lab}",
+                                      key=f"p2d{len(self.p2d)}",
+                                      default=self._slider_from_pct(
+                                          99.5 if j == 1 else 99.7))
                 self.p2d_split.addWidget(row)
                 self.p2d_rows.append(row)
                 self.p2d.append((p, im, e, j))
@@ -606,7 +633,11 @@ class Inspector(QtWidgets.QMainWindow):
         self.p1.getAxis("left").setWidth(int(self.AXW * self.fscale))
         self.p1.showGrid(x=True, y=True, alpha=0.12)
         self.spec_split.addWidget(self._panel_row(
-            self.p1_widget, "1D\nf\u03bb\n[10\u207b\u00b9\u2079\ncgs]"))
+            self.p1_widget, "1D\nf\u03bb\n[10\u207b\u00b9\u2079\ncgs]",
+            key="p1", default=50))
+        self.sliders["p1"].setToolTip("vertical scale of the 1D spectrum: "
+                                      "up zooms in on faint features; "
+                                      "double-click resets")
         self.spec_split.setStretchFactor(0, 1)
         self.spec_split.setStretchFactor(1, 1)
         for p, _, _, _ in self.p2d:
@@ -703,7 +734,8 @@ class Inspector(QtWidgets.QMainWindow):
         self.gr_nb_labels = []
         self.gr.scene().sigMouseClicked.connect(self._gr_click)
         self._gr_loaded = None
-        box.addWidget(self.gr, 1)
+        box.addWidget(self._with_slider(self.gr, "gr",
+                                        self._slider_from_pct(99.5)), 1)
         self.gr_card = card(box, "Grism image")
 
     def _trace_geometry(self, e):
@@ -761,9 +793,8 @@ class Inspector(QtWidgets.QMainWindow):
                                  autoLevels=False)
             self.gr_img.setRect(QtCore.QRectF(-0.5, -0.5, ny, nx))
             v = img[np.isfinite(img)][::97]
-            self._gr_levels = (np.percentile(v, [1, 99.5]) if kind != "model"
-                               else (0.0, np.percentile(v, 99.5)))
-            self.gr_img.setLevels(self._gr_levels)
+            self._register_levels("gr", self.gr_img, v, 1,
+                                  abs_lo=0.0 if kind == "model" else None)
             self._gr_geom = self._trace_geometry(e)
             self._gr_loaded = (e, kind)
             if self.status.currentMessage().startswith("Building"):
@@ -886,10 +917,77 @@ class Inspector(QtWidgets.QMainWindow):
         self._select_id(int(self.S.spec[0]["ID"][k]))
 
     # ------------------------------------------------------------ layout
+    # ------------------------------------------------- stretch sliders
+    # issue #5: one slim slider beside every image panel sets the stretch
+    # (upper clip percentile, log-spaced 90 % .. 99.99 %); beside the 1D
+    # spectrum it scales the vertical range. Double-click resets.
+    @staticmethod
+    def _pct_from_slider(v):
+        # up = brighter display (lower clip, faint features boosted)
+        return 100.0 - 10 ** np.interp(v, [0, 100], [-2.0, 1.0])
+
+    @staticmethod
+    def _slider_from_pct(hi):
+        return int(round(np.interp(np.log10(100.0 - hi), [-2.0, 1.0],
+                                   [0, 100])))
+
+    def _make_slider(self, key, default):
+        sl = ResetSlider(QtCore.Qt.Orientation.Vertical, default)
+        sl.setRange(0, 100)
+        sl.setValue(default)
+        sl.setFixedWidth(int(16 * self.fscale))
+        sl.setToolTip("stretch: drag up to brighten (boost faint "
+                      "features), down to see bright structure; "
+                      "double-click resets")
+        sl.valueChanged.connect(lambda _: self._apply_stretch(key))
+        self.sliders[key] = sl
+        return sl
+
+    def _with_slider(self, widget, key, default):
+        w = QtWidgets.QWidget()
+        h = QtWidgets.QHBoxLayout(w)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(3)
+        h.addWidget(widget, 1)
+        h.addWidget(self._make_slider(key, default))
+        return w
+
+    def _register_levels(self, key, item, values, lo_pct, abs_lo=None):
+        """Remember what an image's levels are computed from, then apply
+        the slider's stretch."""
+        v = np.asarray(values, float).ravel()
+        v = v[np.isfinite(v)]
+        if v.size > 200000:
+            v = v[:: v.size // 200000 + 1]
+        self._level_src[key] = (item, v, lo_pct, abs_lo)
+        self._apply_stretch(key)
+
+    def _apply_stretch(self, key):
+        if key == "p1":
+            self._apply_y_stretch()
+            return
+        src = self._level_src.get(key)
+        if src is None:
+            return
+        item, v, lo_pct, abs_lo = src
+        if v.size == 0:
+            return
+        hi = np.percentile(v, self._pct_from_slider(self.sliders[key].value()))
+        lo = abs_lo if abs_lo is not None else np.percentile(v, lo_pct)
+        item.setLevels([lo, max(hi, lo + 1e-6)])
+
+    def _apply_y_stretch(self):
+        yr = getattr(self, "_yrange_base", None)
+        if yr is None:
+            return
+        f = 10 ** np.interp(self.sliders["p1"].value(), [0, 100], [1.0, -1.0])
+        lo, hi = yr
+        self.p1.setYRange(lo * f, hi * f, padding=0)
+
     AXW = 44          # left-axis width of the spectrum panels (x scale)
     LABW = 84         # width of the label column beside them (x scale)
 
-    def _panel_row(self, widget, label=None):
+    def _panel_row(self, widget, label=None, key=None, default=50):
         """Container for a plot panel: a fixed-width label column (keeps
         all spectrum panels aligned in wavelength) and room for per-panel
         controls."""
@@ -906,6 +1004,8 @@ class Inspector(QtWidgets.QMainWindow):
             self._panel_labels.append(lab)
             h.addWidget(lab)
         h.addWidget(widget, 1)
+        if key is not None:
+            h.addWidget(self._make_slider(key, default))
         w.layout_ = h
         return w
 
@@ -1003,6 +1103,8 @@ class Inspector(QtWidgets.QMainWindow):
         self.p1.getAxis("left").setWidth(int(self.AXW * self.fscale))
         for lab in self._panel_labels:
             lab.setFixedWidth(int(self.LABW * self.fscale))
+        for sl in self.sliders.values():
+            sl.setFixedWidth(int(16 * self.fscale))
         self._update_font_label()
         self.table.resizeColumnsToContents()
         if hasattr(self, "k"):
@@ -1313,9 +1415,9 @@ class Inspector(QtWidgets.QMainWindow):
     def _reset_view(self):
         f = 1.0 / (1 + self.z) if self.rest else 1.0
         self.p1.setXRange(9950 * f, 19350 * f, padding=0)
-        yr = self._robust_yrange()
-        if yr is not None:
-            self.p1.setYRange(*yr, padding=0)
+        self._yrange_base = self._robust_yrange()
+        if self._yrange_base is not None:
+            self._apply_y_stretch()
 
     def _draw_all(self):
         self._draw_info()
@@ -1399,8 +1501,7 @@ class Inspector(QtWidgets.QMainWindow):
         cut = self.S.direct[y0:y1, x0:x1]
         self.dc_img.setImage(np.arcsinh(np.clip(cut, -1, None) / 0.05))
         self.dc_img.setRect(QtCore.QRectF(x0, y0, x1 - x0, y1 - y0))
-        lo, hi = np.percentile(self.dc_img.image, [8, 99.8])
-        self.dc_img.setLevels([lo, hi])
+        self._register_levels("dc", self.dc_img, self.dc_img.image, 8)
         seg = self.S.segm[y0:y1, x0:x1] == int(t["id"][k])
         from scipy.ndimage import binary_erosion
         edge = seg & ~binary_erosion(seg)
@@ -1441,16 +1542,12 @@ class Inspector(QtWidgets.QMainWindow):
             if self.smooth2d:
                 arr = gaussian_filter(arr, 0.8)
                 clean = gaussian_filter(clean, 0.8)
-            im.setImage(arr)
+            im.setImage(arr, autoLevels=False)
+            key = f"p2d{[q[1] for q in self.p2d].index(im)}"
             if j == 1:
-                vals = arr[arr > 0]
-                lo, hi = ((0.0, np.percentile(vals, 99.5)) if vals.size
-                          else (0, 1))
+                self._register_levels(key, im, arr[arr > 0], 0, abs_lo=0.0)
             else:
-                vals = clean[c["good"]]
-                lo, hi = (np.percentile(vals, [2, 99.7]) if vals.size
-                          else (0, 1))
-            im.setLevels([lo, hi + 1e-6])
+                self._register_levels(key, im, clean[c["good"]], 2)
         self._place_2d()
 
     def _place_2d(self):
