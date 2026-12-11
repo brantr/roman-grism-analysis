@@ -256,6 +256,25 @@ class Session:
         self.xr = np.asarray(t["x_ref"] if "x_ref" in t.colnames else t["x"])
         self.yr = np.asarray(t["y_ref"] if "y_ref" in t.colnames else t["y"])
 
+    def band_image(self, band):
+        """Coadd of `band` in µJy per pixel (cached), or None."""
+        if not hasattr(self, "_bands_ujy"):
+            self._bands_ujy = {}
+        if band not in self._bands_ujy:
+            img = None
+            try:
+                from romangrism import forward as fw
+                from romangrism import frames as fr
+                path = self.plans[0]["direct"][band]["path"]
+                conv = fw.band_conversions({band: path}).get(band)
+                if conv is not None:
+                    d = fr.load_direct(self.outdir, self.group, band).data
+                    img = (np.asarray(d, np.float32) * conv * 1e6)
+            except (KeyError, OSError, FileNotFoundError):
+                img = None
+            self._bands_ujy[band] = img
+        return self._bands_ujy[band]
+
     def row(self, e, sid):
         """Row of source `sid` in exposure e (or None)."""
         return self._rows[e].get(int(sid))

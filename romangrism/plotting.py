@@ -193,6 +193,75 @@ def plot_stamp(ax, img, x, y, segm=None, sid=None, half=24, label=""):
         ax.set_title(label, fontsize="medium")
 
 
+RGB_BANDS = (("F213", "F184", "F158"), ("F158", "F146", "F129"),
+             ("F106", "F087", "F129", "F146"))
+
+
+def pick_rgb_bands(available):
+    """(red, green, blue) filters from those available: the reddest,
+    a middle and the bluest band; None if fewer than three."""
+    av = list(available)
+    if len(av) < 3:
+        return None
+    r = next((b for b in RGB_BANDS[0] if b in av), None)
+    bl = next((b for b in RGB_BANDS[2] if b in av and b != r), None)
+    g = next((b for b in RGB_BANDS[1] if b in av and b not in (r, bl)),
+             None)
+    if None in (r, g, bl):
+        lam = sorted(av, key=lambda b: int(b[1:]))
+        r, g, bl = lam[-1], lam[len(lam) // 2], lam[0]
+    return r, g, bl
+
+
+def plot_rgb(ax, images, x, y, half=24, bands=("R", "G", "B"), Q=6.0,
+             smooth=0.9, label=True):
+    """Colour stamp (Lupton et al. 2004 asinh stretch) from three images
+    in the same flux units (e.g. µJy/pix), red = longest wavelength.
+    A local background is removed per band; the stretch follows the
+    source's brightness so faint and bright sources both look right."""
+    from astropy.stats import sigma_clipped_stats
+    from astropy.visualization import make_lupton_rgb
+    from scipy.ndimage import gaussian_filter
+    ny, nx = images[0].shape
+    ix, iy = int(round(x)), int(round(y))
+    y0, y1 = max(iy - half, 0), min(iy + half + 1, ny)
+    x0, x1 = max(ix - half, 0), min(ix + half + 1, nx)
+    chans, sig = [], []
+    for im in images:
+        c = np.nan_to_num(np.asarray(im[y0:y1, x0:x1], float))
+        if smooth:
+            c = gaussian_filter(c, smooth)
+        # background level and noise of the smoothed band
+        _, med, sd = sigma_clipped_stats(c, sigma=2.5)
+        chans.append(c - med)
+        sig.append(sd)
+    # black point ~1 sigma of each band's own noise: the noisier (redder)
+    # bands do not speckle the background
+    chans = [np.clip(c - 1.0 * s_, 0, None) for c, s_ in zip(chans, sig)]
+    tot = (chans[0] + chans[1] + chans[2]) / 3
+    cy, cx = iy - y0, ix - x0
+    core = tot[max(cy - 3, 0):cy + 4, max(cx - 3, 0):cx + 4]
+    peak = np.nanmax(core) if core.size else np.nanmax(tot)
+    stretch = max(0.12 * peak, 2.0 * float(np.mean(sig)), 1e-6)
+    rgb = make_lupton_rgb(chans[0], chans[1], chans[2], minimum=0.0,
+                          stretch=stretch, Q=Q)
+    ax.imshow(rgb, origin="lower", interpolation="nearest",
+              extent=[x0 - 0.5, x1 - 0.5, y0 - 0.5, y1 - 0.5])
+    ax.set_xlim(ix - half - 0.5, ix + half + 0.5)
+    ax.set_ylim(iy - half - 0.5, iy + half + 0.5)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    ax.set_facecolor("black")
+    if label:
+        cols = ("#ff6b6b", "#69db7c", "#74c0fc")
+        for j, (b, c) in enumerate(zip(bands, cols)):
+            ax.text(0.04 + 0.27 * j, 0.95, b, color=c, fontsize="x-small",
+                    fontweight="bold", ha="left", va="top",
+                    transform=ax.transAxes)
+    bx, by = ix - half + 3, iy - half + 3
+    ax.plot([bx, bx + 1 / 0.11], [by, by], color="white", lw=1.8)
+
+
 def plot_pz(ax, zgrid, pz, hyps=(), z_now=None, zmax=6.0):
     """Photo-z p(z) with the line hypotheses (coloured) and the adopted z
     (dashed)."""
@@ -240,7 +309,7 @@ def source_block(fig, spec, S, sid, zi, fs, rest=True, smooth=1,
     body_in = max(bh - head_in, 1.0)
     outer = gridspec.GridSpecFromSubplotSpec(
         2, 2, subplot_spec=spec, height_ratios=[head_in, body_in],
-        width_ratios=[0.2, 0.8], wspace=0.2, hspace=0.0)
+        width_ratios=[0.25, 0.75], wspace=0.17, hspace=0.0)
     # header
     hax = fig.add_subplot(outer[0, :])
     hax.axis("off")
@@ -284,15 +353,31 @@ def source_block(fig, spec, S, sid, zi, fs, rest=True, smooth=1,
         5, 1, subplot_spec=outer[1, 0],
         height_ratios=[title_in, stamp_in, 1.9 * title_in, pz_in,
                        2.8 * pt], hspace=0.0)
-    sax = fig.add_subplot(left[1])
     w_src = max(float(t["bbox_xmax"][k0] - t["bbox_xmin"][k0]),
                 float(t["bbox_ymax"][k0] - t["bbox_ymin"][k0])) + 1
-    plot_stamp(sax, S.direct, S.xr[k0], S.yr[k0], S.segm, sid,
-               half=int(np.clip(1.6 * w_src + 6, 14, 40)),
+    half = int(np.clip(1.6 * w_src + 6, 14, 40))
+    rgbb = pick_rgb_bands(S.bands) if hasattr(S, "band_image") else None
+    ims = [S.band_image(b) for b in rgbb] if rgbb else None
+    if ims is not None and any(im is None for im in ims):
+        ims = None
+    if ims is not None:
+        st = gridspec.GridSpecFromSubplotSpec(1, 2, subplot_spec=left[1],
+                                              wspace=0.06)
+        sax = fig.add_subplot(st[0])
+        rax = fig.add_subplot(st[1])
+    else:
+        sax = fig.add_subplot(left[1])
+        rax = None
+    plot_stamp(sax, S.direct, S.xr[k0], S.yr[k0], S.segm, sid, half=half,
                label="")
-    sax.set_title(f"{S.refband} direct image", fontsize=0.85 * fs,
-                  pad=0.35 * fs)
+    sax.set_title(f"{S.refband}", fontsize=0.85 * fs, pad=0.35 * fs)
     sax.set_aspect("equal", adjustable="box")
+    if rax is not None:
+        plot_rgb(rax, ims, S.xr[k0], S.yr[k0], half=half, bands=rgbb,
+                 label=False)
+        rax.set_title(f"RGB = {rgbb[0]}/{rgbb[1]}/{rgbb[2]}",
+                      fontsize=0.85 * fs, pad=0.35 * fs)
+        rax.set_aspect("equal", adjustable="box")
     pax = fig.add_subplot(left[3])
     if pzi is not None:
         hyps = [(h["name"], h["z"]) for h in zi.get("hypotheses", [])]
@@ -364,7 +449,8 @@ def source_block(fig, spec, S, sid, zi, fs, rest=True, smooth=1,
     ax1.legend(loc="lower left", bbox_to_anchor=(0.0, 1.0),
                ncol=len(specs) + 2, frameon=False, fontsize=0.75 * fs,
                handlelength=1.6, columnspacing=1.2, borderaxespad=0.15)
-    return dict(header=hax, stamp=sax, pz=pax, spec=ax1, panels2d=axes2d)
+    return dict(header=hax, stamp=sax, rgb=rax, pz=pax, spec=ax1,
+                panels2d=axes2d)
 
 
 def _lines_of(S, sid):

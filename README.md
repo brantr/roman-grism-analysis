@@ -285,7 +285,10 @@ marked `is_star`.
 a block with:
 
 - a header: redshift, line ID, flags, position, fluxes and photo-z;
-- the direct-image stamp with the segment outlined;
+- the direct-image stamp with the segment outlined, and a colour (RGB)
+  stamp. The RGB uses the reddest, a middle and the bluest band
+  (F213/F158/F106 here) in the same flux units, with a Lupton asinh
+  stretch and each band's black point set at its own noise level;
 - the photo-z p(z) with the line hypotheses marked;
 - each exposure's extracted 2D spectrum: data − background, contamination
   model and cleaned, on the same stretch;
