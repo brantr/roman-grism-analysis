@@ -15,6 +15,10 @@ Steps (run in order; each writes to the output directory):
               (spec1d_<name>.fits).
     lines   - emission-line candidates, confirmed across exposures
               (line_candidates.fits / .csv).
+    photoz  - photometric redshifts of every source from the direct-image
+              photometry with EAZY (needs only `detect`); if `lines` has
+              been run, compares them with the grism line redshifts
+              (photoz_<group>.fits, photoz_specz_<group>.fits/.csv).
 
 Example:
     python grism_extract.py detect -i data/L2 -o outputs
@@ -23,6 +27,7 @@ Example:
     python grism_extract.py model -i data/L2 -o outputs
     python grism_extract.py extract -i data/L2 -o outputs
     python grism_extract.py lines -i data/L2 -o outputs
+    python grism_extract.py photoz -i data/L2 -o outputs
 """
 import argparse
 import json
@@ -250,11 +255,115 @@ def run_lines(args):
               f" with a line-pair identification")
 
 
+def run_photoz(args):
+    """EAZY photometric redshifts per group, and the comparison with the
+    grism redshifts of the line galaxies."""
+    from astropy.table import Table
+    from romangrism import forward as fw
+    from romangrism import photoz as pzm
+    from romangrism import zguess as zg
+    groups = groups_of(plan(args.datadir, args.ref))
+    for gname, ps in groups.items():
+        t0 = time.time()
+        p0 = ps[0]
+        catp = os.path.join(args.outdir, f"catalog_{gname}.fits")
+        if not os.path.exists(catp):
+            print(f"{gname}: no catalog (run detect first)")
+            continue
+        t = Table.read(catp)
+        bands = [b for b in t.meta["BANDS"].split(",")
+                 if f"apflux4_{b}" in t.colnames]
+        if len(bands) < 2:
+            print(f"{gname}: photo-z needs at least two filters "
+                  f"({','.join(bands)} available); skipped")
+            continue
+        conv = fw.band_conversions({b: p0["direct"][b]["path"]
+                                    for b in bands if b in p0["direct"]})
+        bands = [b for b in bands if b in conv]
+        work = os.path.join(args.outdir, f"eazy_{gname}")
+        res, zgrid, pz = pzm.run(t, bands, t.meta["REFBAND"], conv,
+                                 p0["detector"], work)
+        res.meta["GROUP"] = gname
+        res.meta["CALVER"] = CALIB_VERSION
+        out = os.path.join(args.outdir, f"photoz_{gname}.fits")
+        hl = fits.HDUList([fits.PrimaryHDU(),
+                           fits.table_to_hdu(res),
+                           fits.ImageHDU(zgrid.astype(np.float32),
+                                         name="ZGRID"),
+                           fits.ImageHDU(pz.astype(np.float32), name="PZ")])
+        hl[1].name = "PHOTOZ"
+        hl.writeto(out, overwrite=True)
+        ok = res["nusefilt"] >= 2
+        print(f"{gname}: photo-z for {ok.sum()} of {len(res)} sources "
+              f"({','.join(bands)}; {time.time() - t0:.0f}s) -> {out}")
+        # comparison with the grism redshifts
+        lc = os.path.join(args.outdir, f"line_candidates_{gname}.fits")
+        if not os.path.exists(lc):
+            continue
+        C = Table.read(lc)
+        C = C[~C["is_star"]]
+        names = [tag(p["grism"], p) for p in ps]
+        specs = [Table(fits.getdata(os.path.join(args.outdir,
+                                                 f"spec1d_{n}.fits")))
+                 for n in names
+                 if os.path.exists(os.path.join(args.outdir,
+                                                f"spec1d_{n}.fits"))]
+        st = Table.read(os.path.join(args.outdir,
+                                     f"sources_{names[0]}.fits"))
+        zi = zg.source_redshifts(C, specs, st)
+        row = {int(v): k for k, v in enumerate(res["id"])}
+        rows = []
+        for sid, info in sorted(zi.items()):
+            k = row[sid]
+            hz = [(h["name"], float(h["z"])) for h in info["hypotheses"]]
+            if "+" in info["line"]:          # line pair: one solution
+                hz = [(info["line"], float(info["z"]))]
+            ph = pzm.p_at(zgrid, pz[k], [z for _, z in hz])
+            j = int(np.argmax(ph))
+            zs = float(info["z"])
+            rows.append(dict(
+                id=sid, z_grism=zs, line=info["line"],
+                method=info["method"], ambiguous=info["ambiguous"],
+                n_lines=info["n_lines"], snr=info["snr_primary"],
+                lam_primary=info["lam_primary"],
+                z_phot=float(res["z_phot"][k]), z16=float(res["z16"][k]),
+                z50=float(res["z50"][k]), z84=float(res["z84"][k]),
+                dz=(float(res["z_phot"][k]) - zs) / (1 + zs),
+                p_phot_grism=float(pzm.p_at(zgrid, pz[k], [zs])[0]),
+                line_photoz=hz[j][0], z_photoz_line=hz[j][1],
+                p_photoz_line=float(ph[j]),
+                odds_current=float(ph[[n for n, _ in hz].index(
+                    info["line"])] / ph[j]) if info["line"] in
+                [n for n, _ in hz] and ph[j] > 0 else 1.0,
+                hyps=";".join(f"{n}:{z:.4f}:{p:.3f}"
+                              for (n, z), p in zip(hz, ph))))
+        if not rows:
+            continue
+        T = Table(rows=rows)
+        T.meta["GROUP"] = gname
+        T.meta["NOTE"] = ("dz=(z_phot-z_grism)/(1+z_grism); p_* = photo-z "
+                          "probability within +-0.05(1+z); line_photoz = "
+                          "line hypothesis the photo-z favours; "
+                          "odds_current = p(current line)/p(favoured)")
+        for ext in ("fits", "csv"):
+            T.write(os.path.join(args.outdir, f"photoz_specz_{gname}.{ext}"),
+                    overwrite=True)
+        dz = np.asarray(T["dz"])
+        nmad = 1.48 * np.median(np.abs(dz - np.median(dz)))
+        print(f"  vs grism: {len(T)} line galaxies; NMAD dz/(1+z) = "
+              f"{nmad:.3f}; outliers |dz|>0.15: "
+              f"{np.mean(np.abs(dz) > 0.15) * 100:.0f} %; photo-z favours "
+              f"the default line ID in "
+              f"{np.sum(T['line_photoz'] == T['line'])} of {len(T)}; "
+              f"disfavours it (odds < 1:5) in "
+              f"{np.sum(T['odds_current'] < 0.2)}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("step", choices=["detect", "trace", "calibrate", "model",
-                                    "extract", "lines"])
+                                    "extract", "lines", "photoz"])
     ap.add_argument("-i", "--input", dest="datadir", default="data/L2",
                     help="directory of L2 *_cal.asdf files (searched "
                          "recursively; default data/L2)")
@@ -268,7 +377,8 @@ def main():
     args = ap.parse_args()
     {"detect": run_detect, "trace": run_trace,
      "calibrate": run_calibrate, "model": run_model,
-     "extract": run_extract, "lines": run_lines}[args.step](args)
+     "extract": run_extract, "lines": run_lines,
+     "photoz": run_photoz}[args.step](args)
 
 
 if __name__ == "__main__":

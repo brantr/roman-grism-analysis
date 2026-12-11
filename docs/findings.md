@@ -490,3 +490,48 @@ Products before and after the change were compared:
 
 The GUI shows one remaining DeprecationWarning, raised inside pyqtgraph
 itself under numpy ≥ 2.5. It goes away with a pyqtgraph update.
+
+## Photometric redshifts (EAZY) vs grism redshifts
+
+`grism_extract.py photoz` runs eazy-py 0.8.7 with the eazy-photoz `sfhz`
+templates (corr_sfhz_13) and the F160W/TAO magnitude prior on F158. The
+filter curves are built from the official WFI01 effective areas.
+
+**Photometry.** Bright, unsaturated stars give the corrections from the
+r = 4 px aperture to the segment flux: F106 1.080, F146 1.036,
+F158 1.083, F213 1.141. The plain segment fluxes therefore make F213 about
+6 % too faint relative to F106. The photo-z uses aperture colours with these
+per-band corrections, scaled to the F106 segment flux.
+
+**Fitting choice.** EAZY's default non-negative fit of all 13 templates
+together gives χ² ≈ 1e-28 for bright sources. Four fluxes are fitted
+exactly at every z, so p(z) equals the prior. With that fit, NMAD was 0.47
+and the 68 % intervals were 0.7–6. Templates are therefore fitted singly,
+with one non-negative amplitude each, using eazy's template-error function,
+and the likelihoods are summed over templates. Median χ² is 0.7–1.6 for
+3 colours.
+
+**Results for the 52 line galaxies:**
+
+| measure | value |
+|---|---|
+| median 68 % width of p(z) | Δz ≈ 1.7 |
+| NMAD of (z_phot − z_grism)/(1 + z) | 0.34 |
+| outliers (\|dz\| > 0.15) | 71 % |
+| grism z inside the 68 % interval | 71 % |
+
+The coverage curve sits on or slightly above the diagonal, so the p(z) are
+calibrated, if slightly conservative. The large scatter reflects four
+near-infrared bands at S/N ≈ 10–25, not a bias.
+
+**Line identifications.** The photo-z disfavours the current identification
+(odds below 1:5) for 9 sources:
+
+| ID | photo-z prefers |
+|---|---|
+| 952, 2610, 3918, 4419, 5158 | [SIII]9531 |
+| 180, 2069 | [OII] |
+| 2613, 3569 | [OIII] |
+
+These are the first candidates to re-check in the GUI. ID 4419 ([OII],
+z = 2.80, against a photo-z of 0.55–0.65) is the clearest case.

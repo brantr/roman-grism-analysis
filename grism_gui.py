@@ -238,9 +238,18 @@ class Session:
                 and "id_a" in self.lines.colnames:
             self.lines.rename_column("id_a", "id")
         self.zinfo = self._zguess()
+        self.photoz = self._load_photoz()
         self.verdicts = self._load_verdicts()
         ref = fr.load_direct(outdir, self.group, self.refband)
         self.direct = np.nan_to_num(ref.data)
+        # display version (asinh stretch) of the whole coadd, computed once;
+        # pixels with no coverage stay NaN (drawn transparent)
+        with np.errstate(invalid="ignore"):
+            self.direct_disp = np.where(
+                np.isfinite(ref.data) & (ref.data != 0),
+                np.arcsinh(np.clip(self.direct, -1, None) / 0.05),
+                np.nan).astype(np.float32)
+        self._aff = {}
         self.segm = fits.getdata(os.path.join(outdir,
                                               f"segm_{self.group}.fits"))
         t = self.t[0]
@@ -250,6 +259,50 @@ class Session:
     def row(self, e, sid):
         """Row of source `sid` in exposure e (or None)."""
         return self._rows[e].get(int(sid))
+
+    def ref2gr(self, e):
+        """Affine map reference frame -> grism frame of exposure e, fitted
+        to the catalog positions (which were mapped through the WCS); a
+        2x3 matrix M with (x, y) = M @ (x_ref, y_ref, 1)."""
+        if e not in self._aff:
+            t = self.t[e]
+            xr = np.asarray(t["x_ref"] if "x_ref" in t.colnames else t["x"],
+                            float)
+            yr = np.asarray(t["y_ref"] if "y_ref" in t.colnames else t["y"],
+                            float)
+            xg, yg = np.asarray(t["x"], float), np.asarray(t["y"], float)
+            ok = np.isfinite(xr) & np.isfinite(yr) & np.isfinite(xg) \
+                & np.isfinite(yg)
+            X = np.c_[xr[ok], yr[ok], np.ones(ok.sum())]
+            M = np.vstack([np.linalg.lstsq(X, xg[ok], rcond=None)[0],
+                           np.linalg.lstsq(X, yg[ok], rcond=None)[0]])
+            self._aff[e] = (M, np.linalg.inv(np.vstack([M, [0, 0, 1]]))[:2])
+        return self._aff[e]
+
+    def _load_photoz(self):
+        """EAZY photo-z products of `grism_extract.py photoz`, if present:
+        dict(rows={id: row}, tab, zgrid, pz)."""
+        path = os.path.join(self.outdir, f"photoz_{self.group}.fits")
+        if not os.path.exists(path):
+            return None
+        from astropy.io import fits
+        from astropy.table import Table
+        with fits.open(path) as h:
+            tab = Table(h["PHOTOZ"].data)
+            zgrid = h["ZGRID"].data.astype(float)
+            pz = h["PZ"].data.astype(np.float32)
+        return dict(rows={int(v): k for k, v in enumerate(tab["id"])},
+                    tab=tab, zgrid=zgrid, pz=pz)
+
+    def photoz_of(self, sid):
+        """(z_phot, z16, z84, zgrid, p(z)) or None."""
+        P = self.photoz
+        if P is None or int(sid) not in P["rows"]:
+            return None
+        k = P["rows"][int(sid)]
+        r = P["tab"][k]
+        return (float(r["z_phot"]), float(r["z16"]), float(r["z84"]),
+                P["zgrid"], P["pz"][k])
 
     def _zguess(self):
         if self.lines is None or len(self.lines) == 0:
@@ -335,7 +388,8 @@ def card(widget_or_layout, title=None):
 class Inspector(QtWidgets.QMainWindow):
     HELP = ("←/→ navigate · g/m/b verdict · click a feature then "
             "h/o/2/l/e/s to identify it · r rest/observed · 1/3/5 smooth · "
-            "d 2D smoothing · Ctrl+S save")
+            "d 2D smoothing · v reset image views · Ctrl+L link panels · "
+            "Ctrl+S save")
 
     def __init__(self, S, subset="lines", start=None, theme="dark"):
         super().__init__()
@@ -521,21 +575,36 @@ class Inspector(QtWidgets.QMainWindow):
         self._register_levels("ov", self.ov_img, self._ov_vals, 35)
         self.top_split.addWidget(self.ov_card)
 
+        self.ov_view = pg.PlotDataItem(pen=pg.mkPen(T["accent"], width=1.5))
+        self.ov.addItem(self.ov_view)
+
+        # direct image: the whole coadd is loaded once (downsampled for
+        # display when zoomed out), so panning and zooming always show
+        # data; each selection sets an explicit view (no auto-range)
         self.dc = pg.PlotWidget()
         self.dc.setAspectLocked(True)
         self.dc.setMinimumSize(160, 160)
         self._style_plot(self.dc.getPlotItem())
         self.dc.setMenuEnabled(False)
-        self.dc_img = pg.ImageItem()
+        self.dc_img = pg.ImageItem(autoDownsample=True)
         self.dc_img.setColorMap(self._cmap(T["cmap_img"]))
+        self.dc_img.setImage(self.S.direct_disp, autoLevels=False)
+        ny, nx = self.S.direct_disp.shape
+        self.dc_img.setRect(QtCore.QRectF(-0.5, -0.5, nx, ny))
         self.dc_seg = pg.ImageItem()
         self.dc.addItem(self.dc_img)
         self.dc.addItem(self.dc_seg)
+        self.dc_mark = pg.ScatterPlotItem(size=9, symbol="+",
+                                          pen=pg.mkPen(T["pick"], width=1.5))
+        self.dc.addItem(self.dc_mark)
+        self._limit_view(self.dc, nx, ny)
         self.dc.scene().sigMouseClicked.connect(self._dc_click)
         self.dc_cap = card(self._with_slider(
             self.dc, "dc", self._slider_from_pct(99.8)),
             f"Direct image · {self.S.refband}")
         self.top_split.addWidget(self.dc_cap)
+        self._build_linked_grism()
+        self.top_split.addWidget(self.gd_card)
 
         info = QtWidgets.QVBoxLayout()
         info.setSpacing(8)
@@ -548,6 +617,30 @@ class Inspector(QtWidgets.QMainWindow):
         self.info.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
                                 QtWidgets.QSizePolicy.Policy.Preferred)
         info.addWidget(self.info, 1)
+        # photometric-redshift p(z) (EAZY, direct images) with the line
+        # hypotheses and the current z marked
+        self.pzw = pg.PlotWidget()
+        self.pzw.setFixedHeight(int(64 * self.fscale))
+        self.pzw.setMenuEnabled(False)
+        self.pzw.setMouseEnabled(x=False, y=False)
+        pzp = self.pzw.getPlotItem()
+        self._style_plot(pzp)
+        pzp.hideAxis("left")
+        pzp.setXRange(0, 6, padding=0)
+        self.pzw.setToolTip("photometric-redshift p(z) from the direct "
+                            "images (EAZY); coloured ticks: line "
+                            "hypotheses; dashed: current z")
+        self.pz_curve = pg.PlotDataItem(
+            pen=pg.mkPen(T["text"], width=1.2),
+            fillLevel=0, brush=pg.mkBrush(QtGui.QColor(T["muted"])
+                                          .lighter(100).name() + "55"))
+        pzp.addItem(self.pz_curve)
+        self.pz_marks = []
+        self.pz_now = pg.InfiniteLine(angle=90, pen=pg.mkPen(
+            T["pick"], width=1.5, style=QtCore.Qt.PenStyle.DashLine))
+        pzp.addItem(self.pz_now)
+        info.addWidget(self.pzw)
+        self.pzw.setVisible(self.S.photoz is not None)
         zrow = QtWidgets.QHBoxLayout()
         zl = QtWidgets.QLabel("z")
         zl.setObjectName("section")
@@ -591,7 +684,7 @@ class Inspector(QtWidgets.QMainWindow):
         info.addLayout(crow)
         self.info_card = card(info, "Source")
         self.top_split.addWidget(self.info_card)
-        self.top_split.setStretchFactor(2, 1)
+        self.top_split.setStretchFactor(3, 1)
 
         # spectra: 2D panels (each resizable) | 1D plot, sharing the
         # wavelength axis
@@ -690,8 +783,8 @@ class Inspector(QtWidgets.QMainWindow):
         self.gr_exp = QtWidgets.QComboBox()
         self.gr_exp.addItems([f"exposure {e + 1}  ({n})"
                               for e, n in enumerate(self.S.names)])
-        self.gr_exp.currentIndexChanged.connect(lambda _: self._draw_grism(
-            reload=True))
+        self.gr_exp.currentIndexChanged.connect(lambda _: (self._draw_grism(
+            reload=True), self._range_moved("dc")))
         ctl.addWidget(self.gr_exp)
         self.gr_type = QtWidgets.QComboBox()
         self.gr_type.addItems(self.GR_TYPES)
@@ -717,6 +810,9 @@ class Inspector(QtWidgets.QMainWindow):
         self.gr_img = pg.ImageItem(autoDownsample=True)
         self.gr_img.setColorMap(self._cmap(T["cmap_2d"]))
         self.gr.addItem(self.gr_img)
+        self._limit_view(self.gr, 4088, 4088)
+        self.gr.getPlotItem().vb.sigRangeChanged.connect(
+            lambda *_: self._range_moved("gr"))
         nbc = QtGui.QColor(T["contam"])
         nbc.setAlpha(150)
         self.gr_nb = pg.PlotDataItem(pen=pg.mkPen(nbc, width=1,
@@ -757,7 +853,7 @@ class Inspector(QtWidgets.QMainWindow):
             zy = ys + fm.z_dy + fm.ofy
         else:
             zx = zy = np.full(len(t), np.nan)
-        return dict(xc=xc, ys=ys, tilt=fm.tilt, y0=ystart, y1=yend,
+        return dict(xc=xc, xs=xs, ys=ys, tilt=fm.tilt, y0=ystart, y1=yend,
                     half=half, zx=zx, zy=zy)
 
     def _grism_image(self, e, kind):
@@ -795,6 +891,12 @@ class Inspector(QtWidgets.QMainWindow):
             v = img[np.isfinite(img)][::97]
             self._register_levels("gr", self.gr_img, v, 1,
                                   abs_lo=0.0 if kind == "model" else None)
+            self.gd_img.setImage(np.nan_to_num(img.astype(np.float32)),
+                                 autoLevels=False)
+            self.gd_img.setRect(QtCore.QRectF(-0.5, -0.5, nx, ny))
+            self._register_levels("gd", self.gd_img, v, 1,
+                                  abs_lo=0.0 if kind == "model" else None)
+            self.gd_card_title(e)
             self._gr_geom = self._trace_geometry(e)
             self._gr_loaded = (e, kind)
             if self.status.currentMessage().startswith("Building"):
@@ -806,6 +908,9 @@ class Inspector(QtWidgets.QMainWindow):
         if k is None:
             self.gr_sel.setData([], [])
             self.gr_zero.setData([], [])
+            self.gd_sel.setData([], [])
+            self.gd_zero.setData([], [])
+            self.gd_nb.setData([], [])
             self.gr_lab.setText(f"ID {sid} not in exposure {e + 1}")
             return
 
@@ -819,18 +924,21 @@ class Inspector(QtWidgets.QMainWindow):
                     [xa - h, xb - h, xb + h, xa + h, xa - h])
         u, v = box(k)
         self.gr_sel.setData(u, v)
+        self.gd_sel.setData(v, u)
         self.gr_lab.setText(f"ID {sid}")
         self.gr_lab.setPos(u[0], max(v) + 2)
         if np.isfinite(G["zx"][k]):
             self.gr_zero.setData([G["zy"][k]], [G["zx"][k]])
+            self.gd_zero.setData([G["zx"][k]], [G["zy"][k]])
         else:
             self.gr_zero.setData([], [])
+            self.gd_zero.setData([], [])
         # view: the selected trace with margins
         pad_u = 0.12 * (u[1] - u[0])
         cx = 0.5 * (min(v) + max(v))
         span_v = max(90.0, 6 * G["half"][k])
-        self.gr.setRange(xRange=(u[0] - pad_u, u[1] + pad_u),
-                         yRange=(cx - span_v, cx + span_v), padding=0)
+        self._gr_home_range = ((u[0] - pad_u, u[1] + pad_u),
+                               (cx - span_v, cx + span_v))
         # neighbours: traces overlapping the view
         if self.gr_nb_btn.isChecked():
             u0, u1 = u[0] - pad_u, u[1] + pad_u
@@ -854,6 +962,7 @@ class Inspector(QtWidgets.QMainWindow):
                 uu += a + [np.nan]
                 vv += b + [np.nan]
             self.gr_nb.setData(uu, vv, connect="finite")
+            self.gd_nb.setData(vv, uu, connect="finite")
             ids = np.asarray(self.S.t[e]["id"])
             for i in near[:10]:
                 a, b = box(i)
@@ -865,6 +974,7 @@ class Inspector(QtWidgets.QMainWindow):
                 self.gr_nb_labels.append(ti)
         else:
             self.gr_nb.setData([], [])
+            self.gd_nb.setData([], [])
 
     def _select_id(self, sid):
         """Select a source by ID (switching to 'all' if needed)."""
@@ -915,6 +1025,204 @@ class Inspector(QtWidgets.QMainWindow):
         if d[k] > 15 ** 2:
             return
         self._select_id(int(self.S.spec[0]["ID"][k]))
+
+
+    # ------------------------------------------- linked image panels
+    @staticmethod
+    def _limit_view(pw, nx, ny):
+        """Keep a detector-image view sensible: no further out than the
+        whole detector (plus a margin), no closer in than a few pixels."""
+        m = 0.15 * max(nx, ny)
+        vb = pw.getPlotItem().vb
+        vb.disableAutoRange()
+        vb.setLimits(xMin=-m, xMax=nx + m, yMin=-m, yMax=ny + m,
+                     minXRange=6, minYRange=6,
+                     maxXRange=nx + 2 * m, maxYRange=ny + 2 * m)
+
+    def _build_linked_grism(self):
+        """Grism exposure in the same (unrotated) orientation as the direct
+        image. With "Link" on, zooming or panning the direct image, this
+        panel or the rotated grism panel moves the others to the matching
+        region: the same sources in the direct image, and their dispersed
+        spectra in the grism image."""
+        T = self.T
+        box = QtWidgets.QVBoxLayout()
+        box.setSpacing(4)
+        ctl = QtWidgets.QHBoxLayout()
+        self.link_btn = QtWidgets.QPushButton("Link")
+        self.link_btn.setCheckable(True)
+        self.link_btn.setChecked(str(self.settings.value(
+            "link_views", "true")).lower() == "true")
+        self.link_btn.setToolTip("link zoom/pan of the direct image, this "
+                                 "panel and the grism panel below (Ctrl+L)")
+        self.link_btn.toggled.connect(self.set_linked)
+        ctl.addWidget(self.link_btn)
+        rb = QtWidgets.QPushButton("Reset view")
+        rb.setToolTip("re-centre the image panels on the selected source "
+                      "(v)")
+        rb.clicked.connect(self.reset_image_views)
+        ctl.addWidget(rb)
+        ctl.addStretch(1)
+        box.addLayout(ctl)
+        self.gd = pg.PlotWidget()
+        self.gd.setMinimumSize(120, 160)
+        self._style_plot(self.gd.getPlotItem())
+        self.gd.setMenuEnabled(False)
+        self.gd_img = pg.ImageItem(autoDownsample=True)
+        self.gd_img.setColorMap(self._cmap(T["cmap_2d"]))
+        self.gd.addItem(self.gd_img)
+        nbc = QtGui.QColor(T["contam"])
+        nbc.setAlpha(150)
+        self.gd_nb = pg.PlotDataItem(pen=pg.mkPen(
+            nbc, width=1, style=QtCore.Qt.PenStyle.DashLine))
+        self.gd.addItem(self.gd_nb)
+        self.gd_sel = pg.PlotDataItem(pen=pg.mkPen(T["pick"], width=2))
+        self.gd.addItem(self.gd_sel)
+        self.gd_zero = pg.ScatterPlotItem(size=14, brush=None, symbol="o",
+                                          pen=pg.mkPen(T["pick"], width=2))
+        self.gd.addItem(self.gd_zero)
+        self._limit_view(self.gd, 4088, 4088)
+        self.gd.scene().sigMouseClicked.connect(self._gd_click)
+        box.addWidget(self._with_slider(self.gd, "gd",
+                                        self._slider_from_pct(99.5)), 1)
+        self.gd_card = card(box, "Grism · same frame")
+        self._gd_title = next((lab for lab in self.gd_card.findChildren(
+            QtWidgets.QLabel) if lab.objectName() == "section"), None)
+        self._syncing = False
+        self.dc.getPlotItem().vb.sigRangeChanged.connect(
+            lambda *_: self._range_moved("dc"))
+        self.gd.getPlotItem().vb.sigRangeChanged.connect(
+            lambda *_: self._range_moved("gd"))
+
+    def gd_card_title(self, e):
+        if self._gd_title is not None:
+            self._gd_title.setText(f"Grism · exposure {e + 1} · same "
+                                   f"frame".upper())
+
+    def set_linked(self, on):
+        self.settings.setValue("link_views", "true" if on else "false")
+        if self.link_btn.isChecked() != bool(on):
+            self.link_btn.setChecked(bool(on))
+            return
+        self.status.showMessage("Image panels linked" if on else
+                                "Image panels independent")
+        if on and hasattr(self, "k"):
+            self._range_moved("dc")
+
+    def _offsets_near(self, xg, yg):
+        """Trace offsets (x of the trace middle, y of its blue and red
+        ends, relative to the source) for the source nearest (xg, yg) in
+        the grism frame of the current grism exposure."""
+        G = self._gr_geom
+        i = int(np.nanargmin((G["xs"] - xg) ** 2 + (G["ys"] - yg) ** 2))
+        ym = 0.5 * (G["y0"][i] + G["y1"][i])
+        ox = G["xc"][i] - G["xs"][i] + G["tilt"][i] * (ym - G["ys"][i])
+        return ox, G["y0"][i] - G["ys"][i], G["y1"][i] - G["ys"][i]
+
+    def _direct_to_grism(self, xr, yr):
+        """Direct-image view (reference frame) -> region of the grism
+        frame holding the dispersed light of the sources in it."""
+        e = self.gr_exp.currentIndex()
+        M, _ = self.S.ref2gr(e)
+        cx = np.array([xr[0], xr[1], xr[0], xr[1]])
+        cy = np.array([yr[0], yr[0], yr[1], yr[1]])
+        gx = M[0, 0] * cx + M[0, 1] * cy + M[0, 2]
+        gy = M[1, 0] * cx + M[1, 1] * cy + M[1, 2]
+        ox, oy0, oy1 = self._offsets_near(gx.mean(), gy.mean())
+        return ((gx.min() + ox, gx.max() + ox),
+                (gy.min() + oy0, gy.max() + oy1))
+
+    def _grism_to_direct(self, gxr, gyr):
+        """Inverse of _direct_to_grism: the sources whose traces fill a
+        region of the grism frame."""
+        e = self.gr_exp.currentIndex()
+        _, Mi = self.S.ref2gr(e)
+        G = self._gr_geom
+        # first guess with the median offsets, then the local ones
+        gxc, gyc = 0.5 * sum(gxr), 0.5 * sum(gyr)
+        mid = np.nanmedian(0.5 * (G["y0"] + G["y1"]) - G["ys"])
+        ox, oy0, oy1 = self._offsets_near(gxc, gyc - mid)
+        lo, hi = gyr[0] - oy0, gyr[1] - oy1
+        if hi - lo < 20:     # view shorter than a trace: its centre
+            c = gyc - 0.5 * (oy0 + oy1)
+            half = max(10.0, 0.5 * (gxr[1] - gxr[0]))
+            lo, hi = c - half, c + half
+        sx = np.array([gxr[0], gxr[1], gxr[0], gxr[1]]) - ox
+        sy = np.array([lo, lo, hi, hi])
+        xr = Mi[0, 0] * sx + Mi[0, 1] * sy + Mi[0, 2]
+        yr = Mi[1, 0] * sx + Mi[1, 1] * sy + Mi[1, 2]
+        return (xr.min(), xr.max()), (yr.min(), yr.max())
+
+    def _range_moved(self, src):
+        """A view changed: outline it on the overview and, when linked,
+        move the other image panels to the matching region."""
+        if self._syncing or not hasattr(self, "_gr_geom"):
+            return
+        self._syncing = True
+        try:
+            if src == "dc":
+                xr, yr = self.dc.getPlotItem().vb.viewRange()
+            elif src == "gd":
+                gx, gy = self.gd.getPlotItem().vb.viewRange()
+                xr, yr = self._grism_to_direct(gx, gy)
+            else:                      # rotated: x = detector y
+                gy, gx = self.gr.getPlotItem().vb.viewRange()
+                xr, yr = self._grism_to_direct(gx, gy)
+            if self.link_btn.isChecked():
+                if src != "dc":
+                    self.dc.setRange(xRange=xr, yRange=yr, padding=0)
+                    xr, yr = self.dc.getPlotItem().vb.viewRange()
+                gx, gy = self._direct_to_grism(xr, yr)
+                if src != "gd":
+                    self.gd.setRange(xRange=gx, yRange=gy, padding=0)
+                if src != "gr":
+                    # keep at least the trace length in view
+                    self.gr.setRange(xRange=gy, yRange=gx, padding=0.02)
+            xr, yr = self.dc.getPlotItem().vb.viewRange()
+            self.ov_view.setData([xr[0], xr[1], xr[1], xr[0], xr[0]],
+                                 [yr[0], yr[0], yr[1], yr[1], yr[0]])
+        except Exception as err:          # never break navigation
+            self.status.showMessage(f"view link: {err}")
+        finally:
+            self._syncing = False
+
+    def reset_image_views(self):
+        """Re-centre the image panels on the selected source. Linked: the
+        direct image is reset and the others follow; independent: each
+        panel returns to its own default view."""
+        if not hasattr(self, "k") or not hasattr(self, "_gr_geom"):
+            return
+        xr, yr = self._dc_home()
+        self._syncing = True
+        try:
+            self.dc.setRange(xRange=xr, yRange=yr, padding=0)
+            if not self.link_btn.isChecked():
+                gx, gy = self._direct_to_grism(xr, yr)
+                self.gd.setRange(xRange=gx, yRange=gy, padding=0)
+                hr = getattr(self, "_gr_home_range", None)
+                if hr is not None:
+                    self.gr.setRange(xRange=hr[0], yRange=hr[1], padding=0)
+        finally:
+            self._syncing = False
+        self._range_moved("dc")
+        if self.link_btn.isChecked():
+            # the rotated panel: keep its trace-centred default framing
+            hr = getattr(self, "_gr_home_range", None)
+            if hr is not None:
+                self._syncing = True
+                try:
+                    self.gr.setRange(xRange=hr[0], yRange=hr[1], padding=0)
+                finally:
+                    self._syncing = False
+
+    def _gd_click(self, ev):
+        if not hasattr(self, "_gr_geom") or ev.double():
+            return
+        vb = self.gd.plotItem.vb
+        if not vb.sceneBoundingRect().contains(ev.scenePos()):
+            return
+        pos = vb.mapSceneToView(ev.scenePos())
+        self.select_at_grism(pos.y(), pos.x())
 
     # ------------------------------------------------------------ layout
     # ------------------------------------------------- stretch sliders
@@ -1013,7 +1321,8 @@ class Inspector(QtWidgets.QMainWindow):
         W, H = max(self.width(), 1200), max(self.height(), 800)
         self.hsplit_main.setSizes([int(0.25 * W), int(0.75 * W)])
         self.vsplit.setSizes([int(0.25 * H), int(0.24 * H), int(0.51 * H)])
-        self.top_split.setSizes([300, 300, max(400, int(0.75 * W) - 600)])
+        self.top_split.setSizes([260, 300, 300,
+                                 max(380, int(0.75 * W) - 860)])
         n2 = len(self.p2d)
         self.spec_split.setSizes([int(0.22 * H), int(0.29 * H)])
         self.p2d_split.setSizes([100] * n2)
@@ -1025,7 +1334,7 @@ class Inspector(QtWidgets.QMainWindow):
             self.restoreGeometry(geo)
         ok = True
         for name, sp in self._splitters.items():
-            v = st.value(f"splitter/v2/{name}/{len(self.p2d)}")
+            v = st.value(f"splitter/v3/{name}/{len(self.p2d)}")
             if v is None or not sp.restoreState(v):
                 ok = False
         if not ok:
@@ -1036,11 +1345,11 @@ class Inspector(QtWidgets.QMainWindow):
         st = self.settings
         st.setValue("geometry", self.saveGeometry())
         for name, sp in self._splitters.items():
-            st.setValue(f"splitter/v2/{name}/{len(self.p2d)}", sp.saveState())
+            st.setValue(f"splitter/v3/{name}/{len(self.p2d)}", sp.saveState())
 
     def reset_layout(self):
         for name in self._splitters:
-            self.settings.remove(f"splitter/v2/{name}/{len(self.p2d)}")
+            self.settings.remove(f"splitter/v3/{name}/{len(self.p2d)}")
         self.default_layout()
         self.status.showMessage("Layout reset")
 
@@ -1058,6 +1367,18 @@ class Inspector(QtWidgets.QMainWindow):
         view.addAction(act)
         act = QtGui.QAction("Save layout now", self)
         act.triggered.connect(self.save_layout)
+        view.addAction(act)
+        view.addSeparator()
+        self.link_act = QtGui.QAction("Link image panels", self)
+        self.link_act.setCheckable(True)
+        self.link_act.setChecked(self.link_btn.isChecked())
+        self.link_act.setShortcut(QtGui.QKeySequence("Ctrl+L"))
+        self.link_act.toggled.connect(self.link_btn.setChecked)
+        self.link_btn.toggled.connect(self.link_act.setChecked)
+        view.addAction(self.link_act)
+        act = QtGui.QAction("Reset image views", self)
+        act.setShortcut(QtGui.QKeySequence("V"))
+        act.triggered.connect(self.reset_image_views)
         view.addAction(act)
         fmt = mb.addMenu("&Format")
         for text, keys, fn in (
@@ -1426,6 +1747,7 @@ class Inspector(QtWidgets.QMainWindow):
         self._draw_grism()
         self._draw_spectra()
         self._reset_view()
+        self.reset_image_views()
 
     def _draw_info(self):
         S, k, T = self.S, self.k, self.T
@@ -1460,6 +1782,22 @@ class Inspector(QtWidgets.QMainWindow):
             chips.append(badge("point source", T["border"], T["text"]))
         if chips:
             rows.append(" ".join(chips))
+        pzi = S.photoz_of(ida)
+        if pzi is not None:
+            zp, z16, z84, zgrid, pz = pzi
+            txt = (f"<span style='color:{mut}'>photo-z</span> {zp:.2f} "
+                   f"<span style='color:{mut}'>[{z16:.2f}–{z84:.2f}]</span>")
+            if zi and zi.get("hypotheses"):
+                from romangrism.photoz import p_at
+                hz = [(h["name"], h["z"]) for h in zi["hypotheses"]]
+                ph = p_at(zgrid, pz, [z for _, z in hz])
+                j = int(np.argmax(ph))
+                txt += (f" <span style='color:{mut}'>· favours</span> "
+                        f"{pretty(hz[j][0])} "
+                        f"<span style='color:{mut}'>(z {hz[j][1]:.2f})"
+                        f"</span>")
+            rows.append(txt)
+        self._draw_pz(pzi, zi)
         rows.append(
             f"<span style='color:{mut}'>RA, Dec</span> {A['RA'][k]:.6f}, "
             f"{A['DEC'][k]:.6f} &nbsp; <span style='color:{mut}'>x, y</span> "
@@ -1489,27 +1827,69 @@ class Inspector(QtWidgets.QMainWindow):
                         f"{v['comment']}")
         self.info.setText("<br>".join(rows))
 
+    def _draw_pz(self, pzi, zi):
+        """The photo-z p(z) panel in the source card."""
+        pzp = self.pzw.getPlotItem()
+        for m in self.pz_marks:
+            pzp.removeItem(m)
+        self.pz_marks = []
+        if pzi is None:
+            self.pz_curve.setData([], [])
+            self.pz_now.setValue(self.z)
+            return
+        zgrid, pz = pzi[3], pzi[4]
+        self.pz_curve.setData(zgrid, pz / max(pz.max(), 1e-30))
+        for h in (zi or {}).get("hypotheses", []):
+            if h["z"] < 6:
+                ln = pg.InfiniteLine(pos=h["z"], angle=90, pen=pg.mkPen(
+                    LINE_FAMILY.get(h["name"], self.T["muted"]), width=2))
+                pzp.addItem(ln)
+                self.pz_marks.append(ln)
+        self.pz_now.setValue(self.z)
+        pzp.setYRange(0, 1.05, padding=0)
+
+    def _dc_home(self):
+        """Direct-image view for the selected source: centred on it, sized
+        to its footprint (at least 40 px, at most 400 px across)."""
+        t, k = self.S.t[0], self.k
+        x, y = float(self.S.xr[k]), float(self.S.yr[k])
+        try:
+            w = max(float(t["bbox_xmax"][k] - t["bbox_xmin"][k]),
+                    float(t["bbox_ymax"][k] - t["bbox_ymin"][k])) + 1
+        except KeyError:
+            w = 10.0
+        h = float(np.clip(1.5 * w + 8, 20, 200))
+        return (x - h, x + h), (y - h, y + h)
+
     def _draw_direct(self):
         T = self.T
         t = self.S.t[0]
         k = self.k
         x, y = float(self.S.xr[k]), float(self.S.yr[k])
-        h = 40
+        ny, nx = self.S.direct.shape
+        # stretch from the neighbourhood of the source
+        h = 60
         ix, iy = int(round(x)), int(round(y))
-        y0, y1 = max(iy - h, 0), min(iy + h + 1, self.S.direct.shape[0])
-        x0, x1 = max(ix - h, 0), min(ix + h + 1, self.S.direct.shape[1])
-        cut = self.S.direct[y0:y1, x0:x1]
-        self.dc_img.setImage(np.arcsinh(np.clip(cut, -1, None) / 0.05))
-        self.dc_img.setRect(QtCore.QRectF(x0, y0, x1 - x0, y1 - y0))
-        self._register_levels("dc", self.dc_img, self.dc_img.image, 8)
-        seg = self.S.segm[y0:y1, x0:x1] == int(t["id"][k])
-        from scipy.ndimage import binary_erosion
-        edge = seg & ~binary_erosion(seg)
-        rgba = np.zeros(edge.shape + (4,), np.uint8)
-        c = QtGui.QColor(T["accent"])
-        rgba[edge] = (c.red(), c.green(), c.blue(), 255)
-        self.dc_seg.setImage(rgba)
-        self.dc_seg.setRect(QtCore.QRectF(x0, y0, x1 - x0, y1 - y0))
+        y0, y1 = int(np.clip(iy - h, 0, ny)), int(np.clip(iy + h + 1, 0, ny))
+        x0, x1 = int(np.clip(ix - h, 0, nx)), int(np.clip(ix + h + 1, 0, nx))
+        vals = self.S.direct_disp[y0:y1, x0:x1]
+        if not np.isfinite(vals).any():
+            vals = self.S.direct_disp[::16, ::16]
+        self._register_levels("dc", self.dc_img, vals, 8)
+        # segmentation outline of the selected source
+        if y1 > y0 and x1 > x0:
+            seg = self.S.segm[y0:y1, x0:x1] == int(t["id"][k])
+            from scipy.ndimage import binary_erosion
+            edge = seg & ~binary_erosion(seg)
+            rgba = np.zeros(edge.shape + (4,), np.uint8)
+            c = QtGui.QColor(T["accent"])
+            rgba[edge] = (c.red(), c.green(), c.blue(), 255)
+            self.dc_seg.setImage(rgba)
+            self.dc_seg.setRect(QtCore.QRectF(x0 - 0.5, y0 - 0.5, x1 - x0,
+                                              y1 - y0))
+        else:
+            self.dc_seg.clear()
+        self.dc_mark.setData([x], [y])
         self.ov_sel.setData([x], [y])
 
     def _cut_for(self, e):

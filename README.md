@@ -26,6 +26,7 @@ python grism_extract.py calibrate -i data/L2 -o outputs
 python grism_extract.py model     -i data/L2 -o outputs
 python grism_extract.py extract   -i data/L2 -o outputs
 python grism_extract.py lines     -i data/L2 -o outputs
+python grism_extract.py photoz    -i data/L2 -o outputs   # optional: EAZY photo-z
 
 python grism_gui.py -i data/L2 -o outputs                    # inspect and vet
 python scripts/plot_line_candidates.py -i data/L2 -o outputs # rest-frame summary plot
@@ -285,7 +286,54 @@ are single lines, read by default as Hα at 0.5 < z < 1.9. With one line,
 [OIII] at higher redshift is often equally plausible, and the GUI is where
 that is decided.
 
-### 7. Inspection GUI
+### 7. `photoz` – photometric redshifts and the grism comparison
+
+(`romangrism/photoz.py`)
+
+This step fits photometric redshifts to every source with
+[EAZY](https://github.com/gbrammer/eazy-py), using only the direct-image
+photometry. It needs only `detect`. If `lines` has been run, it also
+compares the photo-z with the grism redshift of each line galaxy.
+
+- **Photometry.** Colours come from r = 4 px apertures, corrected to total
+  for a point source in each band. The corrections (1.04–1.14) are measured
+  on bright stars. The colours are scaled to the reference band's segment
+  flux. The plain segment fluxes would bias the colours, because the wider
+  F213 PSF puts more light outside the F106 segment.
+- **Filters.** EAZY's standard filter file has no F146 or F213, so the
+  curves come from the official effective areas of the detector in use.
+- **Templates.** The `sfhz` set from eazy-photoz (`corr_sfhz_13`), with
+  the F160W apparent-magnitude prior applied to F158. The template data are
+  cloned from GitHub on first use.
+- **Fit.** One template at a time, then marginalised over templates. With
+  only four bands, EAZY's usual non-negative combination of all templates
+  fits any photometry exactly (χ² ≈ 0) at almost every redshift, so its
+  p(z) is just the prior.
+
+The comparison table lists, for each line galaxy:
+
+- the grism and photometric redshifts;
+- the photo-z probability of each line hypothesis;
+- which hypothesis the photo-z favours;
+- `odds_current`: the odds of the current identification against the
+  favoured one.
+
+![Photo-z vs grism redshift](docs/images/10_photoz_specz.png)
+
+**What it shows for the test data.** The 52 line galaxies are faint (median
+S/N 9–28 per band). Four bands at 1–2.3 µm leave p(z) broad, with a median
+68 % width of Δz ≈ 1.7. So the point estimates scatter a lot (NMAD 0.34),
+but the p(z) are calibrated: the grism redshift falls inside the 68 %
+interval for 71 % of the sources (middle panel).
+
+The photo-z is most useful as a prior on the line identification
+(right-hand panel). For example, ID 4419's single line is read as [OII] at
+z = 2.80, but its photometry clearly prefers z ≈ 0.5, which is
+[SIII]9531. In 9 of the 52 sources the photo-z disfavours the current
+identification by more than 5:1. The GUI shows each source's p(z) next to
+its line hypotheses.
+
+### 8. Inspection GUI
 
 (`grism_gui.py`)
 
@@ -293,9 +341,16 @@ that is decided.
 
 The GUI shows, for one source at a time:
 
-- **Detector overview and direct-image cutout** (top left and top centre).
-- **Catalog information and the redshift hypothesis**, with
-  Good / Maybe / Bad verdict buttons (top right).
+- **Detector overview and the direct image** (top left), centred on the
+  source and sized to its footprint.
+- **The grism exposure in the same orientation as the direct image** (top
+  centre). With **Link** on, zooming or panning the direct image, this
+  panel or the rotated grism panel moves the others to the matching
+  region: the same sources in the direct image, and their dispersed
+  spectra in the grism image.
+- **Catalog information and the redshift hypothesis**, with the photo-z
+  p(z) and the line hypotheses marked on it, and Good / Maybe / Bad
+  verdict buttons (top right).
 - **The grism exposure**, rotated so dispersion runs left to right. It zooms
   to the selected trace, with overlapping neighbours dashed and labelled.
 - **For each exposure:** data, contamination and cleaned 2D spectra.
@@ -323,6 +378,9 @@ Verdicts, visual redshifts and comments are saved to
 | `unmodelled_<grism>.fits` | model | residual features not on any trace |
 | `spec1d_<grism>.fits` | extract | 1D spectra of every source |
 | `line_candidates_<group>.fits`, `.csv` | lines | confirmed lines, identifications, redshifts |
+| `photoz_<group>.fits` | photoz | photo-z of every source (PHOTOZ table, ZGRID, PZ = p(z) per source) |
+| `photoz_specz_<group>.fits`, `.csv`, `.png` | photoz | photo-z vs grism redshift and line-ID odds for the line galaxies |
+| `eazy_<group>/` | photoz | EAZY inputs: photometry, filter file, translate file |
 | `inspection_<group>.fits`, `.csv` | GUI | your verdicts |
 
 Here `<group>` is detector + roll (e.g. `wfi01_pa164p9`), and `<grism>` is
@@ -339,7 +397,11 @@ detector + grism exposure (e.g. `wfi01_g0007`).
 - **Morphology is assumed the same at all wavelengths.** The forward model
   uses the reference-band morphology for every wavelength, so sources with
   strong colour gradients leave residuals.
-- **Single-line redshifts are ambiguous.** Use the GUI to decide.
+- **Single-line redshifts are ambiguous.** Use the GUI to decide; the
+  photo-z p(z) helps.
+- **Photo-z from four near-infrared bands is weak.** Without optical data,
+  faint galaxies get p(z) about ±0.85 wide. The p(z) are calibrated, but a
+  single photo-z value should not be used on its own.
 - **Data coverage.** Tested on one detector and roll. Multi-roll data are
   grouped separately; combining rolls is future work.
 
@@ -352,10 +414,12 @@ synthetic large dithers, missing filters and single exposures.
 grism_extract.py           pipeline command line (one sub-command per step)
 grism_gui.py               inspection GUI
 romangrism/                library: io, frames, detect, trace, sensitivity,
-                           calibrate, forward, extract, lines, zguess, plotting
+                           calibrate, forward, extract, lines, zguess,
+                           photoz, plotting
 romangrism/refdata/        official effective areas, dispersion and edge tables,
                            BT-Settl dwarf templates
-scripts/                   metadata summary, line-candidate plots, README figures
+scripts/                   metadata summary, line-candidate and photo-z plots,
+                           README figures
 docs/findings.md           detailed results log
 docs/images/               figures used in this README
 ```
@@ -382,7 +446,7 @@ The size is remembered between sessions.
 
 - between the source list and the main area;
 - between the top row, the grism image and the spectra;
-- between the three top panels;
+- between the four top panels;
 - between the 2D panels and the 1D spectrum;
 - between individual 2D panels.
 
@@ -390,7 +454,7 @@ The layout and window size are remembered. **View → Reset layout**
 (`Ctrl+Shift+R`) restores the defaults.
 
 **Stretch.** Every image panel has a slim slider beside it: the detector
-overview, the direct cutout, the grism image and each 2D spectrum. Drag up
+overview, the direct image, both grism panels and each 2D spectrum. Drag up
 to brighten and boost faint features, or down to see bright structure. The
 slider beside the 1D spectrum scales its vertical range. Double-click a
 slider to reset it.
@@ -412,8 +476,25 @@ Next/previous follow the sorted order.
 
 - Click in the detector overview to select the nearest source. Line
   sources are marked.
-- Click in the direct-image cutout to select the nearest source there.
-- Click a trace in the grism image to select its source.
+- Click in the direct image to select the nearest source there.
+- Click a trace in either grism panel to select its source.
+
+### Linked image panels
+
+The direct image, the same-frame grism panel and the rotated grism panel
+can move together:
+
+- **Link** (or `Ctrl+L`, or **View → Link image panels**) switches the
+  linking on and off; the choice is remembered.
+- When linked, zooming or panning any of the three moves the others to the
+  matching region. The mapping uses the WCS (an affine fit to the catalog
+  positions) and the local trace offsets.
+- **Reset view** (or `v`) re-centres the panels on the selected source.
+  When unlinked, each panel returns to its own default view.
+
+Selecting a source always re-centres all panels. The detector overview
+outlines the area shown in the direct image. Zooming is limited to between
+a few pixels and the whole detector.
 
 ### Grism image
 
@@ -454,6 +535,8 @@ there (another source's zeroth order, say) is not real.
 | `Ctrl+S` | save |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | font size |
 | `Ctrl+Shift+R` | reset layout |
+| `v` | reset the image views |
+| `Ctrl+L` | link / unlink the image panels |
 
 The redshift box and the hypothesis menu also set z. Press Enter in the
 comment box to return to the plots.

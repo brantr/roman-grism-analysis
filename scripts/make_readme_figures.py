@@ -216,6 +216,13 @@ def main():
     if os.path.exists(src):
         shutil.copy(src, os.path.join(a.dest, "08_line_candidates.png"))
 
+    # 10. photo-z vs grism redshift (if `photoz` has been run)
+    if os.path.exists(os.path.join(a.outdir, f"photoz_specz_{group}.fits")):
+        subprocess.run([sys.executable, "scripts/plot_photoz_specz.py", "-o",
+                        a.outdir, "--group", group, "--out",
+                        os.path.join(a.dest, "10_photoz_specz.png")],
+                       check=False, capture_output=True)
+
     # 9. GUI screenshot (off-screen)
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
     subprocess.run([sys.executable, "grism_gui.py", "-i", a.datadir, "-o",
