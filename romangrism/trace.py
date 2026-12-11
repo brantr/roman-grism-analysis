@@ -28,8 +28,74 @@ from . import CALIB_VERSION
 from . import io as rio
 
 # Nominal central wavelengths (microns), Roman WFI reference information
-LAMBDA_C = {"F106": 1.060, "F129": 1.293, "F146": 1.464, "F158": 1.577,
-            "F184": 1.842, "F213": 2.125}
+LAMBDA_C = {"F062": 0.620, "F087": 0.869, "F106": 1.060, "F129": 1.293,
+            "F146": 1.464, "F158": 1.577, "F184": 1.842, "F213": 2.125}
+
+
+def bands_in(t):
+    """Filters with photometry in a source table, blue to red."""
+    b = [c[5:] for c in t.colnames if c.startswith("flux_")]
+    return sorted([x for x in b if x in LAMBDA_C], key=LAMBDA_C.get)
+
+
+def ref_band(t):
+    rb = t.meta.get("REFBAND")
+    if rb and f"flux_{rb}" in t.colnames:
+        return rb
+    b = bands_in(t)
+    return b[0] if b else None
+
+
+def stellar_locus(t, top_frac=0.15, min_width=0.025):
+    """Concentration range (r=2 / r=4 px aperture flux) of point sources,
+    measured from the brightest unsaturated compact sources in the
+    detection band (the PSF, and so the locus, depends on the filter:
+    ~0.855 in F106, ~0.785 in F158). Cached in t.meta."""
+    if "LOCUS_LO" in t.meta:
+        return float(t.meta["LOCUS_LO"]), float(t.meta["LOCUS_HI"])
+    rb = ref_band(t)
+    f = np.asarray(t[f"flux_{rb}"], float)
+    c = np.asarray(t["concentration"], float)
+    ok = np.isfinite(f) & np.isfinite(c) & (np.asarray(t["nsat"]) == 0)
+    br = ok & (f > np.nanpercentile(f[ok], 100 * (1 - top_frac))) & (c > 0.5)
+    if br.sum() < 10:
+        return 0.84, 0.91
+    h, e = np.histogram(c[br], bins=np.arange(0.5, 1.0, 0.005))
+    hs = np.convolve(h, np.ones(3) / 3, mode="same")
+    pk = 0.5 * (e[np.argmax(hs)] + e[np.argmax(hs) + 1])
+    near = br & (np.abs(c - pk) < 0.05)
+    mad = 1.4826 * np.median(np.abs(c[near] - pk)) if near.any() else 0.0
+    w = max(min_width, 3 * mad)
+    lo, hi = pk - w, pk + w
+    t.meta["LOCUS_LO"], t.meta["LOCUS_HI"] = float(lo), float(hi)
+    return float(lo), float(hi)
+
+
+def point_like(t, include_saturated=True):
+    """Boolean mask of point sources (stellar concentration locus, or
+    saturated in any band)."""
+    lo, hi = stellar_locus(t)
+    c = np.asarray(t["concentration"], float)
+    m = (c > lo) & (c < hi)
+    if include_saturated:
+        m |= saturated_any(t)
+    return m
+
+
+def colour_bands(t, lam_range=(0.95, 2.0), min_ratio=1.15):
+    """Two filters inside the grism range with the largest wavelength
+    lever arm (for colour-based checks), or None."""
+    b = [x for x in bands_in(t) if lam_range[0] <= LAMBDA_C[x]
+         <= lam_range[1] and x != "F146"]
+    if len(b) < 2:
+        b = [x for x in bands_in(t) if lam_range[0] <= LAMBDA_C[x]
+             <= lam_range[1]]
+    if len(b) < 2:
+        return None
+    lo, hi = b[0], b[-1]
+    if LAMBDA_C[hi] / LAMBDA_C[lo] < min_ratio:
+        return None
+    return lo, hi
 GRISM_RANGE = (1.00, 1.93)
 
 # first-guess geometry from the image cross-correlation (docs/findings.md)
@@ -45,7 +111,7 @@ def saturated_any(t):
     return sat
 
 
-def select_stars(t, conc=(0.84, 0.91), min_flux=20.0, allow_sat=True,
+def select_stars(t, conc=None, min_flux=20.0, allow_sat=True,
                  margin=40, ny=4088, nx=4088, exclude=None):
     """Point sources whose whole nominal trace lands on the detector.
 
@@ -53,14 +119,21 @@ def select_stars(t, conc=(0.84, 0.91), min_flux=20.0, allow_sat=True,
     their dispersed traces are not saturated, so they are fine for trace
     geometry, but not for photometry-based wavelength calibration."""
     sat = saturated_any(t)
-    f = np.asarray(t["apflux4_F106"])
+    rb = ref_band(t)
+    if conc is None:
+        conc = stellar_locus(t)
+    f = np.asarray(t[f"apflux4_{rb}"])
     point = (t["concentration"] > conc[0]) & (t["concentration"] < conc[1])
     if allow_sat:
-        point |= sat & (t["concentration"] > 0.75) & (t["ellipticity"] < 0.3)
+        point |= (sat & (t["concentration"] > conc[0] - 0.1)
+                  & (t["ellipticity"] < 0.3))
     else:
         point &= ~sat
-    ok = (point & ((f > min_flux) | sat)
-          & (t["apflux4_F158"] > 0) & (t["apflux4_F146"] > 0))
+    ok = point & ((f > min_flux) | sat) & (f > 0)
+    cb = colour_bands(t)
+    if cb is not None:
+        for b in cb:
+            ok &= np.asarray(t[f"apflux4_{b}"]) > 0
     lo = t["y"] + DY0 - LEN0 / 2 - 60
     hi = t["y"] + DY0 + LEN0 / 2 + 60
     ok &= (lo > 5) & (hi < ny - 5)
@@ -73,9 +146,13 @@ def select_stars(t, conc=(0.84, 0.91), min_flux=20.0, allow_sat=True,
     return np.where(ok)[0]
 
 
-def isolation(t, idx, dxwin=12.0, dywin=900.0, band="F146"):
+def isolation(t, idx, dxwin=12.0, dywin=900.0, band=None):
     """Fraction of a star's flux contributed by other sources whose
-    traces overlap its own (same column within dxwin, rows within dywin)."""
+    traces overlap its own (same column within dxwin, rows within dywin).
+    Uses the broadest available band (F146 if present) else the
+    reference band."""
+    if band is None:
+        band = "F146" if "flux_F146" in t.colnames else ref_band(t)
     x = np.asarray(t["x"])
     y = np.asarray(t["y"])
     f = np.clip(np.asarray(t[f"flux_{band}"]), 0, None)
@@ -225,7 +302,9 @@ def eval_poly(model, x, y):
 # -------------------------------------------------------------- wavelength
 def colour_wavelength(prof_rows, profs, f106, f158, rows_fit,
                       bands=("F106", "F158")):
-    """Per-row regression of ln(C/F106) on b to get ln(lambda/lambda_F106).
+    """Per-row regression of ln(C/F_blue) on b to get
+    ln(lambda/lambda_blue). (`f106`, `f158` are the blue and red band
+    fluxes; `bands` names them.)
 
     profs: (nstar, nrow) grism count rates on a common row-offset grid.
     Returns rows, L(r) and its error, plus the fitted linear dispersion.
@@ -280,6 +359,8 @@ def fit_from_files(p, catfile, outdir="outputs", name="trace",
                    max_contam=0.3, max_contam_wl=2.0, min_flux_wl=5.0,
                    rowbin=10, make_plots=True, verbose=True):
     t = Table.read(catfile)
+    rb = ref_band(t)
+    cb = colour_bands(t)
     g = rio.load(p["grism"]["path"])
     data = g.data.astype(np.float32)
     bad = g.bad | ~np.isfinite(data)
@@ -320,9 +401,9 @@ def fit_from_files(p, catfile, outdir="outputs", name="trace",
                          snr=m["snr_peak"], second=m["second"] / m["peak"],
                          contam=m["contam"],
                          sat=bool(saturated_any(t)[i]),
-                         f106=float(t["apflux4_F106"][i]),
-                         f146=float(t["apflux4_F146"][i]),
-                         f158=float(t["apflux4_F158"][i]),
+                         fref=float(t[f"apflux4_{rb}"][i]),
+                         fa=float(t[f"apflux4_{cb[0]}"][i]) if cb else np.nan,
+                         fb=float(t[f"apflux4_{cb[1]}"][i]) if cb else np.nan,
                          gflux=float(np.nansum(m["flux"][
                              (m["rows"] > lo) & (m["rows"] < hi)]))))
     R = Table(rows=recs)
@@ -358,9 +439,9 @@ def fit_from_files(p, catfile, outdir="outputs", name="trace",
         wrec.append(dict(i=int(i), id=int(t["id"][i]), x=xs, y=ys,
                          dx=float(m["xpk"] - xs), contam=float(contam[k]),
                          snr=m["snr_peak"],
-                         f106=float(t["apflux4_F106"][i]),
-                         f146=float(t["apflux4_F146"][i]),
-                         f158=float(t["apflux4_F158"][i])))
+                         fref=float(t[f"apflux4_{rb}"][i]),
+                         fa=float(t[f"apflux4_{cb[0]}"][i]) if cb else np.nan,
+                         fb=float(t[f"apflux4_{cb[1]}"][i]) if cb else np.nan))
         meas_wl[int(i)] = m
     W = Table(rows=wrec)
     rdx = np.asarray(W["dx"]) - eval_poly(models["dx"], W["x"], W["y"])
@@ -397,12 +478,27 @@ def fit_from_files(p, catfile, outdir="outputs", name="trace",
     pb = np.nanmean(profs[:, :nb * rowbin].reshape(len(W), nb, rowbin),
                     axis=2)
     rows_fit_b = gb[(gb > lo_med + 40) & (gb < hi_med - 40)]
-    wl = colour_wavelength(gb, pb[use_wl],
-                           np.asarray(W["f106"])[use_wl],
-                           np.asarray(W["f158"])[use_wl], rows_fit_b)
-
-    # colour regression: which end is blue (sign of the dispersion)
-    blue_end = "low_y" if wl["disp"] > 0 else "high_y"
+    wl = None
+    if cb is not None and use_wl.sum() >= 6:
+        try:
+            wl = colour_wavelength(gb, pb[use_wl],
+                                   np.asarray(W["fa"])[use_wl],
+                                   np.asarray(W["fb"])[use_wl], rows_fit_b,
+                                   bands=cb)
+        except (np.linalg.LinAlgError, ValueError):
+            wl = None
+    # colour regression: which end is blue (sign of the dispersion). Without
+    # two suitable filters, fall back to the orientation measured on WFI01
+    # (blue end at low y) and say so.
+    if wl is not None:
+        blue_end = "low_y" if wl["disp"] > 0 else "high_y"
+        blue_src = f"colour regression {cb[0]}/{cb[1]}"
+    else:
+        blue_end = "low_y"
+        blue_src = ("ASSUMED (no two filters in the grism range for a colour "
+                    "check); WFI01 orientation")
+        if verbose:
+            print(f"  WARNING: blue end {blue_src}")
     # primary wavelength solution: sharp bandpass edges at the nominal
     # grism limits (linear dispersion between them)
     from .refdata import GRISM_EDGES_NM
@@ -412,9 +508,21 @@ def fit_from_files(p, catfile, outdir="outputs", name="trace",
     disp_edges = (lam_r - lam_b) / (hi_med - lo_med)
     lam0_edges = lam_b - disp_edges * lo_med
     # predicted lambda from the edge solution on the colour-regression rows
-    sel = np.isfinite(wl["lam"]) & (wl["lam_err"] > 0)
-    resid = (wl["lam"][sel] - (lam0_edges + disp_edges * wl["rows"][sel]))
-    chi2_edges = float(np.sum((resid / wl["lam_err"][sel]) ** 2))
+    if wl is not None:
+        sel = np.isfinite(wl["lam"]) & (wl["lam_err"] > 0)
+        resid = (wl["lam"][sel] - (lam0_edges + disp_edges
+                                   * wl["rows"][sel]))
+        chi2_edges = float(np.sum((resid / wl["lam_err"][sel]) ** 2))
+        colour_check = dict(
+            method=f"per-row regression of ln(C/{cb[0]}) on {cb[1]}/{cb[0]} "
+                   "colour (power-law stars)",
+            lam0_um=wl["lam0"], lam0_err_um=wl["lam0_err"],
+            disp_um_per_pix=wl["disp"], disp_err_um_per_pix=wl["disp_err"],
+            nrows=wl["nrow"], chi2_linear=wl["chi2"],
+            chi2_edge_solution=chi2_edges,
+            colour_range_b=float(np.ptp(wl["b"])))
+    else:
+        colour_check = dict(method="not available")
 
     res = dict(calib_version=CALIB_VERSION,
                grism=os.path.basename(p["grism"]["path"]),
@@ -431,26 +539,21 @@ def fit_from_files(p, catfile, outdir="outputs", name="trace",
                    lam0_um=float(lam0_edges),
                    disp_um_per_pix=float(disp_edges),
                    blue_end=blue_end,
+                   blue_end_source=blue_src,
                    edge_wavelengths_um=[float(lam_b), float(lam_r)],
                    note="lambda(r) = lam0 + disp * r, r = y - ys measured "
                         "from the source row in the direct image; uses "
                         "median edges (field dependence of the edges is in "
                         "models.lo / models.hi)",
-                   colour_check=dict(
-                       method="per-row regression of ln(C/F106) on "
-                              "F158/F106 colour (power-law stars)",
-                       lam0_um=wl["lam0"], lam0_err_um=wl["lam0_err"],
-                       disp_um_per_pix=wl["disp"],
-                       disp_err_um_per_pix=wl["disp_err"],
-                       nrows=wl["nrow"], chi2_linear=wl["chi2"],
-                       chi2_edge_solution=chi2_edges,
-                       colour_range_b=float(np.ptp(wl["b"])))),
+                   colour_check=colour_check),
                )
     R["geometry_sample"] = geo
     R.write(os.path.join(outdir, f"tracestars_{name}.fits"), overwrite=True)
-    np.savez(os.path.join(outdir, f"traceprofs_{name}.npz"), grid=grid,
-             profs=profs, wl_ids=np.asarray(W["id"]), use_wl=use_wl,
-             rows_binned=gb, lam=wl["lam"], lam_err=wl["lam_err"], b=wl["b"])
+    if wl is not None:
+        np.savez(os.path.join(outdir, f"traceprofs_{name}.npz"), grid=grid,
+                 profs=profs, wl_ids=np.asarray(W["id"]), use_wl=use_wl,
+                 rows_binned=gb, lam=wl["lam"], lam_err=wl["lam_err"],
+                 b=wl["b"])
     if make_plots:
         _plots(G, use, W, use_wl, models, gb, pb, wl, res,
                os.path.join(outdir, f"trace_{name}.png"))
@@ -487,6 +590,18 @@ def _plots(G, use, W, use_wl, models, grid, profs, wl, res, path):
     # normalised, row-binned profiles of the wavelength sample, coloured
     # by F158/F106 colour (red stars should be brighter toward the red end)
     a = ax[1, 1]
+    w = res["wavelength"]
+    if wl is None:
+        for a in ax[1, 1:]:
+            a.text(0.5, 0.5, "no colour check\n(fewer than two filters in "
+                   "the grism range)", ha="center", va="center",
+                   transform=a.transAxes)
+        a.set_title(f"edges: disp={w['disp_um_per_pix']*1e4:.2f} A/pix; "
+                    f"blue end {w['blue_end']} (assumed)")
+        plt.tight_layout()
+        plt.savefig(path, dpi=60)
+        plt.close(fig)
+        return
     b = wl["b"]
     Pu = profs[use_wl]
     P = Pu / np.nanmedian(Pu[:, (grid > -450) & (grid < 250)],

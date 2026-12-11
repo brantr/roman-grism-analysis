@@ -52,7 +52,7 @@ def matched_filter(flux, err, cont, sigma_rows):
 
 def find_lines(wave, flux, err, sigma_rows=1.5, nsig=5.0, edge_A=150.0,
                lam_range=(10000.0, 19300.0), min_sep_rows=6,
-               side=None, side_err=None, broad_factor=4.0):
+               side=None, side_err=None, broad_factor=4.0, contam=None):
     """Line candidates. If sideband spectra are given, each candidate also
     gets the sideband S/N at its position (`side_snr`) and the ratio of
     sideband to line amplitude; `broad` marks features more significant
@@ -63,6 +63,14 @@ def find_lines(wave, flux, err, sigma_rows=1.5, nsig=5.0, edge_A=150.0,
     if side is not None:
         cs = continuum(side)
         samp, ssnr = matched_filter(side, side_err, cs, sigma_rows)
+    if contam is not None:
+        # features in the subtracted contamination (edges of bright
+        # neighbours' traces, zeroth orders): same filter, no noise weighting
+        cc = continuum(contam)
+        camp, _ = matched_filter(contam, np.ones_like(contam), cc,
+                                 sigma_rows)
+        # a sharp step (trace edge) shows up as a large local gradient
+        cgrad = np.abs(np.gradient(np.nan_to_num(contam)))
     ok = (np.isfinite(snr) & np.isfinite(wave)
           & (wave > lam_range[0] + edge_A) & (wave < lam_range[1] - edge_A))
     s = np.where(ok, snr, -np.inf)
@@ -83,6 +91,13 @@ def find_lines(wave, flux, err, sigma_rows=1.5, nsig=5.0, edge_A=150.0,
         d = dict(row=int(j), wave=lam, snr=float(s[j]), amp=float(amp[j]),
                  cont=float(cont[j]), snr_broad=float(snr_b[j]),
                  broad=bool(snr_b[j] > s[j]))
+        if contam is not None:
+            lo_, hi_ = max(j - 4, 0), min(j + 5, len(contam))
+            ca = np.nanmax(np.abs(camp[lo_:hi_])) if np.isfinite(
+                camp[lo_:hi_]).any() else 0.0
+            cg = np.nanmax(cgrad[lo_:hi_]) * 2 * sigma_rows
+            d["contam_feature_ratio"] = (float(max(ca, cg) / amp[j])
+                                         if amp[j] > 0 else np.inf)
         if side is not None:
             d["side_snr"] = float(ssnr[j]) if np.isfinite(ssnr[j]) else 0.0
             d["side_ratio"] = (float(samp[j] / amp[j])
@@ -148,7 +163,7 @@ def trace_xy(t, i, models, rprime, xshift=0.0):
 
 
 # ---------------------------------------------------------------- driver
-def search_exposure(p, name, outdir="outputs", nsig=5.0):
+def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0):
     """Line candidates in one exposure, with all rejection diagnostics."""
     import json
     import os
@@ -159,6 +174,11 @@ def search_exposure(p, name, outdir="outputs", nsig=5.0):
     from . import io as rio
     A = fits.getdata(os.path.join(outdir, f"spec1d_{name}.fits"))
     t = Table.read(os.path.join(outdir, f"sources_{name}.fits"))
+    # search only inside the adopted bandpass edges (the trace ends are
+    # sharp cutoffs that imperfect models turn into line-like residuals)
+    cal = json.load(open(os.path.join(outdir, f"calib_{name}.json")))
+    lam_range = (float(cal["adopted"]["lam_blue_edge_A"]),
+                 float(cal["adopted"]["lam_red_edge_predicted_A"]))
     mdl = json.load(open(os.path.join(outdir, f"trace_{name}.json")))[
         "models"]
     R = fits.getdata(os.path.join(outdir, f"fmodel_{name}.fits"),
@@ -169,8 +189,11 @@ def search_exposure(p, name, outdir="outputs", nsig=5.0):
     for k in range(len(A)):
         sg = source_sigma_rows(t, k)
         for c in find_lines(A["WAVE"][k], A["COUNTS"][k], A["COUNTS_ERR"][k],
-                            sigma_rows=sg, nsig=nsig, side=A["SIDEBAND"][k],
-                            side_err=A["SIDEBAND_ERR"][k]):
+                            sigma_rows=sg, nsig=nsig_shared,
+                            side=A["SIDEBAND"][k],
+                            side_err=A["SIDEBAND_ERR"][k],
+                            contam=A["CONTAM"][k], lam_range=lam_range,
+                            edge_A=200.0):
             x, y = trace_xy(t, k, mdl, c["row"] - 20,
                             float(t["fm_xshift"][k]))
             xi, yi = int(round(float(x))), int(round(float(y)))
@@ -181,66 +204,133 @@ def search_exposure(p, name, outdir="outputs", nsig=5.0):
                      model=float(A["MODEL"][k][c["row"]]), sig=sg,
                      xdet=float(x), ydet=float(y))
             res.append(c)
+    # candidates are found down to S/N 4 for the shared-position test only
+    flag_shared(res)
+    res = [r for r in res if r["snr"] >= nsig]
     return res, A, t
 
 
-def passes(r, side_snr=3.0, side_ratio=0.3, struct=1.5):
+def passes(r, side_snr=3.0, side_ratio=0.3, struct=1.5, contam_feat=0.5):
     return ((not r["broad"]) and abs(r["side_snr"]) < side_snr
-            and r["side_ratio"] < side_ratio and r["struct"] < struct)
+            and r["side_ratio"] < side_ratio and r["struct"] < struct
+            and r.get("contam_feature_ratio", 0.0) < contam_feat
+            and r.get("n_shared", 0) == 0)
 
 
-def confirm(res_a, A_a, t_a, res_b, A_b, dwave=25.0, match_arcsec=0.15):
-    """Keep candidates that pass all tests in both exposures at the same
-    wavelength (sources matched by sky position)."""
-    import astropy.units as u
-    from astropy.coordinates import SkyCoord
+def flag_shared(res, dx=4.0, dy=8.0, min_snr=4.0):
+    """Count, for each candidate, the candidates of *other* sources at the
+    same detector position (|dx| < dx, |dy| < dy). A real line belongs to
+    one source; a feature fixed on the detector (dispersed diffraction
+    spikes, persistence, unmodelled zeroth orders) shows up in every source
+    whose trace crosses it."""
+    from scipy.spatial import cKDTree
+    if not res:
+        return res
+    xy = np.array([[r["xdet"] / dx, r["ydet"] / dy] for r in res])
+    ks = np.array([r["k"] for r in res])
+    ok = np.array([r["snr"] >= min_snr for r in res])
+    tree = cKDTree(xy[ok])
+    idx_ok = np.where(ok)[0]
+    for i, r in enumerate(res):
+        nb = tree.query_ball_point(xy[i], r=1.0)
+        r["n_shared"] = int(sum(1 for j in nb if ks[idx_ok[j]] != ks[i]))
+    return res
+
+
+def confirm_multi(found, names, dwave=25.0, single_snr=7.0):
+    """Cross-exposure confirmation for any number of exposures sharing one
+    catalog (common IDs).
+
+    found: list of (candidates, spec1d table, source table), one per
+    exposure. A line is kept if it passes all tests in >= 2 exposures at
+    the same wavelength (|dlambda| < dwave); with a single exposure, it
+    must pass all tests with S/N >= single_snr and is flagged."""
     from astropy.table import Table
-    ca = SkyCoord(A_a["RA"] * u.deg, A_a["DEC"] * u.deg)
-    cb = SkyCoord(A_b["RA"] * u.deg, A_b["DEC"] * u.deg)
-    j, sep, _ = ca.match_to_catalog_sky(cb)
-    mt = {k: int(j[k]) for k in range(len(A_a))
-          if sep[k].arcsec < match_arcsec}
-    byk = {}
-    for r in res_b:
-        if passes(r):
-            byk.setdefault(r["k"], []).append(r)
+    N = len(found)
+    need = 2 if N >= 2 else 1
+    t0 = found[0][2]
+    id2k = [{int(v): k for k, v in enumerate(A["ID"])} for _, A, _ in found]
+    by_id = {}
+    for e, (res, A, t) in enumerate(found):
+        for r in res:
+            if not passes(r):
+                continue
+            if N == 1 and r["snr"] < single_snr:
+                continue
+            by_id.setdefault(int(A["ID"][r["k"]]), []).append((e, r))
+    from .trace import point_like
+    star_mask = point_like(t0)
     rows = []
-    for r in res_a:
-        if not passes(r) or r["k"] not in mt:
-            continue
-        for r2 in byk.get(mt[r["k"]], []):
-            if abs(r2["wave"] - r["wave"]) < dwave:
-                k = r["k"]
-                rows.append(dict(
-                    id_a=int(A_a["ID"][k]), id_b=int(A_b["ID"][mt[k]]),
-                    ra=float(A_a["RA"][k]), dec=float(A_a["DEC"][k]),
-                    x=float(A_a["X"][k]), y=float(A_a["Y"][k]),
-                    wave=0.5 * (r["wave"] + r2["wave"]),
-                    dwave=r["wave"] - r2["wave"],
-                    snr_a=r["snr"], snr_b=r2["snr"],
-                    snr_min=min(r["snr"], r2["snr"]),
-                    line_counts_a=r["amp"], line_counts_b=r2["amp"],
-                    width_rows=r["sig"],
-                    contam_over_model=r["contam"] / max(r["model"], 1e-6),
-                    structure=max(r["struct"], r2["struct"]),
-                    xdet=r["xdet"], ydet=r["ydet"],
-                    concentration=float(t_a["concentration"][k]),
-                    flux_F106=float(t_a["flux_F106"][k]),
-                    is_star=bool((0.83 < t_a["concentration"][k] < 0.92)
-                                 or t_a["nsat"][k] > 0),
-                    z_if_Ha=0.5 * (r["wave"] + r2["wave"]) / LINES["Ha"] - 1,
-                    z_if_OIII=0.5 * (r["wave"] + r2["wave"])
-                    / LINES["[OIII]"] - 1))
-    C = Table(rows=rows)
-    # pair identifications within each source
-    pz = {}
+    for sid, lst in by_id.items():
+        lst = sorted(lst, key=lambda er: -er[1]["snr"])
+        used = set()
+        for j, (e, r) in enumerate(lst):
+            if j in used:
+                continue
+            cl = [(e, r)]
+            used.add(j)
+            for j2, (e2, r2) in enumerate(lst):
+                if j2 in used or e2 in [c[0] for c in cl]:
+                    continue
+                if abs(r2["wave"] - r["wave"]) < dwave:
+                    cl.append((e2, r2))
+                    used.add(j2)
+            if len(cl) < need:
+                continue
+            w = np.array([c[1]["wave"] for c in cl])
+            snr = np.array([c[1]["snr"] for c in cl])
+            # exposures where this wavelength is covered by the spectrum
+            ncov = 0
+            for e3, (_, A3, _) in enumerate(found):
+                k3 = id2k[e3].get(sid)
+                if k3 is None:
+                    continue
+                ww = A3["WAVE"][k3]
+                ff = A3["COUNTS"][k3]
+                j3 = np.nanargmin(np.abs(ww - w.mean())) if np.isfinite(
+                    ww).any() else None
+                if j3 is not None and np.isfinite(ff[j3]):
+                    ncov += 1
+            k = id2k[0].get(sid, None)
+            src = t0 if k is not None else found[cl[0][0]][2]
+            k = k if k is not None else cl[0][1]["k"]
+            xr = src["x_ref"][k] if "x_ref" in src.colnames else src["x"][k]
+            yr = src["y_ref"][k] if "y_ref" in src.colnames else src["y"][k]
+            rb = None
+            for c in src.colnames:
+                if c.startswith("flux_") and c[5:] == src.meta.get("REFBAND"):
+                    rb = c
+            rows.append(dict(
+                id=sid, ra=float(src["ra"][k]), dec=float(src["dec"][k]),
+                x_ref=float(xr), y_ref=float(yr), wave=float(w.mean()),
+                dwave=float(np.ptp(w)), n_exp=len(cl), n_cover=ncov,
+                snr_min=float(snr.min()), snr_max=float(snr.max()),
+                exposures=",".join(names[c[0]] for c in cl),
+                single_exposure=bool(N == 1),
+                width_rows=float(cl[0][1]["sig"]),
+                contam_over_model=float(max(c[1]["contam"]
+                                            / max(c[1]["model"], 1e-6)
+                                            for c in cl)),
+                contam_feature_ratio=float(max(c[1].get(
+                    "contam_feature_ratio", 0.0) for c in cl)),
+                xdet_first=float(cl[0][1]["xdet"]),
+                ydet_first=float(cl[0][1]["ydet"]),
+                structure=float(max(c[1]["struct"] for c in cl)),
+                concentration=float(src["concentration"][k]),
+                flux_ref=float(src[rb][k]) if rb else np.nan,
+                is_star=bool(star_mask[k]) if src is t0 else bool(
+                    point_like(src)[k]),
+                z_if_Ha=float(w.mean() / LINES["Ha"] - 1),
+                z_if_OIII=float(w.mean() / LINES["[OIII]"] - 1)))
+    C = Table(rows=rows) if rows else Table(names=("id", "wave", "snr_min"))
     if len(C):
-        for ida in set(C["id_a"]):
-            w = list(C["wave"][C["id_a"] == ida])
+        pz = {}
+        for sid in set(C["id"]):
+            w = list(C["wave"][C["id"] == sid])
             if len(w) > 1:
                 ps = pair_redshifts(w, tol=0.006)
                 if ps:
                     best = min(ps, key=lambda q: abs(q[5]))
-                    pz[ida] = f"{best[1]}+{best[2]} z={best[0]:.4f}"
-        C["pair_id"] = [pz.get(i, "") for i in C["id_a"]]
+                    pz[sid] = f"{best[1]}+{best[2]} z={best[0]:.4f}"
+        C["pair_id"] = [pz.get(int(i), "") for i in C["id"]]
     return C

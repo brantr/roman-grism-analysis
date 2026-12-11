@@ -1,8 +1,9 @@
 """Grism sensitivity and wavelength calibration from stars, using the
 direct-image photometry in several filters.
 
-1. Fit each star's F106/F146/F158/F213 photometry (absolute, via the L2
-   conversion to MJy/sr) with BT-Settl dwarf templates.
+1. Fit each star's photometry in whichever of F106/F129/F146/F158/F184/F213
+   are available (>= 2; absolute, via the L2 conversion to MJy/sr) with
+   BT-Settl dwarf templates.
 2. Predict each star's grism count rate per row from the template, the
    official grism effective area and a wavelength mapping, and fit the
    mapping plus a smooth throughput correction to the measured traces.
@@ -19,6 +20,9 @@ from . import refdata
 H_CGS = 6.62607e-27
 C_ANG = 2.99792458e18          # Angstrom / s
 BANDS = ("F106", "F146", "F158", "F213")
+# filters fully inside the stellar-template coverage (0.8-2.45 um); any
+# subset of these (>= 2) can be used for template fits
+TEMPLATE_BANDS = ("F106", "F129", "F146", "F158", "F184", "F213")
 
 
 class Throughputs:
@@ -45,11 +49,11 @@ def implied_gain(thr, conv_mjysr, pixel_area_sr):
     return out
 
 
-def synth_grid(thr, tmpl):
+def synth_grid(thr, tmpl, bands=BANDS):
     """Synthetic DN/s for each template (unit normalisation) and band."""
     w = tmpl["wave_A"].astype(float)
     return np.array([[thr.counts_per_flam(b, w, f.astype(float))
-                      for b in BANDS] for f in tmpl["flam"]])
+                      for b in bands] for f in tmpl["flam"]])
 
 
 def fit_photometry(obs, err, grid, sys_frac=0.03, offsets=None):

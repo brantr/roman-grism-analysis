@@ -16,20 +16,25 @@ from . import trace as tr
 
 
 def star_spectra(t, g, bad, models, grid, tmpl, offsets=None,
-                 max_contam=2.0, min_flux=20.0, rowbin=4, half=5):
+                 max_contam=2.0, min_flux=20.0, rowbin=4, half=5,
+                 bands=sv.BANDS):
     """Template-fitted, row-binned grism spectra of unsaturated stars.
 
     Rows are expressed as r' = y - ys - LO(xs, ys) (offset from the local
     blue edge given by the trace model)."""
     sat = tr.saturated_any(t)
-    pt = np.where((t["concentration"] > 0.84) & (t["concentration"] < 0.91)
-                  & ~sat & (t["flux_F106"] > min_flux))[0]
+    pt = np.where(tr.point_like(t, include_saturated=False)
+                  & ~sat & (t["flux_" + tr.ref_band(t)] > min_flux))[0]
     c = tr.isolation(t, pt)
     pt, c = pt[c < max_contam], c[c < max_contam]
-    obs = np.vstack([np.asarray(t["flux_" + b])[pt] for b in sv.BANDS]).T
-    err = np.vstack([np.asarray(t["fluxerr_" + b])[pt] for b in sv.BANDS]).T
+    obs = np.vstack([np.asarray(t["flux_" + b])[pt] for b in bands]).T
+    err = np.vstack([np.asarray(t["fluxerr_" + b])[pt] for b in bands]).T
+    ok = np.all(np.isfinite(obs) & np.isfinite(err) & (err > 0), axis=1)
+    pt, c, obs, err = pt[ok], c[ok], obs[ok], err[ok]
     if offsets is None:
-        offsets = sv.calibrate_offsets(obs, err, grid)
+        rb = tr.ref_band(t)
+        offsets = sv.calibrate_offsets(obs, err, grid, ref=list(bands).index(
+            rb) if rb in bands else 0)
     best, scale, chi2, _ = sv.fit_photometry(obs, err, grid, offsets=offsets)
     stars = []
     ny = g.shape[0]
@@ -38,6 +43,9 @@ def star_spectra(t, g, bad, models, grid, tmpl, offsets=None,
         pdx = float(tr.eval_poly(models["dx"], [xs], [ys])[0])
         lo = float(tr.eval_poly(models["lo"], [xs], [ys])[0])
         if ys + lo - 50 < 0 or ys + lo + 890 > ny:
+            continue
+        nx = g.shape[1]
+        if not (30 < xs + pdx < nx - 30):       # trace too close to an edge
             continue
         m = tr.measure_star(g, bad, xs, ys, dx_search=(pdx - 2, pdx + 2),
                             half=half, row_pad=560)
@@ -74,19 +82,32 @@ def run(p, name, outdir="outputs", length=None, make_plots=True):
 
     thr = sv.Throughputs(det)
     tmpl = refdata.stellar_templates()
-    grid = sv.synth_grid(thr, tmpl)
-    stars, offsets = star_spectra(t, g.data, bad, models, grid, tmpl)
+    bands = [b for b in sv.TEMPLATE_BANDS if f"flux_{b}" in t.colnames]
+    notes = []
+    if len(bands) >= 2:
+        grid = sv.synth_grid(thr, tmpl, bands)
+        stars, offsets = star_spectra(t, g.data, bad, models, grid, tmpl,
+                                      bands=bands)
+    else:
+        stars, offsets = [], np.ones(len(bands))
+        notes.append(f"only {len(bands)} filter(s) usable for stellar "
+                     "template fits: zero-point check and sensitivity "
+                     "measurement skipped; official solution and default "
+                     "throughput ratio adopted")
 
     # 1) consistency of L2 imaging conversions with official areas -> gain
-    convs = {}
-    for el in sv.BANDS:
-        path = p["direct"][el]["path"]
-        import asdf
-        with asdf.open(path, lazy_load=True) as af:
+    import asdf
+    convs, pix_sr = {}, None
+    for el, d in p["direct"].items():
+        if el not in thr.area:
+            continue
+        with asdf.open(d["path"], lazy_load=True) as af:
             ph = af.tree["roman"]["meta"]["photometry"]
+            if ph["conversion_megajanskys"] is None:
+                continue
             convs[el] = float(ph["conversion_megajanskys"])
             pix_sr = float(ph["pixel_area"])
-    gains = sv.implied_gain(thr, convs, pix_sr)
+    gains = sv.implied_gain(thr, convs, pix_sr) if convs else {}
 
     # 2) zero-point scans at the official mean dispersion, by star type
     lam_blue_tab, lam_red_tab = [10.0 * v for v in
@@ -103,25 +124,60 @@ def run(p, name, outdir="outputs", length=None, make_plots=True):
             continue
         c = sv.zero_point_scan(sub, thr, Lg, disp_mean, length=length)
         ok = Lg[(c - c.min()) < 1.0]
-        scans[lab] = dict(n=len(sub), best_A=float(Lg[np.argmin(c)]),
-                          lo_1sig_A=float(ok.min()), hi_1sig_A=float(ok.max()),
-                          at_grid_edge=bool(np.argmin(c) in (0, len(Lg) - 1)),
-                          chi2=c.tolist())
+        d = dict(n=len(sub), best_A=float(Lg[np.argmin(c)]),
+                 lo_1sig_A=float(ok.min()), hi_1sig_A=float(ok.max()),
+                 at_grid_edge=bool(np.argmin(c) in (0, len(Lg) - 1)),
+                 chi2=c.tolist())
+        # jackknife: robust against single bad stars (with ~10-20 stars one
+        # contaminated or mis-fitted star can move the minimum)
+        loo = []
+        for j in range(len(sub)):
+            cj = sv.zero_point_scan(sub[:j] + sub[j + 1:], thr, Lg, disp_mean,
+                                    length=length)
+            loo.append(float(Lg[np.argmin(cj)]))
+        loo = np.array(loo)
+        n = len(loo)
+        d["jackknife_median_A"] = float(np.median(loo))
+        d["jackknife_err_A"] = float(np.sqrt((n - 1) / n * np.sum(
+            (loo - loo.mean()) ** 2)))
+        d["influential_star_ids"] = [int(sub[j]["id"]) for j in range(n)
+                                     if abs(loo[j] - d["best_A"]) > 100]
+        d["loo_best_A"] = loo.tolist()
+        scans[lab] = d
+        if d["influential_star_ids"]:
+            print(f"  zero-point scan '{lab}': all-star minimum "
+                  f"{d['best_A']:.0f} A, but dropping star(s) "
+                  f"{d['influential_star_ids']} moves it by >100 A; "
+                  f"jackknife median {d['jackknife_median_A']:.0f} A")
 
     # 3) adopted solution: blue edge from the official per-SCA edge table
     # (confirmed by the M-dwarf features), official dispersion table
     lam_red_pred = float(np.interp(length, pix, lam))
-    sens = sv.sensitivity_ratio(stars, thr, lam_blue_tab)
+    if len(stars) >= 3:
+        sens = sv.sensitivity_ratio(stars, thr, lam_blue_tab)
+    else:
+        if len(bands) >= 2:
+            notes.append(f"only {len(stars)} usable stars: default "
+                         "throughput ratio adopted")
+        wv = np.arange(9875.0, 19500.0, 250.0)
+        sens = dict(wave_A=wv, ratio=np.full(len(wv), 0.95),
+                    ratio_err=np.full(len(wv), np.nan),
+                    n=np.zeros(len(wv), int), per_star=np.zeros((0, len(wv))))
+    for n_ in notes:
+        print("  NOTE:", n_)
 
     res = dict(
         calib_version=CALIB_VERSION, grism=os.path.basename(
             p["grism"]["path"]),
         n_stars=len(stars),
         star_teff=[s["teff"] for s in stars],
-        band_offsets=dict(zip(sv.BANDS, map(float, offsets))),
+        bands_used=bands,
+        notes=notes,
+        band_offsets=dict(zip(bands, map(float, offsets))),
         implied_gain_e_per_DN=gains,
         trace_length_px=length,
-        zero_point_scans={k: {kk: vv for kk, vv in v.items() if kk != "chi2"}
+        zero_point_scans={k: {kk: vv for kk, vv in v.items()
+                              if kk not in ("chi2",)}
                           for k, v in scans.items()},
         adopted=dict(
             lam_blue_edge_A=lam_blue_tab,
@@ -136,6 +192,7 @@ def run(p, name, outdir="outputs", length=None, make_plots=True):
         median_throughput_ratio_1p2_1p8um=float(np.nanmedian(
             sens["ratio"][(sens["wave_A"] > 12000)
                           & (sens["wave_A"] < 18000)])),
+        sensitivity_measured=bool(len(stars) >= 3),
     )
     with open(os.path.join(outdir, f"calib_{name}.json"), "w") as fh:
         json.dump(res, fh, indent=1)

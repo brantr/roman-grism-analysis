@@ -26,7 +26,6 @@ from . import trace as tr
 
 NROW = 880          # rows of each dispersed kernel (trace ~840 + margin)
 RPAD = 20           # rows before the blue edge included in the kernel
-BANDS_SED = ("F106", "F158", "F213")
 
 
 # ------------------------------------------------------------ photometry
@@ -46,26 +45,63 @@ def band_conversions(paths):
 def source_flam(t, jy_per_dn, wave_A, floor_frac=0.02):
     """f_lambda [erg/s/cm2/A] on `wave_A` for every source (nsrc x nw).
 
-    log-linear interpolation of f_nu in ln(lambda) between band centres,
-    flat f_nu beyond the outermost bands. Non-positive band fluxes are set
-    to a small floor relative to the source's F146 (or best) flux."""
-    lc = np.array([tr.LAMBDA_C[b] * 1e4 for b in BANDS_SED])
+    log-linear interpolation of f_nu in ln(lambda) between the centres of
+    whatever filters are available (the wide F146 is used as an anchor only
+    if fewer than two other filters exist), flat f_nu beyond the outermost
+    bands; a single filter gives a flat f_nu spectrum. Non-positive band
+    fluxes are set to a small floor relative to the source's F146 (or
+    brightest) flux."""
+    bands = [b for b in tr.bands_in(t) if b in jy_per_dn]
+    if not bands:
+        raise ValueError("no filter with a flux conversion for the SEDs")
+    narrow = [b for b in bands if b != "F146"]
+    use = narrow if len(narrow) >= 2 else bands
+    lc = np.array([tr.LAMBDA_C[b] * 1e4 for b in use])
     fnu = np.vstack([np.asarray(t["flux_" + b], float) * jy_per_dn[b]
-                     for b in BANDS_SED]).T                    # Jy
-    ref = np.asarray(t["flux_F146"], float) * jy_per_dn.get("F146", 0.0)
-    ref = np.where(np.isfinite(ref) & (ref > 0), ref,
-                   np.nanmax(np.clip(fnu, 0, None), axis=1))
+                     for b in use]).T                          # Jy
+    if "F146" in bands:
+        ref = np.asarray(t["flux_F146"], float) * jy_per_dn["F146"]
+    else:
+        ref = np.full(len(t), np.nan)
+    with np.errstate(all="ignore"):
+        best = np.nanmax(np.clip(fnu, 0, None), axis=1)
+    ref = np.where(np.isfinite(ref) & (ref > 0), ref, best)
     ref = np.clip(np.nan_to_num(ref), 1e-12, None)
     fnu = np.where(np.isfinite(fnu) & (fnu > floor_frac * ref[:, None]),
                    fnu, floor_frac * ref[:, None])
-    lnl = np.log(lc)
-    lnw = np.log(np.clip(wave_A, lc[0], lc[-1]))
-    lnf = np.log(fnu)
     out = np.empty((len(t), len(wave_A)))
-    for k in range(len(t)):
-        out[k] = np.exp(np.interp(lnw, lnl, lnf[k]))
+    if len(use) == 1:
+        out[:] = fnu[:, :1]
+    else:
+        lnl = np.log(lc)
+        lnw = np.log(np.clip(wave_A, lc[0], lc[-1]))
+        lnf = np.log(fnu)
+        for k in range(len(t)):
+            out[k] = np.exp(np.interp(lnw, lnl, lnf[k]))
     # Jy -> erg/s/cm2/Hz -> erg/s/cm2/A
     return out * 1e-23 * sv.C_ANG / wave_A[None, :] ** 2
+
+
+def ref_xy(t):
+    """Source positions in the reference (direct-image) frame."""
+    if "x_ref" in t.colnames:
+        return np.asarray(t["x_ref"], float), np.asarray(t["y_ref"], float)
+    return np.asarray(t["x"], float), np.asarray(t["y"], float)
+
+
+def load_reference(outdir, t):
+    """(reference image, background-subtracted reference, segmentation)
+    for a per-exposure source table (group coadd if available)."""
+    from astropy.io import fits
+
+    from . import detect as det
+    from . import frames as fr
+    group = t.meta.get("GROUP")
+    band = tr.ref_band(t)
+    ref = fr.load_direct(outdir, group, band)
+    segm = fits.getdata(os.path.join(outdir, f"segm_{group}.fits"))
+    bkg, _ = det.background(ref, mask=segm > 0)
+    return ref, np.nan_to_num(ref.data - bkg), segm
 
 
 def row_response(lam_blue_A, thr, ratio=0.95, nrow=NROW, rpad=RPAD):
@@ -86,14 +122,16 @@ def row_response(lam_blue_A, thr, ratio=0.95, nrow=NROW, rpad=RPAD):
 def empirical_psf(ref_sub, t, size=41, nmax=40):
     """Median normalised stamp of bright, unsaturated, isolated stars."""
     sat = tr.saturated_any(t)
-    sel = np.where((t["concentration"] > 0.84) & (t["concentration"] < 0.91)
-                   & ~sat & (t["flux_F106"] > 150))[0]
-    sel = sel[np.argsort(-np.asarray(t["flux_F106"])[sel])][:nmax]
+    fr_ = np.asarray(t["flux_" + tr.ref_band(t)])
+    sel = np.where(tr.point_like(t, include_saturated=False)
+                   & ~sat & (fr_ > 150))[0]
+    sel = sel[np.argsort(-fr_[sel])][:nmax]
     h = size // 2
     stack = []
     ny, nx = ref_sub.shape
+    xr, yr = ref_xy(t)
     for i in sel:
-        xc, yc = int(round(t["x"][i])), int(round(t["y"][i]))
+        xc, yc = int(round(xr[i])), int(round(yr[i]))
         if h <= xc < nx - h and h <= yc < ny - h:
             s = ref_sub[yc - h:yc + h + 1, xc - h:xc + h + 1].astype(float)
             tot = np.nansum(s)
@@ -108,7 +146,8 @@ def source_stamp(i, t, segm, ref_sub, psf, saturated):
     """(stamp normalised to sum 1, x0, y0) for source index i."""
     if saturated:
         h = psf.shape[0] // 2
-        return psf, int(round(t["x"][i])) - h, int(round(t["y"][i])) - h
+        xr, yr = ref_xy(t[i:i + 1])
+        return psf, int(round(xr[0])) - h, int(round(yr[0])) - h
     y0, y1 = int(t["bbox_ymin"][i]), int(t["bbox_ymax"][i]) + 1
     x0, x1 = int(t["bbox_xmin"][i]), int(t["bbox_xmax"][i]) + 1
     lab = int(t["id"][i])
@@ -204,6 +243,14 @@ class ForwardModel:
         self.scale = np.ones(len(t))
         self.xshift = np.zeros(len(t))      # cross-dispersion re-centring
         x, y = np.asarray(t["x"]), np.asarray(t["y"])
+        # offset of each source between the reference (stamp) frame and this
+        # grism exposure's frame: integer part moves the stamp, the fraction
+        # goes into the dispersion kernel
+        xr, yr = ref_xy(t)
+        self.oxi = np.round(x - xr).astype(int)
+        self.oyi = np.round(y - yr).astype(int)
+        self.ofx = (x - xr) - self.oxi
+        self.ofy = (y - yr) - self.oyi
         self.dx = tr.eval_poly(models["dx"], x, y)
         self.tilt = tr.eval_poly(models["tilt"], x, y)
         self.lo = tr.eval_poly(models["lo"], x, y)
@@ -222,18 +269,22 @@ class ForwardModel:
         if st is None:
             return []
         stamp, sx0, sy0 = st
+        sx0 += int(self.oxi[i])               # reference -> grism frame
+        sy0 += int(self.oyi[i])
         # DX, LO, TILT are evaluated at the source centroid and applied to
         # every stamp pixel
         K, kx0, ky0 = dispersion_kernel(self.counts[i],
-                                        self.dx[i] + self.xshift[i],
-                                        self.tilt[i], self.lo[i],
+                                        self.dx[i] + self.xshift[i]
+                                        + self.ofx[i], self.tilt[i],
+                                        self.lo[i] + self.ofy[i],
                                         lam=self.lam_kernel)
         arr = fftconvolve(stamp, K, mode="full")
         arr[np.abs(arr) < 1e-12] = 0.0
         pieces = [(arr.astype(np.float32), sx0 + kx0, sy0 + ky0)]
         if self.zeroth is not None:
             f0 = self.zeroth["frac"] * self.counts[i].sum()
-            zx, zy = self.z_dx[i] + self.xshift[i], self.z_dy[i]
+            zx = self.z_dx[i] + self.xshift[i] + self.ofx[i]
+            zy = self.z_dy[i] + self.ofy[i]
             ix, iy = int(np.floor(zx)), int(np.floor(zy))
             fx, fy = zx - ix, zy - iy
             z = np.zeros((stamp.shape[0] + 1, stamp.shape[1] + 1))
@@ -399,10 +450,7 @@ def run(p, name, outdir="outputs", nrefine=400, ratio=0.95, niter=2,
     from . import io as rio
 
     t = Table.read(os.path.join(outdir, f"sources_{name}.fits"))
-    segm = fits.getdata(os.path.join(outdir, f"segm_{name}.fits"))
-    ref = rio.load(p["direct"][p["ref"]]["path"])
-    bkg_ref, _ = det.background(ref, mask=segm > 0)
-    ref_sub = np.nan_to_num(ref.data - bkg_ref)
+    ref, ref_sub, segm = load_reference(outdir, t)
     models = json.load(open(os.path.join(outdir, f"trace_{name}.json")))[
         "models"]
     cal = json.load(open(os.path.join(outdir, f"calib_{name}.json")))

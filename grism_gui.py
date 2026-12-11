@@ -9,9 +9,10 @@ lines). Spectra are shown in REST wavelength using the current redshift
 (from the line identifications; change it with the controls).
 
 Panels
-  overview   F106 image of the detector; click to select the nearest source
+  overview   reference-filter coadd of the detector (group reference frame);
+             click to select the nearest source
              (line sources marked; colour = verdict)
-  direct     F106 cutout with the segmentation outline
+  direct     reference-filter cutout with the segmentation outline
   2D         for each exposure: data - background, contamination model,
              and cleaned (data - background - other sources), on the same
              rest-wavelength axis as the 1D plot
@@ -27,7 +28,7 @@ Keys
   r           toggle rest / observed wavelength
   1 / 3 / 5   1D smoothing (boxcar rows)     d   toggle 2D display smoothing
   Ctrl+S      save verdicts (also saved on every verdict)
-Verdicts are written to <outdir>/inspection.fits and inspection.csv.
+Verdicts are written to <outdir>/inspection_<group>.fits and .csv.
 """
 import argparse
 import datetime
@@ -51,7 +52,8 @@ THEMES = {
         bg="#14171f", panel="#1b202b", panel2="#232938", border="#2f3747",
         text="#dde3ee", muted="#8a94a8", accent="#4fb3bf", accent2="#e0af68",
         grid=(255, 255, 255, 18), zero="#3a4357",
-        exp=["#eef2f8", "#5ea8ff"], band=(238, 242, 248, 38),
+        exp=["#eef2f8", "#5ea8ff", "#c3e88d", "#f78c6c", "#c792ea",
+             "#ffcb6b"], band=(238, 242, 248, 38),
         model="#ffb86c", contam="#7d879b", pick="#ffd166",
         good="#3fb27f", maybe="#e0a43a", bad="#e05561", unvetted="#4fb3bf",
         cmap_img="inferno", cmap_2d="inferno", cmap_contam="cividis",
@@ -60,7 +62,8 @@ THEMES = {
         bg="#eef1f5", panel="#ffffff", panel2="#f6f8fb", border="#d5dbe5",
         text="#1d2330", muted="#5d6779", accent="#1f8a9a", accent2="#b7791f",
         grid=(0, 0, 0, 20), zero="#c4cbd6",
-        exp=["#1d2330", "#2f6fdb"], band=(29, 35, 48, 32),
+        exp=["#1d2330", "#2f6fdb", "#2f9e44", "#d9480f", "#7048e8",
+             "#e67700"], band=(29, 35, 48, 32),
         model="#e8590c", contam="#8a94a8", pick="#d9480f",
         good="#2f9e65", maybe="#c98a1a", bad="#d13c4b", unvetted="#1f8a9a",
         cmap_img="CET-L1", cmap_2d="CET-L1", cmap_contam="CET-L12",
@@ -168,55 +171,71 @@ def badge(text, color, fg="white"):
 
 # ------------------------------------------------------------------ data
 class Session:
-    """All pipeline products needed by the GUI, loaded lazily."""
+    """All pipeline products of one exposure group (detector + roll),
+    loaded lazily. Exposures of a group share one source catalog, so a
+    source has the same ID in every exposure."""
 
-    def __init__(self, datadir, outdir):
+    def __init__(self, datadir, outdir, group=None):
         from astropy.io import fits
         from astropy.table import Table
 
         import grism_extract as ge
         from romangrism import CALIB_VERSION
+        from romangrism import frames as fr
+        from romangrism import trace as tr
         self.calver = CALIB_VERSION
         self.datadir, self.outdir = datadir, outdir
-        self.plans = ge.plan(datadir)
-        self.names = [ge.tag(p["grism"]) for p in self.plans]
+        allp = ge.plan(datadir)
+        self.groups = list(dict.fromkeys(p["group"] for p in allp))
+        if not self.groups:
+            raise SystemExit("no grism exposures found in " + datadir)
+        self.group = group if group in self.groups else self.groups[0]
+        ps = [p for p in allp if p["group"] == self.group]
+        have = [p for p in ps if os.path.exists(os.path.join(
+            outdir, f"spec1d_{ge.tag(p['grism'], p)}.fits"))]
+        if not have:
+            raise SystemExit(f"no extracted spectra for group {self.group} in "
+                             f"{outdir}; run the pipeline first")
+        self.plans = have
+        self.names = [ge.tag(p["grism"], p) for p in self.plans]
         self.t = [Table.read(os.path.join(outdir, f"sources_{n}.fits"))
                   for n in self.names]
         self.spec = [fits.getdata(os.path.join(outdir, f"spec1d_{n}.fits"))
                      for n in self.names]
-        self._fm = [None] * len(self.names)
-        self._img = [None] * len(self.names)
-        self.match = self._match()
-        lc = os.path.join(outdir, "line_candidates.fits")
+        self.n_exp = len(self.names)
+        self.refband = tr.ref_band(self.t[0])
+        self.bands = tr.bands_in(self.t[0])
+        self._fm = [None] * self.n_exp
+        self._img = [None] * self.n_exp
+        self._rows = [{int(v): k for k, v in enumerate(A["ID"])}
+                      for A in self.spec]
+        lc = os.path.join(outdir, f"line_candidates_{self.group}.fits")
+        if not os.path.exists(lc):
+            lc = os.path.join(outdir, "line_candidates.fits")
         self.lines = Table.read(lc) if os.path.exists(lc) else None
+        if self.lines is not None and "id" not in self.lines.colnames \
+                and "id_a" in self.lines.colnames:
+            self.lines.rename_column("id_a", "id")
         self.zinfo = self._zguess()
         self.verdicts = self._load_verdicts()
-        p0 = self.plans[0]
-        from romangrism import io as rio
-        ref = rio.load(p0["direct"][p0["ref"]]["path"])
+        ref = fr.load_direct(outdir, self.group, self.refband)
         self.direct = np.nan_to_num(ref.data)
         self.segm = fits.getdata(os.path.join(outdir,
-                                              f"segm_{self.names[0]}.fits"))
+                                              f"segm_{self.group}.fits"))
+        t = self.t[0]
+        self.xr = np.asarray(t["x_ref"] if "x_ref" in t.colnames else t["x"])
+        self.yr = np.asarray(t["y_ref"] if "y_ref" in t.colnames else t["y"])
 
-    def _match(self):
-        """index in exposure 0 -> index in exposure 1 (sky match)."""
-        if len(self.spec) < 2:
-            return {}
-        import astropy.units as u
-        from astropy.coordinates import SkyCoord
-        a, b = self.spec[0], self.spec[1]
-        ca = SkyCoord(a["RA"] * u.deg, a["DEC"] * u.deg)
-        cb = SkyCoord(b["RA"] * u.deg, b["DEC"] * u.deg)
-        j, sep, _ = ca.match_to_catalog_sky(cb)
-        return {k: int(j[k]) for k in range(len(a)) if sep[k].arcsec < 0.15}
+    def row(self, e, sid):
+        """Row of source `sid` in exposure e (or None)."""
+        return self._rows[e].get(int(sid))
 
     def _zguess(self):
-        if self.lines is None or len(self.spec) < 2:
+        if self.lines is None or len(self.lines) == 0:
             return {}
         from romangrism import zguess as zg
         C = self.lines[~self.lines["is_star"]]
-        return zg.source_redshifts(C, self.spec[0], self.spec[1], self.t[0],
-                                   self.match)
+        return zg.source_redshifts(C, self.spec, self.t[0])
 
     # forward model + images for 2D cutouts (built on first use)
     def model(self, e):
@@ -237,16 +256,16 @@ class Session:
         fm, (data, bkg, err, bad) = self.model(e)
         return ex.cutout(fm, k, data, bkg, err, bad)
 
-    # verdicts
+    # verdicts (one file per group)
     def _vpath(self, ext):
-        return os.path.join(self.outdir, f"inspection.{ext}")
+        return os.path.join(self.outdir, f"inspection_{self.group}.{ext}")
 
     def _load_verdicts(self):
         from astropy.table import Table
         out = {}
         if os.path.exists(self._vpath("fits")):
             for r in Table.read(self._vpath("fits")):
-                out[int(r["id_a"])] = {c: r[c] for c in r.colnames}
+                out[int(r["id"])] = {c: r[c] for c in r.colnames}
         return out
 
     def save_verdicts(self):
@@ -256,6 +275,7 @@ class Session:
         rows = [self.verdicts[k] for k in sorted(self.verdicts)]
         T = Table(rows=rows)
         T.meta["CALVER"] = self.calver
+        T.meta["GROUP"] = self.group
         T.write(self._vpath("fits"), overwrite=True)
         T.write(self._vpath("csv"), overwrite=True)
 
@@ -351,7 +371,8 @@ class Inspector(QtWidgets.QMainWindow):
         title.setObjectName("title")
         hdr.addWidget(title)
         sub = QtWidgets.QLabel(
-            f"{' · '.join(self.S.names)} &nbsp;·&nbsp; calibration "
+            f"{self.S.group} &nbsp;·&nbsp; {' · '.join(self.S.names)} "
+            f"&nbsp;·&nbsp; calibration "
             f"{self.S.calver}")
         sub.setObjectName("subtitle")
         sub.setTextFormat(QtCore.Qt.TextFormat.RichText)
@@ -378,7 +399,7 @@ class Inspector(QtWidgets.QMainWindow):
         lw.addWidget(self.subset_box)
         self.table = QtWidgets.QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(
-            ["ID", "F106", "z", "line", "S/N", "verdict"])
+            ["ID", self.S.refband, "z", "line", "S/N", "verdict"])
         self.table.setSelectionBehavior(
             QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(
@@ -434,7 +455,7 @@ class Inspector(QtWidgets.QMainWindow):
                                          pen=pg.mkPen(T["pick"], width=2.5))
         self.ov.addItem(self.ov_sel)
         self.ov.scene().sigMouseClicked.connect(self._ov_click)
-        top.addWidget(card(self.ov, "Detector · F106"))
+        top.addWidget(card(self.ov, f"Detector · {self.S.refband} coadd"))
 
         self.dc = pg.PlotWidget()
         self.dc.setAspectLocked(True)
@@ -446,7 +467,7 @@ class Inspector(QtWidgets.QMainWindow):
         self.dc_seg = pg.ImageItem()
         self.dc.addItem(self.dc_img)
         self.dc.addItem(self.dc_seg)
-        self.dc_cap = card(self.dc, "Direct image · F106")
+        self.dc_cap = card(self.dc, f"Direct image · {self.S.refband}")
         top.addWidget(self.dc_cap)
 
         info = QtWidgets.QVBoxLayout()
@@ -508,8 +529,10 @@ class Inspector(QtWidgets.QMainWindow):
         rv.addWidget(card(self.glw, "Spectra"), 1)
         self.p2d = []
         labels = ["data − bkg", "contam", "cleaned"]
+        kinds = [0, 1, 2] if self.S.n_exp <= 2 else [2]
         for e, name in enumerate(self.S.names):
-            for j, lab in enumerate(labels):
+            for j in kinds:
+                lab = labels[j]
                 p = self.glw.addPlot(row=len(self.p2d), col=0)
                 short = f"exp {e + 1}"
                 self._style_plot(p, left=f"{short}<br>{lab}",
@@ -564,8 +587,8 @@ class Inspector(QtWidgets.QMainWindow):
         S = self.S
         t, A = S.t[0], S.spec[0]
         n = len(A)
-        conc = np.asarray(t["concentration"])
-        star = ((conc > 0.83) & (conc < 0.92)) | (np.asarray(t["nsat"]) > 0)
+        from romangrism import trace as tr
+        star = tr.point_like(t)
         id2k = {int(v): k for k, v in enumerate(A["ID"])}
         line_k = [id2k[i] for i in S.zinfo]
         by_snr = sorted(line_k, key=lambda k: -S.zinfo[int(A["ID"][k])][
@@ -576,12 +599,12 @@ class Inspector(QtWidgets.QMainWindow):
             order = [k for k in by_snr if int(A["ID"][k]) not in S.verdicts]
         elif mode == "stars":
             order = list(np.where(star)[0][np.argsort(
-                -np.asarray(t["flux_F106"])[star])])
+                -np.asarray(t["flux_" + S.refband])[star])])
         elif mode == "galaxies":
             order = list(np.where(~star)[0][np.argsort(
-                -np.asarray(t["flux_F106"])[~star])])
+                -np.asarray(t["flux_" + S.refband])[~star])])
         else:
-            order = list(np.argsort(-np.asarray(t["flux_F106"])))
+            order = list(np.argsort(-np.asarray(t["flux_" + S.refband])))
         self.order = [int(k) for k in order] or list(range(n))
         self._fill_table()
         if hasattr(self, "cur"):
@@ -598,7 +621,7 @@ class Inspector(QtWidgets.QMainWindow):
         v = S.verdicts.get(ida, {})
         z = v.get("z_visual", zi["z"] if zi else None)
         line = v.get("line_id", zi["line"] if zi else "")
-        vals = [str(ida), f"{t['flux_F106'][k]:.1f}",
+        vals = [str(ida), f"{t['flux_' + S.refband][k]:.1f}",
                 f"{float(z):.3f}" if z is not None else "",
                 pretty(str(line)) if line else "",
                 f"{zi['snr_primary']:.0f}" if zi else "",
@@ -634,8 +657,8 @@ class Inspector(QtWidgets.QMainWindow):
         xs, ys, brushes, pens = [], [], [], []
         for ida in S.zinfo:
             k = int(np.where(A["ID"] == ida)[0][0])
-            xs.append(float(t["x"][k]))
-            ys.append(float(t["y"][k]))
+            xs.append(float(S.xr[k]))
+            ys.append(float(S.yr[k]))
             v = S.verdicts.get(ida, {}).get("verdict")
             c = QtGui.QColor(T[v] if v else T["unvetted"])
             pens.append(pg.mkPen(c, width=1.5))
@@ -708,9 +731,7 @@ class Inspector(QtWidgets.QMainWindow):
 
     def _ov_click(self, ev):
         pos = self.ov.plotItem.vb.mapSceneToView(ev.scenePos())
-        t = self.S.t[0]
-        d = (np.asarray(t["x"]) - pos.x()) ** 2 + (
-            np.asarray(t["y"]) - pos.y()) ** 2
+        d = (self.S.xr - pos.x()) ** 2 + (self.S.yr - pos.y()) ** 2
         k = int(np.argmin(d))
         if k not in self.order:
             self.subset_box.setCurrentText("all")
@@ -769,11 +790,12 @@ class Inspector(QtWidgets.QMainWindow):
         A = self.S.spec[0]
         k = self.k
         ida = int(A["ID"][k])
-        kb = self.S.match.get(k)
         self.S.verdicts[ida] = dict(
-            id_a=ida, id_b=int(self.S.spec[1]["ID"][kb]) if kb is not None
-            else -1, ra=float(A["RA"][k]), dec=float(A["DEC"][k]),
-            x=float(A["X"][k]), y=float(A["Y"][k]), z_visual=float(self.z),
+            id=ida, group=self.S.group, ra=float(A["RA"][k]),
+            dec=float(A["DEC"][k]), x_ref=float(self.S.xr[k]),
+            y_ref=float(self.S.yr[k]), n_exp=sum(
+                self.S.row(e, ida) is not None
+                for e in range(self.S.n_exp)), z_visual=float(self.z),
             line_id=str(self.line_id), verdict=verdict,
             comment=self.comment.text(),
             time=datetime.datetime.now().isoformat(timespec="seconds"),
@@ -840,7 +862,8 @@ class Inspector(QtWidgets.QMainWindow):
         if v:
             chips.append(badge(f"{v['verdict'].upper()}", T[v["verdict"]]))
         conc = float(t["concentration"][k])
-        if 0.83 < conc < 0.92 or t["nsat"][k] > 0:
+        from romangrism import trace as tr
+        if tr.point_like(t)[k]:
             chips.append(badge("point source", T["border"], T["text"]))
         if chips:
             rows.append(" ".join(chips))
@@ -849,9 +872,8 @@ class Inspector(QtWidgets.QMainWindow):
             f"{A['DEC'][k]:.6f} &nbsp; <span style='color:{mut}'>x, y</span> "
             f"{A['X'][k]:.1f}, {A['Y'][k]:.1f}")
         rows.append(
-            f"<span style='color:{mut}'>F106 · F146 · F158 · F213 "
-            f"[DN/s]</span> {fx('F106')} · {fx('F146')} · {fx('F158')} · "
-            f"{fx('F213')}")
+            f"<span style='color:{mut}'>{' · '.join(S.bands)} [DN/s]</span> "
+            + " · ".join(fx(b) for b in S.bands))
         rows.append(
             f"<span style='color:{mut}'>contam ratio</span> "
             f"{t['contam_ratio'][k]:.2f} &nbsp; <span style='color:{mut}'>"
@@ -860,10 +882,12 @@ class Inspector(QtWidgets.QMainWindow):
             f"{t['fm_scale'][k]:.2f} &nbsp; <span style='color:{mut}'>"
             f"concentration</span> {conc:.2f}")
         if S.lines is not None:
-            L = S.lines[S.lines["id_a"] == ida]
+            L = S.lines[S.lines["id"] == ida]
             if len(L):
-                rows.append(f"<span style='color:{mut}'>lines (both "
-                            "exposures)</span> " + " · ".join(
+                nexp = int(L["n_exp"][0]) if "n_exp" in L.colnames else 2
+                rows.append(f"<span style='color:{mut}'>lines (found in "
+                            f"{nexp} exposure{'s' if nexp > 1 else ''})"
+                            "</span> " + " · ".join(
                                 f"{w:.0f} Å <span style='color:{mut}'>S/N "
                                 f"{s:.0f}</span>" for w, s in
                                 zip(L["wave"], L["snr_min"])))
@@ -876,7 +900,7 @@ class Inspector(QtWidgets.QMainWindow):
         T = self.T
         t = self.S.t[0]
         k = self.k
-        x, y = float(t["x"][k]), float(t["y"][k])
+        x, y = float(self.S.xr[k]), float(self.S.yr[k])
         h = 40
         ix, iy = int(round(x)), int(round(y))
         y0, y1 = max(iy - h, 0), min(iy + h + 1, self.S.direct.shape[0])
@@ -897,7 +921,7 @@ class Inspector(QtWidgets.QMainWindow):
         self.ov_sel.setData([x], [y])
 
     def _cut_for(self, e):
-        k = self.k if e == 0 else self.S.match.get(self.k)
+        k = self.S.row(e, int(self.S.spec[0]["ID"][self.k]))
         if k is None:
             return None, None
         if self.S._fm[e] is None:
@@ -993,7 +1017,8 @@ class Inspector(QtWidgets.QMainWindow):
             ti.setFont(pick_font(8, QtGui.QFont.Weight.DemiBold))
             p.addItem(ti, ignoreBounds=True)
             self._labels.append((ti, xpos))
-        ks = [(0, k), (1, S.match.get(k))]
+        sid = int(S.spec[0]["ID"][k])
+        ks = [(e, S.row(e, sid)) for e in range(S.n_exp)]
         for e, kk in ks:
             if kk is None or e >= len(S.spec):
                 continue
@@ -1026,7 +1051,8 @@ class Inspector(QtWidgets.QMainWindow):
                 p.plot(w[okm] * f, mo[okm], pen=pg.mkPen(
                     T["model"], width=1.8, style=QtCore.Qt.PenStyle.DashLine),
                     name="continuum model")
-            p.plot(x, fl[ok], pen=pg.mkPen(T["exp"][e], width=1.1),
+            p.plot(x, fl[ok], pen=pg.mkPen(T["exp"][e % len(T["exp"])],
+                                           width=1.1),
                    name=f"exposure {e + 1}")
         if self.picked_obs is not None:
             p.addItem(pg.InfiniteLine(self.picked_obs * f, angle=90,
@@ -1040,8 +1066,9 @@ class Inspector(QtWidgets.QMainWindow):
             f"&nbsp;&nbsp;<span style='color:{c}'>"
             f"{'╌╌' if dash else '━━'}</span>"
             f"<span style='color:{T['muted']}; font-size:8.5pt'> {txt}</span>")
-        title += ("&nbsp;&nbsp;&nbsp;" + sw(T["exp"][0], "exposure 1")
-                  + sw(T["exp"][1], "exposure 2")
+        title += ("&nbsp;&nbsp;&nbsp;" + "".join(
+            sw(T["exp"][e % len(T["exp"])], f"exposure {e + 1}")
+            for e in range(S.n_exp))
                   + sw(T["model"], "continuum model", True)
                   + sw(T["contam"], "subtracted contamination")
                   + sw(T["pick"], "picked feature"))
@@ -1079,6 +1106,9 @@ def main():
     ap.add_argument("--start", type=int, default=None,
                     help="source ID to show first")
     ap.add_argument("--theme", default="dark", choices=list(THEMES))
+    ap.add_argument("--group", default=None,
+                    help="exposure group (detector + roll, e.g. "
+                         "wfi01_pa164p9); default: the first")
     ap.add_argument("--screenshot", default=None,
                     help="render the start source to this PNG and exit")
     args = ap.parse_args()
@@ -1086,7 +1116,10 @@ def main():
     app.setFont(pick_font(10))
     app.setStyle("Fusion")
     print("loading pipeline products...")
-    S = Session(args.datadir, args.outdir)
+    S = Session(args.datadir, args.outdir, group=args.group)
+    if len(S.groups) > 1:
+        print(f"groups: {', '.join(S.groups)}; showing {S.group} "
+              "(use --group to choose)")
     w = Inspector(S, subset=args.subset, start=args.start, theme=args.theme)
     w.show()
     if args.screenshot:

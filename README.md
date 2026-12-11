@@ -20,6 +20,15 @@ python scripts/plot_line_candidates.py -i data/L2 -o outputs  # rest-frame plots
 ```
 Data (`data/`) and products (`outputs/`) are not tracked in git.
 
+The input directory may hold any mix of grism and direct-image L2 exposures:
+any subset of filters, several dithers, several visits, detectors or roll
+angles. Exposures are grouped by detector and roll; within a group all direct
+exposures are resampled onto one reference frame and coadded per filter, one
+source catalog is built, and its positions are mapped into each grism
+exposure through the WCS. Steps degrade gracefully with fewer filters (see
+`docs/findings.md`). `--ref` chooses the detection filter (default F106, then
+F129, F146, F158, …).
+
 ## Inspection GUI (`grism_gui.py`)
 PyQt6 + pyqtgraph. Needs a display (run it on your own machine, or over X
 forwarding / VNC). The forward model is rebuilt on first use of each
@@ -49,9 +58,10 @@ Keys: `→`/`n` next, `←`/`p` previous; `g`/`m`/`b` verdict good / maybe / bad
 from it; `r` rest / observed; `1`/`3`/`5` 1D smoothing; `d` 2D smoothing;
 `Ctrl+S` save. The redshift box and the hypothesis menu also set z. Press
 Enter in the comment box to return to the plots.
-Verdicts go to `outputs/inspection.fits` and `.csv` (IDs in both exposures,
-RA/Dec, x/y, z_visual, line ID, verdict, comment, time, calibration version)
-and are reloaded on the next start.
+Verdicts go to `outputs/inspection_<group>.fits` and `.csv` (ID, group,
+RA/Dec, reference-frame x/y, number of exposures, z_visual, line ID, verdict,
+comment, time, calibration version) and are reloaded on the next start.
+With several groups (detectors / roll angles), choose one with `--group`.
 
 Batch screenshot (no display needed):
 `QT_QPA_PLATFORM=offscreen python grism_gui.py -i data/L2 -o outputs --start 1276 --screenshot out.png`

@@ -1,7 +1,8 @@
 """Reference data shipped with the package (see refdata/ for provenance).
 
-- Roman WFI effective areas for SCA01 (v8, 2024-03-01), filters + grism
-  1st and 0th order, from RomanSpaceTelescope/roman-technical-information.
+- Roman WFI effective areas for all 18 SCAs (v8, 2024-03-01): all filters,
+  prism, grism 1st and 0th order, from
+  RomanSpaceTelescope/roman-technical-information.
 - Grism edge wavelengths per SCA (coating-witness based) from the same.
 - Grism dispersion at field centre (TVAC2 + optical model).
 - BT-Settl low-resolution dwarf-star models (via pystellibs).
@@ -35,10 +36,23 @@ def _read_csv(path):
 
 
 def effective_area(detector="WFI01"):
-    """Effective areas in m^2 vs wavelength in microns (key 'Wave')."""
-    if detector != "WFI01":
-        raise NotImplementedError("only SCA01 effective areas are packaged")
-    return _read_csv(os.path.join(HERE, "roman_effarea_v8_SCA01.csv"))
+    """Effective areas in m^2 vs wavelength in microns (key 'Wave') for one
+    detector (WFI01..WFI18): all imaging filters, Prism, Grism_1stOrder and
+    Grism_0thOrder."""
+    z = np.load(os.path.join(HERE, "roman_effarea_v8_allSCA.npz"))
+    det = str(detector).upper()
+    if det not in z.files:
+        raise KeyError(f"no effective areas for detector {detector}")
+    arr = z[det].astype(float)
+    out = {"Wave": z["wave_um"].astype(float)}
+    for i, c in enumerate(z["columns"]):
+        out[str(c)] = arr[:, i]
+    return out
+
+
+def available_filters(detector="WFI01"):
+    a = effective_area(detector)
+    return [k for k in a if k.startswith("F")]
 
 
 def grism_dispersion_center():

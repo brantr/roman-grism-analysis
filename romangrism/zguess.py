@@ -152,26 +152,37 @@ def score_hypotheses(wave, flux, err, lam_obs, sigma_rows, edge_A=120.0):
     return out
 
 
-def source_redshifts(C, A7, A8, t7, match):
-    """Line-based redshift per source from the confirmed-line table C.
+def combine_many(spectra):
+    """Inverse-variance combination of several (wave, flam, err) spectra
+    on the first one's wavelength grid."""
+    w, f, e = spectra[0]
+    for w2, f2, e2 in spectra[1:]:
+        w, f, e = combine(w, f, e, w2, f2, e2)
+    return w, f, e
 
-    match: dict index_in_A7 -> index_in_A8. Returns dict id_a -> info."""
-    id2k7 = {int(v): k for k, v in enumerate(A7["ID"])}
+
+def source_redshifts(C, specs, t0):
+    """Line-based redshift per source from a confirmed-line table C.
+
+    specs: list of spec1d tables (one per exposure, common catalog IDs);
+    t0: a source table of the group (for source sizes). Returns dict
+    id -> info, including `rows` = [(exposure index, row)]."""
+    id2k = [{int(v): k for k, v in enumerate(A["ID"])} for A in specs]
+    idcol = "id" if "id" in C.colnames else "id_a"
+    t_id2k = {int(v): k for k, v in enumerate(t0["id"])}
     res = {}
-    for ida in sorted(set(int(v) for v in C["id_a"])):
-        rows = C[C["id_a"] == ida]
-        k7 = id2k7[ida]
-        k8 = match.get(k7)
-        w, f, e = combine(A7["WAVE"][k7], A7["FLAM"][k7], A7["FLAM_ERR"][k7],
-                          *((A8["WAVE"][k8], A8["FLAM"][k8],
-                             A8["FLAM_ERR"][k8]) if k8 is not None
-                            else (None, None, None)))
-        sg = L.source_sigma_rows(t7, k7)
+    for sid in sorted(set(int(v) for v in C[idcol])):
+        rows = C[C[idcol] == sid]
+        ek = [(e, m[sid]) for e, m in enumerate(id2k) if sid in m]
+        if not ek:
+            continue
+        w, f, e = combine_many([(specs[e_]["WAVE"][k], specs[e_]["FLAM"][k],
+                                 specs[e_]["FLAM_ERR"][k]) for e_, k in ek])
+        sg = L.source_sigma_rows(t0, t_id2k.get(sid, ek[0][1]))
         prim = rows[np.argmax(rows["snr_min"])]
         hyps = score_hypotheses(w, f, e, float(prim["wave"]), sg)
         pair = str(rows["pair_id"][0]) if "pair_id" in rows.colnames else ""
         if "z=" in pair:
-            # e.g. "Ha+[OIII] z=1.3266"
             zp = float(pair.split("z=")[1])
             best = dict(name=pair.split(" ")[0], z=zp, method="line pair")
         elif hyps:
@@ -179,16 +190,15 @@ def source_redshifts(C, A7, A8, t7, match):
                         method="single line, companion test")
         else:
             continue
-        res[ida] = dict(z=best["z"], line=best["name"], method=best["method"],
+        margin = (hyps[0]["score"] - max(h["score"] for h in hyps[1:])
+                  if len(hyps) > 1 else np.inf)
+        res[sid] = dict(z=best["z"], line=best["name"], method=best["method"],
                         lam_primary=float(prim["wave"]),
                         snr_primary=float(prim["snr_min"]),
-                        n_lines=len(rows), hypotheses=hyps, k7=k7, k8=k8,
-                        # data-only margin between best two (ignoring prior)
-                        margin=(hyps[0]["score"] - max(h["score"]
-                                                       for h in hyps[1:])
-                                if len(hyps) > 1 else np.inf),
+                        n_lines=len(rows), hypotheses=hyps, rows=ek,
+                        single_exposure=bool(rows["single_exposure"][0])
+                        if "single_exposure" in rows.colnames else False,
+                        margin=margin,
                         ambiguous=bool("z=" not in pair and len(hyps) > 1
-                                       and hyps[0]["score"]
-                                       - max(h["score"] for h in hyps[1:])
-                                       < 2.0))
+                                       and margin < 2.0))
     return res

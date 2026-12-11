@@ -342,3 +342,110 @@ Code: `romangrism/extract.py`, `romangrism/lines.py`.
   - In the rest frame, id 1276's [OIII] and Hα sit on their markers.
   - Several automatic "pair" IDs (e.g. 2815, 2155, 2387) clearly don't line up. Their strongest features are probably
     unmodelled structure near the right edge, so they need vetting in the GUI.
+
+## 2026-12-11 — Incomplete filter sets, dithers and any number of exposures
+
+### What happened before
+- **Missing filters:** the code hard-coded F106 (detection) and F146/F158/F213 (star selection, colour check, template
+  fits, forward-model SEDs). With F106 only, the trace step crashed (`KeyError: 'apflux4_F158'`); with F158 only,
+  detection crashed (`KeyError: 'F106'`).
+- **Dithers:** each grism exposure took the direct exposure with the closest WCS centre per filter, and treated
+  catalog pixel positions as grism pixel positions. That works here only because the offsets are ≤ 0.25 px.
+  - A real dither would shift every trace. The per-exposure trace fit would absorb a pure shift, hiding the problem.
+  - Forced photometry would be wrong: the reference band's segmentation map was applied to other filters' images
+    without resampling.
+  - Each grism exposure got its own catalog and IDs.
+  - Repeated direct exposures were not coadded.
+  - The line search and the GUI assumed exactly two exposures.
+
+### What the pipeline does now (`romangrism/frames.py`)
+- **Groups:** exposures are grouped by detector and roll angle (e.g. `wfi01_pa164p9`).
+- **Reference frame:** within a group, the reference-filter exposure closest to the grism exposures defines the frame.
+  - Reference filter: `--ref` if available, else F106, F129, F146, F158, F087, F184, F213, F062, in that order.
+- **Resampling and coadding:** every direct exposure (any filter, any dither) is resampled onto the reference frame
+  through its WCS, then coadded per filter with inverse-variance weights (`direct_<group>_<filter>.fits`).
+  - Resampling is bilinear with normalised weights, so bad pixels don't spread NaNs.
+  - The WCS is evaluated on a coarse grid without bounding boxes and interpolated.
+  - Two F106 exposures resample onto each other to 0.08 px (the WCS accuracy), and coverage loss equals the input's own
+    1.1 % bad pixels.
+- **One catalog per group** (`catalog_<group>.fits`, `segm_<group>.fits`): forced photometry on the coadds, so all
+  grism exposures share IDs. Each `sources_<exposure>.fits` has positions mapped into that grism frame through the WCS
+  (`x`, `y`) and keeps the reference-frame positions (`x_ref`, `y_ref`) for stamps.
+  - Sources outside the grism footprint but inside the direct coverage are kept, so their traces are modelled as
+    contaminants.
+- **Forward model:** stamps come from the reference-frame coadd, shifted into each grism frame. The integer part moves
+  the stamp; the fraction goes into the dispersion kernel.
+- **Any filter set:**
+  - Star selection uses the reference band.
+  - The colour check uses the two filters inside the grism range with the longest lever arm; with fewer than two, the
+    blue end is assumed (WFI01 orientation) and flagged in `trace_*.json`.
+  - Template fits use any ≥ 2 of F106/F129/F146/F158/F184/F213; with fewer, the official solution and the default
+    throughput ratio are adopted and noted in `calib_*.json`.
+  - Forward-model SEDs interpolate whatever filters exist (one filter → flat f_ν).
+  - Effective areas for all 18 detectors and all filters are packaged (`roman_effarea_v8_allSCA.npz`).
+- **Any number of exposures:**
+  - With ≥ 2 exposures, lines are confirmed by ID when found in ≥ 2 of them. With one exposure, candidates need
+    S/N ≥ 7 and are flagged `single_exposure` (not confirmed).
+  - Output is `line_candidates_<group>.fits/.csv`; with a single group `line_candidates.fits` is also written.
+  - The GUI takes `--group` and shows every exposure (three 2D panels each for ≤ 2 exposures, cleaned only for more).
+    Verdicts go to `inspection_<group>.fits/.csv`.
+- **Output names:** exposure names gain the visit if exposure numbers repeat across visits.
+
+### Real data rerun (two F106 exposures now coadded)
+- 5218 sources (was ≈ 3550 per exposure from single exposures).
+- The trace geometry and the zeroth-order solution are unchanged within their errors (DX, LO, tilt and length
+  coefficients agree to ≤ 0.1 px). Throughput ratio 0.94–0.96. The catalog maps into the grism frames with
+  (−0.25, −0.49) px, as expected.
+
+### Correction: the M-dwarf zero-point check is not robust
+- With the new catalog, grism 7's M-dwarf scan moved to the edge of the grid, driven by one star.
+- A jackknife (now in `calib_*.json`: leave-one-out minima, jackknife error, influential star IDs) gives ±400–500 Å
+  with ~11 M dwarfs per exposure. **The earlier statement that the M dwarfs confirm the edge table to ≲ 0.5 % was too
+  strong.**
+- The adopted wavelength solution never depended on it. It rests on:
+  - the official per-SCA edge wavelengths
+  - the measured trace edges (consistent between exposures to < 1 px)
+  - the dispersion table
+  - the Hα + [OIII] galaxy (z = 1.327; observed line ratio within 0.09 % of the rest ratio)
+- Stars whose traces lie within 30 px of a detector edge are now excluded from the check.
+
+### Line search: two new rejection tests
+- The deeper catalog exposed two artefact families among the strongest candidates:
+  1. **Edges of bright neighbours' traces** under a faint source (e.g. contamination ratio 775). New test:
+     `contam_feature_ratio` — a feature or sharp step in the subtracted contamination at the line position larger than
+     half the line is rejected.
+  2. **Features fixed on the detector** (dispersed diffraction spikes etc.) crossing many sources' traces. They showed
+     up as candidates in several sources at the same detector x. New test: `n_shared` — a candidate is rejected if
+     another source has a candidate (S/N ≥ 4) within 4 px in x and 8 px in y on the detector. A real line belongs to
+     one source.
+- Real data now: **52 lines in 52 galaxies** (was 207 in 188 before these tests). The strongest are now mostly compact,
+  narrow lines over flat continua in both exposures. The z = 1.327 galaxy survives with its [OIII] line (its Hα is at
+  S/N ≈ 5, just below the threshold in one exposure).
+
+### Stress tests (all run end to end: detect → trace → calibrate → model → extract → lines)
+
+| Input | Result |
+|---|---|
+| Real data (2 grism, 4 filters × 2 exposures) | 5218 sources; 52 lines in 52 galaxies |
+| **Large dither** (synthetic) | see below |
+| **Grism + F106 only** | runs; blue end ASSUMED (flagged); template checks skipped (noted); 50 line galaxies |
+| **Grism + F158 only** (no F106) | runs after making the stellar locus band-adaptive (see below); trace solution matches the full-filter run to 0.04 px (x) and 0.08 px (edge row); zeroth order to 0.1 px; 37 line galaxies |
+| **Single grism exposure** | runs; lines flagged `single_exposure` (S/N ≥ 7, not confirmed); GUI shows one exposure; 34 candidate galaxies |
+
+**Large-dither test** (synthetic): all direct images shifted by (+40, −25) px (exposure 11) and (−30, +55) px
+(exposure 12), with the WCS shifted to match. That puts the two direct exposures ~107 px apart, and both ~47 px from
+the grism. Compared with the real run:
+- offsets recovered: (−69.8, +80.8) px between direct exposures; catalog → grism (−40.0, +25.3) px
+- trace DX and LO constants: same to 0.005 px; zeroth-order offsets to 0.2 px
+- source positions in the grism frame: median difference 0.10 px
+- F106 and F158 photometry: agree to 0.5–0.7 %
+- extracted spectra: (real − dither)/σ has robust σ = 0.09 per row; integrated grism flux ratio 0.999 (median)
+
+**Band-adaptive stellar locus:** stars were selected with a fixed concentration window (0.84–0.91) tuned to F106.
+The stellar locus is at 0.855 in F106 but 0.785 in F158 (broader PSF), so with F158 alone no stars were found and the
+trace step failed. `trace.stellar_locus()` now measures the locus from the brightest unsaturated compact sources in the
+detection band (peak ± max(0.025, 3 × MAD)). It is used for trace stars, calibration stars, the empirical PSF, the line
+table's `is_star`, and the GUI.
+
+**Line search edges:** two "lines" at ≈ 19050 Å were the red cutoff of the trace. Candidates are now searched only
+between the adopted blue edge and the predicted red edge (`calib_*.json`), 200 Å inside each.

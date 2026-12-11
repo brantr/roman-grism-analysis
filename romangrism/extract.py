@@ -35,10 +35,7 @@ def load_model(p, name, outdir="outputs"):
 
     from . import detect as det
     t = Table.read(os.path.join(outdir, f"sources_{name}.fits"))
-    segm = fits.getdata(os.path.join(outdir, f"segm_{name}.fits"))
-    ref = rio.load(p["direct"][p["ref"]]["path"])
-    bkg_ref, _ = det.background(ref, mask=segm > 0)
-    ref_sub = np.nan_to_num(ref.data - bkg_ref)
+    ref, ref_sub, segm = fw.load_reference(outdir, t)
     models = json.load(open(os.path.join(outdir, f"trace_{name}.json")))[
         "models"]
     cal = json.load(open(os.path.join(outdir, f"calib_{name}.json")))
