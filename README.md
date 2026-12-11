@@ -369,8 +369,28 @@ where the throughput is lower.
 
 ```bash
 python grism_extract.py limits -i data/L2 -o outputs     # about 1 minute
-python scripts/plot_line_limits.py -o outputs            # outputs/line_limits_<group>.png
+python scripts/plot_line_limits.py -o outputs            # outputs/line_limits_<group>.png and .pdf
 ```
+
+Both print the grism exposures used and their exposure times, for
+example:
+
+```
+wfi01_pa164p9: grism exposure(s):
+    r0106101001001002001_0007_wfi01_grism_cal.asdf  exposure 190.2 s (header effective 190.2 s, SP_190_12)
+    r0106101001001002001_0008_wfi01_grism_cal.asdf  exposure 190.2 s (header effective 190.2 s, SP_190_12)
+  exposure time 2 x 190.2 s = 380.4 s; header effective 380.4 s; noise-equivalent effective 336 s (= effective / S/N width^2)
+```
+
+Three exposure times are reported:
+- **Exposure time:** the sum of the headers' `exposure_time`.
+- **Header effective:** the sum of the headers' `effective_exposure_time`,
+  the pipeline's value for the ramp actually used. Here it equals the
+  exposure time.
+- **Noise-equivalent effective:** the header effective time divided by
+  the square of the measured S/N noise width. It is the time a perfectly
+  calibrated exposure would need to give the same line S/N, since S/N
+  grows as √t. Use it when scaling these limits to other depths.
 
 It needs `extract`, and `lines` for the noise check and the measured line
 fluxes. With a single grism exposure, the completeness test uses the
@@ -393,7 +413,11 @@ single-exposure criterion (S/N ≥ 7) instead.
 The header holds:
 - `WAVEGRID`: the wavelength grid in Å, 10500–19000 in 500 Å steps;
 - `SNRWIDTH` and `SNRMED`: the width and median of the line-free S/N;
-- `TAIL5`: the fraction of line-free elements with |S/N| > 5.
+- `TAIL5`: the fraction of line-free elements with |S/N| > 5;
+- `GRISMn`, `TEXPn`, `TEFFn`, `MATABn`: each grism exposure's file name,
+  exposure time, header effective time and ramp (MA) table;
+- `TEXPTOT`, `TEFFTOT`, `TNOISEEQ`: the total exposure time, total header
+  effective time and noise-equivalent effective time, in seconds.
 
 **`line_completeness_<group>.fits`** has one row per injected flux, with
 the columns:
@@ -430,6 +454,9 @@ print("5-sigma catalog limit at 1.4 um:",
 ```
 
 #### Reading the figure
+
+The title gives the group, the exposure times (actual, header effective
+and noise-equivalent effective) and the names of the grism files used.
 
 - **Top left: the depth of the confirmed catalog against wavelength.** The
   lines are medians and the bands 16–84 % ranges, by source size. The
@@ -647,8 +674,9 @@ python scripts/plot_line_candidates.py -i data/L2 -o outputs
 ### Line-flux sensitivity figure
 
 `scripts/plot_line_limits.py -o outputs` writes
-`outputs/line_limits_<group>.png` from the products of
-`grism_extract.py limits`. What it shows and how to read it are under
+`outputs/line_limits_<group>.png` and `.pdf` from the products of
+`grism_extract.py limits`. The title gives the grism files and their
+exposure times. `--format png` or `pdf` writes just one of them. What it shows and how to read it are under
 [`limits`](#7-limits--emission-line-flux-sensitivity).
 
 ### Photo-z vs grism redshift figure
@@ -677,7 +705,7 @@ python scripts/plot_line_candidates.py -i data/L2 -o outputs
 | `line_candidates_<group>.fits`, `.csv` | lines | confirmed lines, identifications, redshifts |
 | `line_candidates_<group>.pdf` (or `_pNNN.png`) | report | line-candidate report pages |
 | `line_candidates_rest_<group>.png` | report | line-candidate report, one tall figure |
-| `line_limits_<group>.png` | report | line-flux sensitivity figure |
+| `line_limits_<group>.png`, `.pdf` | report | line-flux sensitivity figure, titled with the grism files and exposure times |
 | `line_limits_<group>.fits` | limits | 1σ line flux per source, exposure and wavelength; 5σ limits; noise calibration |
 | `line_completeness_<group>.fits` | limits | completeness of injected lines vs flux, by source size |
 | `line_fluxes_<group>.fits`, `.csv` | limits | measured fluxes of the confirmed lines |

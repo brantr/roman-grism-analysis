@@ -335,6 +335,26 @@ def run_limits(args):
         width, med, v = LL.snr_noise_width(specs, t, rows_all, lam,
                                            exclude=excl)
         T.meta["SNRWIDTH"] = round(width, 4)
+        # exposure times: header (actual and pipeline-effective) and the
+        # noise-equivalent time implied by the measured S/N width
+        import asdf
+        used = [p for p in ps if tag(p["grism"], p) in names]
+        t_act, t_hdr = [], []
+        for j, p in enumerate(used):
+            with asdf.open(p["grism"]["path"], lazy_load=True) as af:
+                ex = af.tree["roman"]["meta"]["exposure"]
+                ta = float(ex["exposure_time"])
+                te = float(ex.get("effective_exposure_time", ta) or ta)
+                ma = str(ex.get("ma_table_name", ""))
+            t_act.append(ta)
+            t_hdr.append(te)
+            T.meta[f"GRISM{j + 1}"] = os.path.basename(p["grism"]["path"])
+            T.meta[f"TEXP{j + 1}"] = round(ta, 3)
+            T.meta[f"TEFF{j + 1}"] = round(te, 3)
+            T.meta[f"MATAB{j + 1}"] = ma
+        T.meta["TEXPTOT"] = round(sum(t_act), 3)
+        T.meta["TEFFTOT"] = round(sum(t_hdr), 3)
+        T.meta["TNOISEEQ"] = round(sum(t_hdr) / width ** 2, 2)
         T.meta["SNRMED"] = round(med, 4)
         T.meta["TAIL5"] = float(np.mean(np.abs(v) > 5))
         hy, hx = np.histogram(np.clip(v, -9.99, 9.99),
@@ -406,6 +426,15 @@ def run_limits(args):
                   overwrite=True)
         gal = ~T["is_star"] & (T["n_exp"] == nexp)
         j15 = int(np.argmin(np.abs(grid - 15000)))
+        print(f"{gname}: grism exposure(s):")
+        for j in range(len(t_act)):
+            print(f"    {T.meta[f'GRISM{j + 1}']}  exposure "
+                  f"{t_act[j]:.1f} s (header effective {t_hdr[j]:.1f} s, "
+                  f"{T.meta[f'MATAB{j + 1}']})")
+        print(f"  exposure time {len(t_act)} x {np.mean(t_act):.1f} s = "
+              f"{sum(t_act):.1f} s; header effective {sum(t_hdr):.1f} s; "
+              f"noise-equivalent effective {T.meta['TNOISEEQ']:.0f} s "
+              f"(= effective / S/N width^2)")
         print(f"{gname}: {nexp} exposure(s); matched-filter S/N noise width "
               f"{width:.3f} (|S/N|>5 in {100 * T.meta['TAIL5']:.2f} % of "
               f"line-free elements)")

@@ -34,6 +34,8 @@ def main():
     ap.add_argument("--group", default=None)
     ap.add_argument("--out", default=None)
     ap.add_argument("--dpi", type=int, default=150)
+    ap.add_argument("--format", default="png,pdf",
+                    help="comma-separated output formats (default png,pdf)")
     a = ap.parse_args()
     import matplotlib
     matplotlib.use("Agg")
@@ -56,7 +58,27 @@ def main():
     gal = ~np.asarray(T["is_star"]) & (np.asarray(T["n_exp"]) == nexp)
     size = np.char.strip(np.asarray(T["size_class"]).astype(str))
     pl.setup_style(10.5)
-    fig, ax = plt.subplots(2, 2, figsize=(13, 9.5))
+    fig, ax = plt.subplots(2, 2, figsize=(13, 10.6))
+    # title: data set, grism exposures and exposure times
+    ne = sum(1 for k in T.meta if k.startswith("GRISM"))
+    if ne:
+        texp = [float(T.meta[f"TEXP{j + 1}"]) for j in range(ne)]
+        files = "   ·   ".join(T.meta[f"GRISM{j + 1}"] for j in range(ne))
+        same = max(texp) - min(texp) < 0.05
+        tline = (f"{ne} × {texp[0]:.1f} s = " if same and ne > 1 else
+                 " + ".join(f"{v:.1f}" for v in texp) + " s = "
+                 if ne > 1 else "")
+        fig.text(0.5, 0.993, f"Emission-line flux sensitivity  ·  {a.group}",
+                 ha="center", va="top", fontsize=13, fontweight="bold")
+        fig.text(0.5, 0.966,
+                 f"exposure time {tline}{float(T.meta['TEXPTOT']):.1f} s"
+                 f"   ·   header effective "
+                 f"{float(T.meta['TEFFTOT']):.1f} s   ·   noise-equivalent "
+                 f"effective {float(T.meta['TNOISEEQ']):.0f} s  "
+                 f"(effective / S/N width², width "
+                 f"{float(T.meta['SNRWIDTH']):.3f})\n"
+                 f"grism: {files}", ha="center", va="top", fontsize=10.5,
+                 color="0.25", linespacing=1.5)
 
     # 1. limits vs wavelength
     x = ax[0, 0]
@@ -164,10 +186,22 @@ def main():
     x.set_ylabel("probability density")
     x.set_title("Noise calibration of the line search", loc="left")
     x.legend(fontsize=8, loc="upper right", frameon=False)
-    plt.tight_layout()
-    out = a.out or os.path.join(a.outdir, f"line_limits_{a.group}.png")
-    plt.savefig(out, dpi=a.dpi)
-    print("wrote", out)
+    plt.tight_layout(rect=(0, 0, 1, 0.915 if ne else 1))
+    stem = a.out or os.path.join(a.outdir, f"line_limits_{a.group}.png")
+    if stem.endswith((".png", ".pdf")):
+        fmts = [stem[-3:]] if a.out else [f.strip() for f in
+                                          a.format.split(",")]
+        stem = stem[:-4]
+    else:
+        fmts = [f.strip() for f in a.format.split(",")]
+    for f in fmts:
+        plt.savefig(f"{stem}.{f}", dpi=a.dpi)
+        print("wrote", f"{stem}.{f}")
+    if ne:
+        print(f"  grism: {files.replace('   ·   ', ', ')}")
+        print(f"  exposure time {tline}{float(T.meta['TEXPTOT']):.1f} s; "
+              f"header effective {float(T.meta['TEFFTOT']):.1f} s; "
+              f"noise-equivalent effective {float(T.meta['TNOISEEQ']):.0f} s")
 
 
 if __name__ == "__main__":
