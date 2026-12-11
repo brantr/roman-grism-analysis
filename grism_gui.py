@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Visual inspection GUI for Roman grism sources and spectra.
 
-    python grism_gui.py data/L2 -o outputs [--subset lines] [--start ID]
+    python grism_gui.py -i data/L2 -o outputs [--subset lines] [--start ID]
                         [--theme dark|light]
 
 Run after the pipeline steps (detect, trace, calibrate, model, extract,
@@ -1069,7 +1069,9 @@ def _robust_range(vals, lo=0.5, hi=99.8, pad=0.15):
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawTextHelpFormatter)
-    ap.add_argument("datadir")
+    ap.add_argument("-i", "--input", dest="datadir", default="data/L2",
+                    help="directory of L2 *_cal.asdf files (searched "
+                         "recursively; default data/L2)")
     ap.add_argument("-o", "--outdir", default="outputs")
     ap.add_argument("--subset", default="lines",
                     choices=["lines", "unvetted lines", "galaxies", "stars",

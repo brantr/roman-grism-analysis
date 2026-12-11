@@ -8,15 +8,15 @@ plan and `docs/findings.md` for results so far.
 ```
 pip install -r requirements.txt --break-system-packages
 gdown https://drive.google.com/drive/folders/1sSfilc91ETSQoactY-m1OcChG3Yq9gn_ -O data/
-python scripts/inspect_metadata.py data/L2 --csv outputs/metadata_summary.csv
-python grism_extract.py detect data/L2 -o outputs
-python grism_extract.py trace  data/L2 -o outputs
-python grism_extract.py calibrate data/L2 -o outputs
-python grism_extract.py model data/L2 -o outputs
-python grism_extract.py extract data/L2 -o outputs
-python grism_extract.py lines data/L2 -o outputs
-python grism_gui.py data/L2 -o outputs                     # visual inspection
-python scripts/plot_line_candidates.py data/L2 -o outputs  # rest-frame plots
+python scripts/inspect_metadata.py -i data/L2 --csv outputs/metadata_summary.csv
+python grism_extract.py detect -i data/L2 -o outputs
+python grism_extract.py trace  -i data/L2 -o outputs
+python grism_extract.py calibrate -i data/L2 -o outputs
+python grism_extract.py model -i data/L2 -o outputs
+python grism_extract.py extract -i data/L2 -o outputs
+python grism_extract.py lines -i data/L2 -o outputs
+python grism_gui.py -i data/L2 -o outputs                     # visual inspection
+python scripts/plot_line_candidates.py -i data/L2 -o outputs  # rest-frame plots
 ```
 Data (`data/`) and products (`outputs/`) are not tracked in git.
 
@@ -54,4 +54,4 @@ RA/Dec, x/y, z_visual, line ID, verdict, comment, time, calibration version)
 and are reloaded on the next start.
 
 Batch screenshot (no display needed):
-`QT_QPA_PLATFORM=offscreen python grism_gui.py data/L2 -o outputs --start 1276 --screenshot out.png`
+`QT_QPA_PLATFORM=offscreen python grism_gui.py -i data/L2 -o outputs --start 1276 --screenshot out.png`

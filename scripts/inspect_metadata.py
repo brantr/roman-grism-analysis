@@ -2,7 +2,7 @@
 """Summarise metadata for Roman WFI L2 grism and direct-image ASDF files.
 
 Usage:
-    python scripts/inspect_metadata.py data/L2 [--csv outputs/metadata_summary.csv]
+    python scripts/inspect_metadata.py -i data/L2 [--csv outputs/metadata_summary.csv]
 
 For every *_cal.asdf file under the given directory this reports the
 detector, optical element, exposure timing, pointing / roll angle, WCS
@@ -79,7 +79,9 @@ def summarise(path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("datadir")
+    ap.add_argument("-i", "--input", dest="datadir", default="data/L2",
+                    help="directory of L2 *_cal.asdf files (searched "
+                         "recursively; default data/L2)")
     ap.add_argument("--csv", default=None)
     args = ap.parse_args()
 

@@ -50,8 +50,8 @@ Script: `scripts/inspect_metadata.py data/L2 --csv outputs/metadata_summary.csv`
 
 Commands:
 ```
-python grism_extract.py detect data/L2 -o outputs   # ~40 s per grism exposure
-python grism_extract.py trace  data/L2 -o outputs
+python grism_extract.py detect -i data/L2 -o outputs   # ~40 s per grism exposure
+python grism_extract.py trace  -i data/L2 -o outputs
 ```
 Code is in `romangrism/` (`io.py`, `detect.py`, `trace.py`). Every result carries `CALIB_VERSION = "empirical-v0.1"`.
 
@@ -119,7 +119,7 @@ the calibrated solution is from the `calibrate` step below.)
 
 ## 2026-12-10 — Wavelength and sensitivity calibration from multiband photometry (`calibrate` step)
 
-Command: `python grism_extract.py calibrate data/L2 -o outputs` (~15 s per exposure).
+Command: `python grism_extract.py calibrate -i data/L2 -o outputs` (~15 s per exposure).
 Calibration version: **`empirical-v0.2`**.
 Code: `romangrism/sensitivity.py`, `romangrism/calibrate.py`, `romangrism/refdata.py`.
 
@@ -185,7 +185,7 @@ Code: `romangrism/sensitivity.py`, `romangrism/calibrate.py`, `romangrism/refdat
 
 ## 2026-12-10 — Forward model of the full grism image (`model` step)
 
-Command: `python grism_extract.py model data/L2 -o outputs` (~30 s per exposure; the first run also fits the zeroth order).
+Command: `python grism_extract.py model -i data/L2 -o outputs` (~30 s per exposure; the first run also fits the zeroth order).
 Code: `romangrism/forward.py`, plus `trace.fit_zeroth_order`.
 
 ### What is modelled
@@ -258,8 +258,8 @@ Code: `romangrism/forward.py`, plus `trace.fit_zeroth_order`.
 
 ## 2026-12-10 — Extraction and emission-line candidates (`extract`, `lines` steps)
 
-Commands: `python grism_extract.py extract data/L2 -o outputs` (~35 s per exposure);
-`python grism_extract.py lines data/L2 -o outputs` (~15 s).
+Commands: `python grism_extract.py extract -i data/L2 -o outputs` (~35 s per exposure);
+`python grism_extract.py lines -i data/L2 -o outputs` (~15 s).
 Code: `romangrism/extract.py`, `romangrism/lines.py`.
 
 ### Extraction

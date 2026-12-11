@@ -17,12 +17,12 @@ Steps (run in order; each writes to the output directory):
               (line_candidates.fits / .csv).
 
 Example:
-    python grism_extract.py detect data/L2 -o outputs
-    python grism_extract.py trace  data/L2 -o outputs
-    python grism_extract.py calibrate data/L2 -o outputs
-    python grism_extract.py model data/L2 -o outputs
-    python grism_extract.py extract data/L2 -o outputs
-    python grism_extract.py lines data/L2 -o outputs
+    python grism_extract.py detect -i data/L2 -o outputs
+    python grism_extract.py trace  -i data/L2 -o outputs
+    python grism_extract.py calibrate -i data/L2 -o outputs
+    python grism_extract.py model -i data/L2 -o outputs
+    python grism_extract.py extract -i data/L2 -o outputs
+    python grism_extract.py lines -i data/L2 -o outputs
 """
 import argparse
 import json
@@ -186,7 +186,9 @@ def main():
                                  formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("step", choices=["detect", "trace", "calibrate", "model",
                                     "extract", "lines"])
-    ap.add_argument("datadir")
+    ap.add_argument("-i", "--input", dest="datadir", default="data/L2",
+                    help="directory of L2 *_cal.asdf files (searched "
+                         "recursively; default data/L2)")
     ap.add_argument("-o", "--outdir", default="outputs")
     ap.add_argument("--ref", default="F106",
                     help="reference direct-image filter for detection")

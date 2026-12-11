@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Rest-frame plots of the strongest emission-line sources.
 
-    python scripts/plot_line_candidates.py data/L2 -o outputs [-n 12]
+    python scripts/plot_line_candidates.py -i data/L2 -o outputs [-n 12]
 
 Uses the line-based redshifts (romangrism.zguess); single-line sources are
 shown under the default (prior-weighted) identification and labelled
@@ -24,7 +24,9 @@ def main():
     import grism_gui as gg
     from romangrism import plotting as pl
     ap = argparse.ArgumentParser()
-    ap.add_argument("datadir")
+    ap.add_argument("-i", "--input", dest="datadir", default="data/L2",
+                    help="directory of L2 *_cal.asdf files (searched "
+                         "recursively; default data/L2)")
     ap.add_argument("-o", "--outdir", default="outputs")
     ap.add_argument("-n", type=int, default=12)
     ap.add_argument("--smooth", type=int, default=1)
