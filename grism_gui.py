@@ -126,6 +126,7 @@ def stylesheet(T, family, sc=1.0):
         border-radius: 10px; }}
     QLabel#title {{ font-size: {z(15)}; font-weight: 600; color: {T['text']}; }}
     QLabel#subtitle {{ color: {T['muted']}; font-size: {z(9.5)}; }}
+    QLabel#panellabel {{ color: {T['muted']}; font-size: {z(8.5)}; }}
     QLabel#section {{ color: {T['muted']}; font-size: {z(8.5)};
         font-weight: 600; letter-spacing: 1px; }}
     QTableWidget {{ background: {T['panel']}; alternate-background-color:
@@ -163,6 +164,7 @@ def stylesheet(T, family, sc=1.0):
     QStatusBar {{ background: {T['panel']}; color: {T['muted']};
         border-top: 1px solid {T['border']}; }}
     QSplitter::handle {{ background: {T['bg']}; }}
+    QSplitter::handle:hover {{ background: {T['accent']}; }}
     QScrollBar:vertical {{ background: {T['panel']}; width: 10px; }}
     QScrollBar::handle:vertical {{ background: {T['border']};
         border-radius: 5px; min-height: 30px; }}
@@ -339,6 +341,7 @@ class Inspector(QtWidgets.QMainWindow):
         self.font = pick_font(10 * self.fscale)
         QtWidgets.QApplication.instance().setFont(self.font)
         self._styled_plots = []
+        self._panel_labels = []
         self.setWindowTitle("Roman Grism Inspector")
         T = self.T
         pg.setConfigOptions(imageAxisOrder="row-major", antialias=True,
@@ -346,6 +349,8 @@ class Inspector(QtWidgets.QMainWindow):
         self.setStyleSheet(stylesheet(T, self.font.family(), self.fscale))
         self._build()
         self._build_menu()
+        self.resize(1680, 1040)
+        self.restore_layout()
         self.set_subset(subset)
         if start is not None:
             ids = [int(S.spec[0]["ID"][k]) for k in self.order]
@@ -448,25 +453,23 @@ class Inspector(QtWidgets.QMainWindow):
         self.table.cellClicked.connect(lambda r, c: self.goto(r))
         lw.addWidget(self.table)
         left = card(lw, "Sources")
-        left.setMinimumWidth(410)
-        left.setMaximumWidth(520)
+        left.setMinimumWidth(220)
         split.addWidget(left)
 
-        right = QtWidgets.QWidget()
-        rv = QtWidgets.QVBoxLayout(right)
-        rv.setContentsMargins(0, 0, 0, 0)
-        rv.setSpacing(8)
-        split.addWidget(right)
+        # issue #2: every region is in a splitter, so any panel can be
+        # resized; sizes are remembered between sessions
+        self.vsplit = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        split.addWidget(self.vsplit)
         split.setStretchFactor(1, 1)
+        self.hsplit_main = split
 
         # top row: overview | direct | info card
-        top = QtWidgets.QHBoxLayout()
-        top.setSpacing(8)
-        rv.addLayout(top, 0)
+        self.top_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        self.vsplit.addWidget(self.top_split)
 
         self.ov = pg.PlotWidget()
         self.ov.setAspectLocked(True)
-        self.ov.setFixedSize(270, 270)
+        self.ov.setMinimumSize(160, 160)
         self.ov.hideAxis("left")
         self.ov.hideAxis("bottom")
         self.ov.setMenuEnabled(False)
@@ -486,11 +489,12 @@ class Inspector(QtWidgets.QMainWindow):
                                          pen=pg.mkPen(T["pick"], width=2.5))
         self.ov.addItem(self.ov_sel)
         self.ov.scene().sigMouseClicked.connect(self._ov_click)
-        top.addWidget(card(self.ov, f"Detector · {self.S.refband} coadd"))
+        self.ov_card = card(self.ov, f"Detector · {self.S.refband} coadd")
+        self.top_split.addWidget(self.ov_card)
 
         self.dc = pg.PlotWidget()
         self.dc.setAspectLocked(True)
-        self.dc.setFixedSize(270, 270)
+        self.dc.setMinimumSize(160, 160)
         self._style_plot(self.dc.getPlotItem())
         self.dc.setMenuEnabled(False)
         self.dc_img = pg.ImageItem()
@@ -499,7 +503,7 @@ class Inspector(QtWidgets.QMainWindow):
         self.dc.addItem(self.dc_img)
         self.dc.addItem(self.dc_seg)
         self.dc_cap = card(self.dc, f"Direct image · {self.S.refband}")
-        top.addWidget(self.dc_cap)
+        self.top_split.addWidget(self.dc_cap)
 
         info = QtWidgets.QVBoxLayout()
         info.setSpacing(8)
@@ -509,6 +513,8 @@ class Inspector(QtWidgets.QMainWindow):
         self.info.setWordWrap(True)
         self.info.setTextInteractionFlags(
             QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.info.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
+                                QtWidgets.QSizePolicy.Policy.Preferred)
         info.addWidget(self.info, 1)
         zrow = QtWidgets.QHBoxLayout()
         zl = QtWidgets.QLabel("z")
@@ -544,31 +550,35 @@ class Inspector(QtWidgets.QMainWindow):
         self.comment = QtWidgets.QLineEdit()
         self.comment.setPlaceholderText("Comment (saved with the verdict) — "
                                         "Enter returns to the plots")
-        self.comment.returnPressed.connect(lambda: self.glw.setFocus())
+        self.comment.returnPressed.connect(lambda: self.p1_widget.setFocus())
         crow.addWidget(self.comment, 1)
         for lab, fn in (("‹ Prev", self.prev), ("Next ›", self.next)):
             btn = QtWidgets.QPushButton(lab)
             btn.clicked.connect(fn)
             crow.addWidget(btn)
         info.addLayout(crow)
-        top.addWidget(card(info, "Source"), 1)
+        self.info_card = card(info, "Source")
+        self.top_split.addWidget(self.info_card)
+        self.top_split.setStretchFactor(2, 1)
 
-        # 2D + 1D panels share the wavelength axis
-        self.glw = pg.GraphicsLayoutWidget()
-        self.glw.setBackground(T["panel"])
-        self.glw.ci.layout.setVerticalSpacing(2)
-        rv.addWidget(card(self.glw, "Spectra"), 1)
+        # spectra: 2D panels (each resizable) | 1D plot, sharing the
+        # wavelength axis
+        self.spec_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        self.p2d_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        self.spec_split.addWidget(self.p2d_split)
         self.p2d = []
+        self.p2d_rows = []
         labels = ["data − bkg", "contam", "cleaned"]
         kinds = [0, 1, 2] if self.S.n_exp <= 2 else [2]
         for e, name in enumerate(self.S.names):
             for j in kinds:
                 lab = labels[j]
-                p = self.glw.addPlot(row=len(self.p2d), col=0)
-                short = f"exp {e + 1}"
-                self._style_plot(p, left=f"{short}<br>{lab}",
-                                 show_bottom=False)
-                p.getAxis("left").setWidth(int(74 * self.fscale))
+                pw = pg.PlotWidget()
+                pw.setBackground(T["panel"])
+                pw.setMinimumHeight(28)
+                p = pw.getPlotItem()
+                self._style_plot(p, show_bottom=False)
+                p.getAxis("left").setWidth(int(self.AXW * self.fscale))
                 p.getAxis("left").setStyle(showValues=False)
                 p.setMouseEnabled(x=True, y=False)
                 p.setMenuEnabled(False)
@@ -576,21 +586,36 @@ class Inspector(QtWidgets.QMainWindow):
                 im.setColorMap(self._cmap(T["cmap_contam"] if j == 1
                                           else T["cmap_2d"]))
                 p.addItem(im)
+                row = self._panel_row(pw, f"exp {e + 1}\n{lab}")
+                self.p2d_split.addWidget(row)
+                self.p2d_rows.append(row)
                 self.p2d.append((p, im, e, j))
-        self.p1 = self.glw.addPlot(row=len(self.p2d), col=0)
-        self._style_plot(self.p1, left="f<sub>λ</sub> [10<sup>-19</sup> "
-                         "erg s<sup>-1</sup> cm<sup>-2</sup> Å<sup>-1</sup>]")
-        self.p1.getAxis("left").setWidth(int(74 * self.fscale))
+        self.p1_widget = pg.PlotWidget()
+        self.p1_widget.setBackground(T["panel"])
+        self.p1_widget.setMinimumHeight(120)
+        self.p1 = self.p1_widget.getPlotItem()
+        self._style_plot(self.p1)
+        self.p1.getAxis("left").setWidth(int(self.AXW * self.fscale))
         self.p1.showGrid(x=True, y=True, alpha=0.12)
-        for r in range(len(self.p2d)):
-            self.glw.ci.layout.setRowStretchFactor(r, 1)
-        self.glw.ci.layout.setRowStretchFactor(len(self.p2d), 7)
+        self.spec_split.addWidget(self._panel_row(
+            self.p1_widget, "1D\nf\u03bb\n[10\u207b\u00b9\u2079\ncgs]"))
+        self.spec_split.setStretchFactor(0, 1)
+        self.spec_split.setStretchFactor(1, 1)
         for p, _, _, _ in self.p2d:
             p.setXLink(self.p1)
         self.p1.scene().sigMouseClicked.connect(self._spec_click)
         self.p1.vb.sigRangeChanged.connect(self._place_labels)
         self.legend = None
         self._labels = []
+        self.spec_card = card(self.spec_split, "Spectra")
+        self.vsplit.addWidget(self.spec_card)
+        self.vsplit.setStretchFactor(1, 1)
+        self._splitters = {"main": self.hsplit_main, "vertical": self.vsplit,
+                           "top": self.top_split, "spectra": self.spec_split,
+                           "panels2d": self.p2d_split}
+        for sp in self._splitters.values():
+            sp.setChildrenCollapsible(False)
+            sp.setHandleWidth(7)
 
         self.status = QtWidgets.QStatusBar()
         self.setStatusBar(self.status)
@@ -611,11 +636,80 @@ class Inspector(QtWidgets.QMainWindow):
         for key, fn in sc.items():
             s = QtGui.QShortcut(QtGui.QKeySequence(key), self)
             s.activated.connect(fn)
-        self.resize(1680, 1040)
+
+    # ------------------------------------------------------------ layout
+    AXW = 44          # left-axis width of the spectrum panels (x scale)
+    LABW = 84         # width of the label column beside them (x scale)
+
+    def _panel_row(self, widget, label=None):
+        """Container for a plot panel: a fixed-width label column (keeps
+        all spectrum panels aligned in wavelength) and room for per-panel
+        controls."""
+        w = QtWidgets.QWidget()
+        h = QtWidgets.QHBoxLayout(w)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(2)
+        if label is not None:
+            lab = QtWidgets.QLabel(label)
+            lab.setObjectName("panellabel")
+            lab.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight
+                             | QtCore.Qt.AlignmentFlag.AlignVCenter)
+            lab.setFixedWidth(int(self.LABW * self.fscale))
+            self._panel_labels.append(lab)
+            h.addWidget(lab)
+        h.addWidget(widget, 1)
+        w.layout_ = h
+        return w
+
+    def default_layout(self):
+        W, H = max(self.width(), 1200), max(self.height(), 800)
+        self.hsplit_main.setSizes([int(0.25 * W), int(0.75 * W)])
+        self.vsplit.setSizes([int(0.30 * H), int(0.70 * H)])
+        self.top_split.setSizes([300, 300, max(400, int(0.75 * W) - 600)])
+        n2 = len(self.p2d)
+        self.spec_split.setSizes([int(0.42 * H), int(0.28 * H)])
+        self.p2d_split.setSizes([100] * n2)
+
+    def restore_layout(self, geometry=True):
+        st = self.settings
+        geo = st.value("geometry")
+        if geometry and geo is not None:
+            self.restoreGeometry(geo)
+        ok = True
+        for name, sp in self._splitters.items():
+            v = st.value(f"splitter/{name}/{len(self.p2d)}")
+            if v is None or not sp.restoreState(v):
+                ok = False
+        if not ok:
+            self.default_layout()
+
+    def save_layout(self):
+        st = self.settings
+        st.setValue("geometry", self.saveGeometry())
+        for name, sp in self._splitters.items():
+            st.setValue(f"splitter/{name}/{len(self.p2d)}", sp.saveState())
+
+    def reset_layout(self):
+        for name in self._splitters:
+            self.settings.remove(f"splitter/{name}/{len(self.p2d)}")
+        self.default_layout()
+        self.status.showMessage("Layout reset")
+
+    def closeEvent(self, ev):
+        self.save_layout()
+        super().closeEvent(ev)
 
     # ------------------------------------------------------------ menus
     def _build_menu(self):
         mb = self.menuBar()
+        view = mb.addMenu("&View")
+        act = QtGui.QAction("Reset layout", self)
+        act.setShortcut(QtGui.QKeySequence("Ctrl+Shift+R"))
+        act.triggered.connect(self.reset_layout)
+        view.addAction(act)
+        act = QtGui.QAction("Save layout now", self)
+        act.triggered.connect(self.save_layout)
+        view.addAction(act)
         fmt = mb.addMenu("&Format")
         for text, keys, fn in (
                 ("Larger font", ["Ctrl+=", "Ctrl++"],
@@ -655,8 +749,11 @@ class Inspector(QtWidgets.QMainWindow):
         for p, left, bottom, show_bottom in self._styled_plots:
             self._style_plot(p, left=left, bottom=bottom,
                              show_bottom=show_bottom, register=False)
-            if left:
-                p.getAxis("left").setWidth(int(74 * self.fscale))
+        for p, _, _, _ in self.p2d:
+            p.getAxis("left").setWidth(int(self.AXW * self.fscale))
+        self.p1.getAxis("left").setWidth(int(self.AXW * self.fscale))
+        for lab in self._panel_labels:
+            lab.setFixedWidth(int(self.LABW * self.fscale))
         self._update_font_label()
         self.table.resizeColumnsToContents()
         if hasattr(self, "k"):

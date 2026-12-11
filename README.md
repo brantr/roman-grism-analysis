@@ -52,6 +52,12 @@ Sans, DejaVu Sans (Inter recommended: https://rsms.me/inter/).
   header progress bar. Check the contamination panels: a "line" that sits on
   a compact feature there (e.g. another source's zeroth order) is not real.
 
+Every panel can be resized: drag the dividers between the source list and
+the main area, between the top row and the spectra, between the three top
+panels, between the 2D panels and the 1D spectrum, and between individual 2D
+panels. The layout and window size are remembered; **View → Reset layout**
+(`Ctrl+Shift+R`) restores the defaults.
+
 Fonts default to 125 %; use the **Format** menu (or `Ctrl+=` / `Ctrl+-` /
 `Ctrl+0`) to make them larger, smaller or reset them. The size is remembered
 between sessions.
