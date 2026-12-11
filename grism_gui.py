@@ -502,6 +502,7 @@ class Inspector(QtWidgets.QMainWindow):
         self.dc_seg = pg.ImageItem()
         self.dc.addItem(self.dc_img)
         self.dc.addItem(self.dc_seg)
+        self.dc.scene().sigMouseClicked.connect(self._dc_click)
         self.dc_cap = card(self.dc, f"Direct image · {self.S.refband}")
         self.top_split.addWidget(self.dc_cap)
 
@@ -608,8 +609,10 @@ class Inspector(QtWidgets.QMainWindow):
         self.legend = None
         self._labels = []
         self.spec_card = card(self.spec_split, "Spectra")
+        self._build_grism_panel()
+        self.vsplit.addWidget(self.gr_card)
         self.vsplit.addWidget(self.spec_card)
-        self.vsplit.setStretchFactor(1, 1)
+        self.vsplit.setStretchFactor(2, 1)
         self._splitters = {"main": self.hsplit_main, "vertical": self.vsplit,
                            "top": self.top_split, "spectra": self.spec_split,
                            "panels2d": self.p2d_split}
@@ -636,6 +639,244 @@ class Inspector(QtWidgets.QMainWindow):
         for key, fn in sc.items():
             s = QtGui.QShortcut(QtGui.QKeySequence(key), self)
             s.activated.connect(fn)
+
+    # ------------------------------------------------------- grism panel
+    GR_TYPES = ["data − background", "data", "model", "residual"]
+
+    def _build_grism_panel(self):
+        """Issue #3: the grism exposure, rotated so that the dispersion runs
+        horizontally (x axis = detector y, y axis = detector x)."""
+        T = self.T
+        box = QtWidgets.QVBoxLayout()
+        ctl = QtWidgets.QHBoxLayout()
+        self.gr_exp = QtWidgets.QComboBox()
+        self.gr_exp.addItems([f"exposure {e + 1}  ({n})"
+                              for e, n in enumerate(self.S.names)])
+        self.gr_exp.currentIndexChanged.connect(lambda _: self._draw_grism(
+            reload=True))
+        ctl.addWidget(self.gr_exp)
+        self.gr_type = QtWidgets.QComboBox()
+        self.gr_type.addItems(self.GR_TYPES)
+        self.gr_type.currentIndexChanged.connect(lambda _: self._draw_grism(
+            reload=True))
+        ctl.addWidget(self.gr_type)
+        self.gr_nb_btn = QtWidgets.QPushButton("Overlapping traces")
+        self.gr_nb_btn.setCheckable(True)
+        self.gr_nb_btn.setChecked(True)
+        self.gr_nb_btn.toggled.connect(lambda _: self._draw_grism())
+        ctl.addWidget(self.gr_nb_btn)
+        hint = QtWidgets.QLabel("click a trace to select its source · "
+                                "drag to pan · wheel to zoom")
+        hint.setObjectName("subtitle")
+        ctl.addWidget(hint, 1)
+        box.addLayout(ctl)
+        self.gr = pg.PlotWidget()
+        self.gr.setBackground(T["panel"])
+        self.gr.setMinimumHeight(80)
+        self._style_plot(self.gr.getPlotItem(), left="detector x",
+                         bottom="detector y (dispersion →)")
+        self.gr.setMenuEnabled(False)
+        self.gr_img = pg.ImageItem(autoDownsample=True)
+        self.gr_img.setColorMap(self._cmap(T["cmap_2d"]))
+        self.gr.addItem(self.gr_img)
+        nbc = QtGui.QColor(T["contam"])
+        nbc.setAlpha(150)
+        self.gr_nb = pg.PlotDataItem(pen=pg.mkPen(nbc, width=1,
+                                                  style=QtCore.Qt.PenStyle.
+                                                  DashLine))
+        self.gr.addItem(self.gr_nb)
+        self.gr_sel = pg.PlotDataItem(pen=pg.mkPen(T["pick"], width=2))
+        self.gr.addItem(self.gr_sel)
+        self.gr_zero = pg.ScatterPlotItem(size=16, brush=None, symbol="o",
+                                          pen=pg.mkPen(T["pick"], width=2))
+        self.gr.addItem(self.gr_zero)
+        self.gr_lab = pg.TextItem("", color=T["pick"], anchor=(0, 1))
+        self.gr_lab.setFont(pick_font(self.fs(9), QtGui.QFont.Weight.Bold))
+        self.gr.addItem(self.gr_lab, ignoreBounds=True)
+        self.gr_nb_labels = []
+        self.gr.scene().sigMouseClicked.connect(self._gr_click)
+        self._gr_loaded = None
+        box.addWidget(self.gr, 1)
+        self.gr_card = card(box, "Grism image")
+
+    def _trace_geometry(self, e):
+        """Per-source trace boxes in exposure e's grism frame:
+        (x centre at the source row, tilt, row start, row end, half width,
+        zeroth-order x, y or NaN)."""
+        fm, _ = self.S.model(e)
+        t = self.S.t[e]
+        xs, ys = np.asarray(t["x"], float), np.asarray(t["y"], float)
+        good = fm.R > 0.02 * fm.R.max()
+        r0, r1 = fm.rp[good][[0, -1]]
+        ystart = ys + fm.lo + fm.ofy + r0
+        yend = ys + fm.lo + fm.ofy + r1
+        xc = xs + fm.dx + fm.xshift + fm.ofx
+        w = (np.asarray(t["bbox_xmax"]) - np.asarray(t["bbox_xmin"]) + 1)
+        half = np.clip(np.ceil(0.5 * w) + 3, 5, 25)
+        if fm.zeroth is not None:
+            zx = xs + fm.z_dx + fm.xshift + fm.ofx
+            zy = ys + fm.z_dy + fm.ofy
+        else:
+            zx = zy = np.full(len(t), np.nan)
+        return dict(xc=xc, ys=ys, tilt=fm.tilt, y0=ystart, y1=yend,
+                    half=half, zx=zx, zy=zy)
+
+    def _grism_image(self, e, kind):
+        fm, (data, bkg, err, bad) = self.S.model(e)
+        if kind == "data":
+            img = data
+        elif kind == "model":
+            img = fm.image
+        elif kind == "residual":
+            img = data - bkg - fm.image
+        else:
+            img = data - bkg
+        return np.where(bad, np.nan, img)
+
+    def _draw_grism(self, reload=False):
+        if not hasattr(self, "k"):
+            return
+        T = self.T
+        e = self.gr_exp.currentIndex()
+        kind = self.gr_type.currentText()
+        sid = int(self.S.spec[0]["ID"][self.k])
+        k = self.S.row(e, sid)
+        if self._gr_loaded != (e, kind) or reload:
+            if self.S._fm[e] is None:
+                self.status.showMessage(f"Building the forward model for "
+                                        f"exposure {e + 1} (first time "
+                                        f"only)…")
+                QtWidgets.QApplication.processEvents()
+            img = self._grism_image(e, kind)
+            ny, nx = img.shape
+            # rotated view: x = detector y, y = detector x
+            self.gr_img.setImage(np.nan_to_num(img.T.astype(np.float32)),
+                                 autoLevels=False)
+            self.gr_img.setRect(QtCore.QRectF(-0.5, -0.5, ny, nx))
+            v = img[np.isfinite(img)][::97]
+            self._gr_levels = (np.percentile(v, [1, 99.5]) if kind != "model"
+                               else (0.0, np.percentile(v, 99.5)))
+            self.gr_img.setLevels(self._gr_levels)
+            self._gr_geom = self._trace_geometry(e)
+            self._gr_loaded = (e, kind)
+            if self.status.currentMessage().startswith("Building"):
+                self.status.showMessage(self.HELP)
+        G = self._gr_geom
+        for ti in self.gr_nb_labels:
+            self.gr.removeItem(ti)
+        self.gr_nb_labels = []
+        if k is None:
+            self.gr_sel.setData([], [])
+            self.gr_zero.setData([], [])
+            self.gr_lab.setText(f"ID {sid} not in exposure {e + 1}")
+            return
+
+        def box(i):
+            y0, y1 = G["y0"][i], G["y1"][i]
+            xa = G["xc"][i] + G["tilt"][i] * (y0 - G["ys"][i])
+            xb = G["xc"][i] + G["tilt"][i] * (y1 - G["ys"][i])
+            h = G["half"][i]
+            # (u, v) = (detector y, detector x)
+            return ([y0, y1, y1, y0, y0],
+                    [xa - h, xb - h, xb + h, xa + h, xa - h])
+        u, v = box(k)
+        self.gr_sel.setData(u, v)
+        self.gr_lab.setText(f"ID {sid}")
+        self.gr_lab.setPos(u[0], max(v) + 2)
+        if np.isfinite(G["zx"][k]):
+            self.gr_zero.setData([G["zy"][k]], [G["zx"][k]])
+        else:
+            self.gr_zero.setData([], [])
+        # view: the selected trace with margins
+        pad_u = 0.12 * (u[1] - u[0])
+        cx = 0.5 * (min(v) + max(v))
+        span_v = max(90.0, 6 * G["half"][k])
+        self.gr.setRange(xRange=(u[0] - pad_u, u[1] + pad_u),
+                         yRange=(cx - span_v, cx + span_v), padding=0)
+        # neighbours: traces overlapping the view
+        if self.gr_nb_btn.isChecked():
+            u0, u1 = u[0] - pad_u, u[1] + pad_u
+            v0, v1 = cx - span_v, cx + span_v
+            # traces that overlap the selected one (its contaminants):
+            # row ranges overlap and the trace boxes touch in x
+            yk0, yk1 = G["y0"][k], G["y1"][k]
+            ym = 0.5 * (max(yk0, 0) + min(yk1, 4087))
+            xc_at = G["xc"] + G["tilt"] * (ym - G["ys"])
+            xk = G["xc"][k] + G["tilt"][k] * (ym - G["ys"][k])
+            near = np.where((G["y1"] > yk0) & (G["y0"] < yk1)
+                            & (np.abs(xc_at - xk) < G["half"]
+                               + G["half"][k] + 2))[0]
+            near = near[near != k]
+            # brightest first, at most 25 outlines
+            flux = np.asarray(self.S.t[e]["flux_" + self.S.refband])
+            near = near[np.argsort(-np.nan_to_num(flux[near]))][:25]
+            uu, vv = [], []
+            for i in near:
+                a, b = box(i)
+                uu += a + [np.nan]
+                vv += b + [np.nan]
+            self.gr_nb.setData(uu, vv, connect="finite")
+            ids = np.asarray(self.S.t[e]["id"])
+            for i in near[:10]:
+                a, b = box(i)
+                ti = pg.TextItem(str(ids[i]), color=T["muted"],
+                                 anchor=(0, 1))
+                ti.setFont(pick_font(self.fs(7.5)))
+                ti.setPos(max(a[0], u0), max(b))
+                self.gr.addItem(ti, ignoreBounds=True)
+                self.gr_nb_labels.append(ti)
+        else:
+            self.gr_nb.setData([], [])
+
+    def _select_id(self, sid):
+        """Select a source by ID (switching to 'all' if needed)."""
+        k0 = self.S.row(0, sid)
+        if k0 is None:
+            return
+        if k0 not in self.order:
+            self.subset_box.setCurrentText("all")
+        self.goto(self.order.index(k0))
+
+    def _gr_click(self, ev):
+        if not hasattr(self, "_gr_geom") or ev.double():
+            return
+        vb = self.gr.plotItem.vb
+        if not vb.sceneBoundingRect().contains(ev.scenePos()):
+            return
+        pos = vb.mapSceneToView(ev.scenePos())
+        self.select_at_grism(pos.x(), pos.y())
+
+    def select_at_grism(self, u, v):
+        """Select the source whose modelled trace covers grism-panel
+        coordinates (u, v) = (detector y, detector x)."""
+        G = self._gr_geom
+        xc = G["xc"] + G["tilt"] * (u - G["ys"])
+        inside = (u >= G["y0"]) & (u <= G["y1"]) & (np.abs(v - xc)
+                                                     <= G["half"])
+        if not inside.any():
+            self.status.showMessage("No modelled trace at this position")
+            return
+        cand = np.where(inside)[0]
+        e = self.gr_exp.currentIndex()
+        flux = np.nan_to_num(np.asarray(self.S.t[e]["flux_"
+                                                    + self.S.refband]))
+        # closest trace centre; ties to the brighter source
+        i = cand[np.lexsort((-flux[cand], np.abs(v - xc[cand])))[0]]
+        sid = int(self.S.t[e]["id"][i])
+        self.status.showMessage(f"Selected ID {sid} from its grism trace"
+                                f" ({len(cand)} trace(s) at this pixel)")
+        self._select_id(sid)
+
+    def _dc_click(self, ev):
+        vb = self.dc.plotItem.vb
+        if not vb.sceneBoundingRect().contains(ev.scenePos()):
+            return
+        pos = vb.mapSceneToView(ev.scenePos())
+        d = (self.S.xr - pos.x()) ** 2 + (self.S.yr - pos.y()) ** 2
+        k = int(np.argmin(d))
+        if d[k] > 15 ** 2:
+            return
+        self._select_id(int(self.S.spec[0]["ID"][k]))
 
     # ------------------------------------------------------------ layout
     AXW = 44          # left-axis width of the spectrum panels (x scale)
@@ -664,10 +905,10 @@ class Inspector(QtWidgets.QMainWindow):
     def default_layout(self):
         W, H = max(self.width(), 1200), max(self.height(), 800)
         self.hsplit_main.setSizes([int(0.25 * W), int(0.75 * W)])
-        self.vsplit.setSizes([int(0.30 * H), int(0.70 * H)])
+        self.vsplit.setSizes([int(0.25 * H), int(0.24 * H), int(0.51 * H)])
         self.top_split.setSizes([300, 300, max(400, int(0.75 * W) - 600)])
         n2 = len(self.p2d)
-        self.spec_split.setSizes([int(0.42 * H), int(0.28 * H)])
+        self.spec_split.setSizes([int(0.22 * H), int(0.29 * H)])
         self.p2d_split.setSizes([100] * n2)
 
     def restore_layout(self, geometry=True):
@@ -677,21 +918,22 @@ class Inspector(QtWidgets.QMainWindow):
             self.restoreGeometry(geo)
         ok = True
         for name, sp in self._splitters.items():
-            v = st.value(f"splitter/{name}/{len(self.p2d)}")
+            v = st.value(f"splitter/v2/{name}/{len(self.p2d)}")
             if v is None or not sp.restoreState(v):
                 ok = False
         if not ok:
-            self.default_layout()
+            # apply once the window has its real size
+            QtCore.QTimer.singleShot(0, self.default_layout)
 
     def save_layout(self):
         st = self.settings
         st.setValue("geometry", self.saveGeometry())
         for name, sp in self._splitters.items():
-            st.setValue(f"splitter/{name}/{len(self.p2d)}", sp.saveState())
+            st.setValue(f"splitter/v2/{name}/{len(self.p2d)}", sp.saveState())
 
     def reset_layout(self):
         for name in self._splitters:
-            self.settings.remove(f"splitter/{name}/{len(self.p2d)}")
+            self.settings.remove(f"splitter/v2/{name}/{len(self.p2d)}")
         self.default_layout()
         self.status.showMessage("Layout reset")
 
@@ -1011,6 +1253,7 @@ class Inspector(QtWidgets.QMainWindow):
         self._draw_info()
         self._draw_direct()
         self._draw_2d()
+        self._draw_grism()
         self._draw_spectra()
         self._reset_view()
 

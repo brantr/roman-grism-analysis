@@ -43,6 +43,13 @@ Sans, DejaVu Sans (Inter recommended: https://rsms.me/inter/).
   source info (four-band DN/s, contamination ratio, lines, line redshift).
 - **Middle:** for each exposure, data − background, the contamination model,
   and the cleaned 2D spectrum. These share the wavelength axis with the 1D plot.
+- **Grism image:** the grism exposure itself, rotated so the dispersion runs
+  horizontally (x = detector y, y = detector x). Choose the exposure and what
+  to show (data − background, data, forward model, residual). Selecting a
+  source recentres and zooms on its trace (outlined, with its zeroth order
+  circled when it lands on the detector); traces that overlap it are drawn
+  dashed with their IDs. Click a trace to select its source; click the
+  direct-image cutout to select the nearest source there.
 - **Bottom:** 1D spectra of both exposures in **rest wavelength** (from the line
   redshift), with the ±1σ band, the continuum model, the subtracted
   contamination, and line markers coloured by family (Balmer pink, [OIII]
