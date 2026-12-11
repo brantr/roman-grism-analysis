@@ -55,7 +55,8 @@ def load_model(p, name, outdir="outputs"):
     return fm, g, bkg, cal
 
 
-def cutout(fm, i, data, bkg, err, bad, half=None, col_offset=0):
+def cutout(fm, i, data, bkg, err, bad, half=None, col_offset=0,
+           subtract_contam=True):
     """Rectified (trace-following) 2D cutout for source i.
 
     Returns dict with rows (detector y), rprime, xcen, cols (2D detector x),
@@ -92,9 +93,15 @@ def cutout(fm, i, data, bkg, err, bad, half=None, col_offset=0):
     own[oin] = own_full[oy[oin], ox[oin]]
     total = fm.image[rc, cc]
     others = total - own
-    sci = data[rc, cc] - bkg[rc, cc] - others
     e = err[rc, cc]
-    var = e ** 2 + (CONTAM_FRAC * np.clip(others, 0, None)) ** 2
+    if subtract_contam:
+        sci = data[rc, cc] - bkg[rc, cc] - others
+        var = e ** 2 + (CONTAM_FRAC * np.clip(others, 0, None)) ** 2
+    else:
+        # median-filter mode: `bkg` is the running-median continuum, which
+        # already holds every source's continuum (own and neighbours')
+        sci = data[rc, cc] - bkg[rc, cc]
+        var = e ** 2
     good = inside & ~bad[rc, cc] & np.isfinite(sci) & np.isfinite(var) & (
         var > 0)
     sci = np.where(good, sci, 0.0)
@@ -145,14 +152,55 @@ def optimal_1d(c, min_profile_frac=0.5):
     return f, fe, tot, con, cov
 
 
-def run(p, name, outdir="outputs", idx=None, verbose=True):
-    """Extract every source (or `idx`) and write spec1d_<name>.fits."""
+SUFFIX = {"model": "", "median": "_mf"}
+
+
+def median_background(p, name, outdir="outputs", g=None, verbose=True,
+                      **kw):
+    """Running-median continuum image of a grism exposure (issue #9),
+    cached as mfcont_<name>.fits. Returns float32 image."""
+    from astropy.io import fits
+
+    from . import medfilt as mf
+    path = os.path.join(outdir, f"mfcont_{name}.fits")
+    if os.path.exists(path) and not kw:
+        return fits.getdata(path).astype(np.float32)
+    if g is None:
+        g = rio.load(p["grism"]["path"])
+    if verbose:
+        print(f"  {name}: two-pass running median ({mf.SIZE} px, hole "
+              f"{mf.HOLE} px, mask S/N > {mf.SN})...")
+    cont, line = mf.median_continuum(g.data, g.err,
+                                     g.bad | ~np.isfinite(g.data), **kw)
+    h = fits.Header()
+    h["MFSIZE"] = (kw.get("size", mf.SIZE), "running-median length [px]")
+    h["MFHOLE"] = (kw.get("hole", mf.HOLE), "central hole [px]")
+    h["MFSN"] = (kw.get("sn", mf.SN), "2nd-pass mask threshold (S/N)")
+    h["NMASK"] = (int(line.sum()), "pixels masked in the 2nd pass")
+    fits.PrimaryHDU(cont.astype(np.float32), header=h).writeto(
+        path, overwrite=True)
+    return cont
+
+
+def run(p, name, outdir="outputs", idx=None, verbose=True, bkg_mode="model"):
+    """Extract every source (or `idx`) and write spec1d_<name>.fits.
+
+    bkg_mode "model" (default): background from the forward-model step and
+    the neighbours' modelled spectra subtracted. "median" (issue #9): a
+    two-pass running median along the dispersion is subtracted instead
+    (removing every continuum, so the spectra are emission-line-only), no
+    contamination model is used, and the output is spec1d_<name>_mf.fits.
+    The optimal-extraction profile is the source's model in both modes."""
     from astropy.io import fits
     fm, g, bkg, cal = load_model(p, name, outdir)
     data = np.nan_to_num(g.data).astype(np.float32)
     err = np.where(np.isfinite(g.err) & (g.err > 0), g.err,
                    np.inf).astype(np.float32)
     bad = g.bad | ~np.isfinite(g.data)
+    median = bkg_mode == "median"
+    if median:
+        bkg = np.nan_to_num(median_background(p, name, outdir, g=g,
+                                              verbose=verbose))
     t = fm.t
     n = len(t)
     idx = np.arange(n) if idx is None else np.asarray(idx)
@@ -164,7 +212,7 @@ def run(p, name, outdir="outputs", idx=None, verbose=True):
             "FLAM", "FLAM_ERR", "FLAM_MODEL", "SIDEBAND", "SIDEBAND_ERR")}
     halfw = np.zeros(len(idx), int)
     for k, i in enumerate(idx):
-        c = cutout(fm, i, data, bkg, err, bad)
+        c = cutout(fm, i, data, bkg, err, bad, subtract_contam=not median)
         if c is None:
             continue
         f, fe, mod, con, cov = optimal_1d(c)
@@ -185,10 +233,11 @@ def run(p, name, outdir="outputs", idx=None, verbose=True):
         sb, sbv = [], []
         for off in (-(2 * c["half"] + 3), 2 * c["half"] + 3):
             cs = cutout(fm, i, data, bkg, err, bad, half=c["half"],
-                        col_offset=off)
+                        col_offset=off, subtract_contam=not median)
             if cs is None:
                 continue
-            cs["sci"] = cs["sci"] - np.where(cs["good"], cs["own"], 0.0)
+            if not median:
+                cs["sci"] = cs["sci"] - np.where(cs["good"], cs["own"], 0.0)
             fs, fse, _, _, _ = optimal_1d(dict(cs, own=c["own"]))
             sb.append(fs)
             sbv.append(fse ** 2)
@@ -223,6 +272,8 @@ def run(p, name, outdir="outputs", idx=None, verbose=True):
         cols.append(fits.Column(key, f"{nr}E", unit=unit, array=arr))
     hdu = fits.BinTableHDU.from_columns(cols, name="SPEC1D")
     hdu.header["CALVER"] = CALIB_VERSION
+    hdu.header["BKGMODE"] = (bkg_mode, "model: forward model; median: "
+                             "running-median continuum")
     hdu.header["GRISM"] = os.path.basename(p["grism"]["path"])
     hdu.header["CONTAMF"] = (CONTAM_FRAC, "fractional contam-model error")
     hdu.header["LAMBLUE"] = (lam_blue, "adopted blue-edge wavelength [A]")
@@ -230,5 +281,6 @@ def run(p, name, outdir="outputs", idx=None, verbose=True):
                              f"{RP_GRID[0]} to {RP_GRID[-1]}; FLAM uses the "
                              "official grism response x global ratio")
     fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(
-        os.path.join(outdir, f"spec1d_{name}.fits"), overwrite=True)
+        os.path.join(outdir, f"spec1d_{name}{SUFFIX[bkg_mode]}.fits"),
+        overwrite=True)
     return fm, out, idx

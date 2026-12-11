@@ -164,15 +164,18 @@ def trace_xy(t, i, models, rprime, xshift=0.0):
 
 
 # ---------------------------------------------------------------- driver
-def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0):
-    """Line candidates in one exposure, with all rejection diagnostics."""
+def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0,
+                    suffix=""):
+    """Line candidates in one exposure, with all rejection diagnostics.
+    suffix "" uses the forward-model spectra; "_mf" the median-filter ones
+    (and the median-filter residual for the structure map)."""
     import os
 
     from astropy.io import fits
     from astropy.table import Table
 
     from . import io as rio
-    A = fits.getdata(os.path.join(outdir, f"spec1d_{name}.fits"))
+    A = fits.getdata(os.path.join(outdir, f"spec1d_{name}{suffix}.fits"))
     t = Table.read(os.path.join(outdir, f"sources_{name}.fits"))
     # search only inside the adopted bandpass edges (the trace ends are
     # sharp cutoffs that imperfect models turn into line-like residuals)
@@ -181,9 +184,13 @@ def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0):
                  float(cal["adopted"]["lam_red_edge_predicted_A"]))
     mdl = load_json(os.path.join(outdir, f"trace_{name}.json"))[
         "models"]
-    R = fits.getdata(os.path.join(outdir, f"fmodel_{name}.fits"),
-                     "RESIDUAL")
     g = rio.load(p["grism"]["path"])
+    if suffix == "_mf":
+        R = (np.nan_to_num(g.data) - fits.getdata(os.path.join(
+            outdir, f"mfcont_{name}.fits"))).astype(np.float32)
+    else:
+        R = fits.getdata(os.path.join(outdir, f"fmodel_{name}.fits"),
+                         "RESIDUAL")
     S = structure_map(R, g.err, g.bad | ~np.isfinite(g.data))
     res = []
     for k in range(len(A)):
