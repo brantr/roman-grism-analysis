@@ -1,90 +1,487 @@
 # Roman grism analysis
 
-Catalog-free matching of Roman WFI slitless grism traces to direct-image
-sources, spectral extraction and redshift fitting. See `HANDOVER.md` for the
-plan and `docs/findings.md` for results so far.
+Tools for Roman WFI slitless grism data. The pipeline:
+
+- finds every source in the direct images;
+- works out where each source's spectrum lands on the grism detector, from
+  the images alone (no input catalog);
+- models and removes the overlapping spectra of neighbours;
+- extracts 1D spectra, searches them for emission lines and estimates
+  redshifts.
+
+An interactive GUI lets you inspect and vet the results.
+
+`HANDOVER.md` has the original plan. `docs/findings.md` is the detailed
+log of measurements, tests and caveats.
 
 ## Quick start
-```
-pip install -r requirements.txt --break-system-packages
+
+```bash
+pip install -r requirements.txt            # add --break-system-packages if pip asks
 gdown https://drive.google.com/drive/folders/1sSfilc91ETSQoactY-m1OcChG3Yq9gn_ -O data/
-python scripts/inspect_metadata.py -i data/L2 --csv outputs/metadata_summary.csv
-python grism_extract.py detect -i data/L2 -o outputs
-python grism_extract.py trace  -i data/L2 -o outputs
+
+python grism_extract.py detect    -i data/L2 -o outputs
+python grism_extract.py trace     -i data/L2 -o outputs
 python grism_extract.py calibrate -i data/L2 -o outputs
-python grism_extract.py model -i data/L2 -o outputs
-python grism_extract.py extract -i data/L2 -o outputs
-python grism_extract.py lines -i data/L2 -o outputs
-python grism_gui.py -i data/L2 -o outputs                     # visual inspection
-python scripts/plot_line_candidates.py -i data/L2 -o outputs  # rest-frame plots
+python grism_extract.py model     -i data/L2 -o outputs
+python grism_extract.py extract   -i data/L2 -o outputs
+python grism_extract.py lines     -i data/L2 -o outputs
+
+python grism_gui.py -i data/L2 -o outputs                    # inspect and vet
+python scripts/plot_line_candidates.py -i data/L2 -o outputs # rest-frame summary plot
 ```
-Data (`data/`) and products (`outputs/`) are not tracked in git.
+
+`-i` is a directory of L2 `*_cal.asdf` files, searched recursively. `-o` is
+where products go. Run the steps in order: each step reads the previous
+step's products.
+
+Neither the data (`data/`) nor the products (`outputs/`) are tracked in git.
+
+### What the input can contain
 
 The input directory may hold any mix of grism and direct-image L2 exposures:
-any subset of filters, several dithers, several visits, detectors or roll
-angles. Exposures are grouped by detector and roll; within a group all direct
-exposures are resampled onto one reference frame and coadded per filter, one
-source catalog is built, and its positions are mapped into each grism
-exposure through the WCS. Steps degrade gracefully with fewer filters (see
-`docs/findings.md`). `--ref` chooses the detection filter (default F106, then
-F129, F146, F158, …).
 
-## Inspection GUI (`grism_gui.py`)
-PyQt6 + pyqtgraph. Needs a display (run it on your own machine, or over X
-forwarding / VNC). The forward model is rebuilt on first use of each
-exposure (~15 s). Dark theme by default; `--theme light` for a light one.
-Uses the first available of Inter, Helvetica Neue, Segoe UI, Roboto, Fira
-Sans, DejaVu Sans (Inter recommended: https://rsms.me/inter/).
+- any subset of filters;
+- several dithers or visits;
+- several detectors or roll angles.
 
-- **Left:** source list. Subsets: `lines` (sorted by line S/N), `unvetted lines`,
-  `galaxies`, `stars`, `all`. Click a column header to sort by it (again to
-  reverse); next/previous follow the sorted order.
-- **Top:** detector overview in F106 (click to select the nearest source;
-  line sources are marked green); F106 cutout with the segmentation outline;
-  source info (four-band DN/s, contamination ratio, lines, line redshift).
-- **Middle:** for each exposure, data − background, the contamination model,
-  and the cleaned 2D spectrum. These share the wavelength axis with the 1D plot.
-- **Grism image:** the grism exposure itself, rotated so the dispersion runs
-  horizontally (x = detector y, y = detector x). Choose the exposure and what
-  to show (data − background, data, forward model, residual). Selecting a
-  source recentres and zooms on its trace (outlined, with its zeroth order
-  circled when it lands on the detector); traces that overlap it are drawn
-  dashed with their IDs. Click a trace to select its source; click the
-  direct-image cutout to select the nearest source there.
-- **Bottom:** 1D spectra of both exposures in **rest wavelength** (from the line
-  redshift), with the ±1σ band, the continuum model, the subtracted
-  contamination, and line markers coloured by family (Balmer pink, [OIII]
-  green, [OII]/[NeIII] violet, [NII]/[SII] yellow, [SIII] orange, Paschen
-  rust, HeI cyan, UV lines blue).
-- Verdicts are colour-coded in the table, on the overview markers and in the
-  header progress bar. Check the contamination panels: a "line" that sits on
-  a compact feature there (e.g. another source's zeroth order) is not real.
+Exposures are grouped by detector and roll angle, for example
+`wfi01_pa164p9`. Within a group, all direct exposures are resampled onto one
+reference frame and coadded per filter. A single source catalog is built
+from the coadd, so source IDs are common to every grism exposure in the
+group.
 
-A slim slider beside every image panel (detector overview, direct cutout,
-grism image, each 2D spectrum) sets its stretch: drag up to brighten and
-boost faint features, down to see bright structure. The slider beside the 1D
-spectrum scales its vertical range. Double-click a slider to reset it.
+With fewer filters the steps degrade gracefully, and the outputs say so.
+For example, with only one filter there is no colour information, so the
+calibration falls back to the official tables and flags the result.
 
-Every panel can be resized: drag the dividers between the source list and
-the main area, between the top row and the spectra, between the three top
-panels, between the 2D panels and the 1D spectrum, and between individual 2D
-panels. The layout and window size are remembered; **View → Reset layout**
+`--ref` chooses the detection filter. The default is F106, then F129, F146,
+F158 and so on, whichever is present first.
+
+---
+
+## How the pipeline works
+
+The example images below come from the test data set: one detector (WFI01)
+at one roll angle, with two grism exposures and two exposures each in F106,
+F146, F158 and F213. All of them can be regenerated with
+`python scripts/make_readme_figures.py -i data/L2 -o outputs`.
+
+```mermaid
+flowchart LR
+  A[L2 direct images] --> D[detect]
+  B[L2 grism images] --> T[trace]
+  D --> T --> C[calibrate] --> M[model] --> E[extract] --> L[lines] --> G[GUI]
+  D --> M
+```
+
+### 0. The data
+
+![Direct F106 coadd and one grism exposure](docs/images/01_direct_vs_grism.png)
+
+**Left panel:** the F106 direct image.
+
+**Right panel:** the same field through the grism. Every source becomes a
+vertical streak about 840 px long, because the grism disperses light along
+detector *y* with blue at the bottom. Near the top right, the brightest star in the
+field throws large diffraction and ghost structure. Streaks from
+neighbouring sources overlap wherever sources share a detector column.
+
+Before relying on the headers, `scripts/inspect_metadata.py` gives a quick
+summary of all the exposures: filters, detector, roll, pointing offsets.
+
+### 1. `detect` – coadds and the source catalog
+
+(`romangrism/frames.py`, `romangrism/detect.py`)
+
+1. **Group the exposures** by detector and roll, and pick a reference frame
+   for each group.
+2. **Resample every direct exposure** onto that frame through its gwcs WCS.
+   The interpolation is bilinear with normalised weights, so bad pixels
+   (from the DQ flags) leave holes instead of spreading.
+3. **Coadd each filter** with inverse-variance weights. Output:
+   `direct_<group>_<filter>.fits`.
+4. **Detect sources** in the reference-band coadd. The background is
+   subtracted, the image is smoothed and thresholded at 2.5σ (`--nsigma`)
+   over at least 7 pixels (`--npixels`), and blended sources are deblended.
+5. **Measure** position, shape and segment photometry (DN/s) for each source
+   in every available filter. Output: `catalog_<group>.fits` and
+   `segm_<group>.fits`.
+6. **Map positions into each grism exposure** through the WCS. Output:
+   `sources_<grism>.fits`, which keeps both the grism-frame `x`, `y` and the
+   reference-frame `x_ref`, `y_ref`.
+
+Dithers are handled here: the WCS takes care of offsets between exposures,
+and nothing downstream assumes the exposures are aligned.
+
+### 2. `trace` – where each spectrum falls (catalog-free)
+
+(`romangrism/trace.py`)
+
+The trace geometry is measured from the data, without an instrument model:
+
+1. **Choose isolated, unsaturated stars.** Stars are found from an adaptive
+   stellar locus in size–magnitude space.
+2. **Measure each star's 2D spectrum** in the grism image:
+   - the cross-dispersion centre Δx along the trace;
+   - the tilt;
+   - the blue and red edges, found from the gradient of the
+     throughput-limited profile.
+3. **Fit low-order polynomials over the detector** with a robust fit:
+   - `DX(x, y)`, the cross-dispersion offset;
+   - `TILT`;
+   - `LO`, the blue-edge offset from the source's *y*;
+   - `length`, about 836–842 px.
+
+   A model-guided re-measurement then rejects stars whose window was hit by
+   a neighbour's trace.
+
+![Trace model diagnostics](docs/images/02_trace_model.png)
+
+The top row shows the fitted Δx, blue edge and length over the detector.
+The residuals in the bottom-left panel are 0.04 px rms in Δx and 0.2 px in
+the blue edge. The bottom-middle panel shows the stacked stellar spectra
+used to find the edges.
+
+The pipeline also fits the **zeroth order**: a faint, compact image of each
+source about 1384 px below its first-order trace, carrying about 0.3 % of
+the first-order flux. It is found by stacking the residuals of bright
+sources. These spots are a major source of fake "emission lines" if they are
+left unmodelled.
+
+![Zeroth-order stack](docs/images/04_zeroth_order.png)
+
+Output: `trace_<grism>.json`, `tracestars_<grism>.fits`, `zeroth_<grism>.json`.
+
+### 3. `calibrate` – wavelength and flux scale
+
+(`romangrism/calibrate.py`, `romangrism/sensitivity.py`)
+
+The **wavelength solution** maps a pixel position *r* along the trace to a
+wavelength. It anchors the official per-detector blue-edge wavelength
+(996.8 nm for WFI01) to the measured blue edge, and uses the official
+dispersion table (about 1.08–1.09 nm per pixel) along the trace.
+
+To check the zero point, the stars' spectra are fitted with BT-Settl
+templates whose photometry matches the direct images. The stellar features
+constrain the zero point only to ±400–500 Å, so the official edge is
+adopted (see the caveats below).
+
+The **flux scale** comes from the stars' grism counts, compared with their
+templates multiplied by the official effective area. The measured response
+is about 0.95 of the official curve. Combined with the photometric
+keywords, this implies a gain of about 1.72 e/DN.
+
+![Calibration diagnostics](docs/images/03_calibration.png)
+
+**Left:** χ² of the zero point from stellar features.
+**Middle:** measured/official response for each star (grey) and the median
+(black).
+**Right:** one M dwarf, comparing the data with the template.
+
+Output: `calib_<grism>.json` and `sensitivity_<grism>.fits`. With fewer than
+two filters, the step falls back to the official curves and records a note.
+
+### 4. `model` – forward model of the whole grism image
+
+(`romangrism/forward.py`)
+
+Every source in the catalog is dispersed onto the detector:
+
+- **The image of the source** is its reference-band cutout: the F106 coadd
+  pixels inside its segment. Saturated stars use an empirical PSF instead.
+- **Its spectrum** is a smooth SED interpolated through its multi-band
+  photometry.
+- **The dispersion** uses the measured trace and wavelength solution, with a
+  wavelength-dependent blur (σ₀ ≈ 0.44 px) for the grism PSF.
+- **The zeroth order** is added at its fitted offset.
+
+The amplitude of each source is then refit to the grism data with a few
+Gauss–Seidel passes, together with:
+
+- a slowly varying column background;
+- small cross-dispersion re-centring for each source.
+
+![Forward model, full frame](docs/images/05_forward_model.png)
+
+![Forward model, zoom](docs/images/06_forward_model_zoom.png)
+
+The model removes nearly all of the overlapping continuum. What remains in
+the residual is:
+
+- emission lines, which the smooth SEDs don't contain;
+- the bright star's ghosts and spikes;
+- a few sources with strong colour gradients.
+
+Output: `fmodel_<grism>.fits` (model, residual, background extensions) and
+`unmodelled_<grism>.fits`, which lists compact residual features that are
+*not* tied to any source's trace.
+
+### 5. `extract` – 1D spectra
+
+(`romangrism/extract.py`)
+
+For each source, a 2D cutout along its trace is cleaned by subtracting all
+the *other* sources' models. A 1D spectrum is then extracted with optimal
+(Horne-style) weights, using the source's own model profile.
+
+The variance includes a 10 % uncertainty on the subtracted contamination,
+so heavily contaminated pixels are down-weighted automatically. A **sideband** spectrum, taken from just outside the trace, is
+extracted too. Lines that also appear in the sideband come from an
+unmodelled neighbour, not from this source.
+
+![Extraction example](docs/images/07_extraction.png)
+
+**Top three panels:** data − background, the neighbours' contamination
+model, and the cleaned 2D spectrum.
+**Bottom:** the extracted 1D spectrum in the rest frame, with the
+continuum model in red. The source shown, ID 1879, has an emission line at
+1.165 µm.
+
+Output: `spec1d_<grism>.fits`, one row per source with:
+
+- `WAVE`, `FLAM`, `FLAM_ERR`
+- `FLAM_MODEL` (the continuum model)
+- `COUNTS`, `COUNTS_ERR`, `MODEL`, `CONTAM`, `COVERAGE`
+- `SIDEBAND`, `SIDEBAND_ERR`
+
+### 6. `lines` – emission-line search and redshifts
+
+(`romangrism/lines.py`, `romangrism/zguess.py`)
+
+Each continuum-subtracted spectrum is searched for peaks. A candidate line
+must pass every one of these tests:
+
+| test | why |
+|---|---|
+| S/N > 5, width consistent with the PSF | not noise, not a broad continuum bump |
+| clean sideband | not a neighbour's line leaking into the aperture |
+| structure map < 1.5 at the detector position | not on a bright-star ghost or spike |
+| contamination-feature ratio < 0.5 | not a residual of a neighbour's model |
+| `n_shared == 0` | no other source has a "line" at the same detector pixel (persistence, ghosts, zeroth orders) |
+| inside the measured trace edges | not an edge-of-throughput artefact |
+| seen in ≥ 2 exposures at the same wavelength | real, not a cosmic ray or hot pixel |
+
+With a single exposure the last test is replaced by S/N ≥ 7, and the
+candidate is flagged.
+
+**Redshift hypotheses.** For every confirmed line, the pipeline scores each
+possible identification: Hα, [OIII]5007, [OII], [SIII]9531 or Lyα.
+Each score combines:
+
+- a prior on how common the line is;
+- whether the other lines expected at that redshift are present, or absent
+  where they should be detectable;
+- any line pairs found at a consistent redshift.
+
+The best identification and the alternatives are written to
+`line_candidates_<group>.fits` and `.csv`. Stars are kept in the table but
+marked `is_star`.
+
+![Rest-frame line candidates](docs/images/08_line_candidates.png)
+
+The test data set yields 52 non-stellar sources with confirmed lines. Most
+are single lines, read by default as Hα at 0.5 < z < 1.9. With one line,
+[OIII] at higher redshift is often equally plausible, and the GUI is where
+that is decided.
+
+### 7. Inspection GUI
+
+(`grism_gui.py`)
+
+![The inspection GUI](docs/images/09_gui.png)
+
+The GUI shows, for one source at a time:
+
+- **Detector overview and direct-image cutout** (top left and top centre).
+- **Catalog information and the redshift hypothesis**, with
+  Good / Maybe / Bad verdict buttons (top right).
+- **The grism exposure**, rotated so dispersion runs left to right. It zooms
+  to the selected trace, with overlapping neighbours dashed and labelled.
+- **For each exposure:** data, contamination and cleaned 2D spectra.
+- **The 1D spectra of all exposures in rest wavelength**, with the continuum
+  model, the subtracted contamination and line markers.
+
+Verdicts, visual redshifts and comments are saved to
+`outputs/inspection_<group>.fits` and `.csv`. Details are in
+[GUI reference](#gui-reference) below.
+
+---
+
+## Output files
+
+| file | step | contents |
+|---|---|---|
+| `direct_<group>_<filter>.fits` | detect | resampled inverse-variance coadd + weight |
+| `catalog_<group>.fits`, `segm_<group>.fits` | detect | source catalog (reference frame) and segmentation map |
+| `sources_<grism>.fits` | detect | catalog mapped into one grism exposure |
+| `trace_<grism>.json`, `.png` | trace | trace polynomials and diagnostics |
+| `tracestars_<grism>.fits`, `traceprofs_<grism>.npz` | trace | stars used and their profiles |
+| `zeroth_<grism>.json`, `.fits` | model | zeroth-order offset, flux fraction, stars used |
+| `calib_<grism>.json`, `.png`, `sensitivity_<grism>.fits` | calibrate | wavelength zero point, response, gain, notes |
+| `fmodel_<grism>.fits` | model | model, residual, background images |
+| `unmodelled_<grism>.fits` | model | residual features not on any trace |
+| `spec1d_<grism>.fits` | extract | 1D spectra of every source |
+| `line_candidates_<group>.fits`, `.csv` | lines | confirmed lines, identifications, redshifts |
+| `inspection_<group>.fits`, `.csv` | GUI | your verdicts |
+
+Here `<group>` is detector + roll (e.g. `wfi01_pa164p9`), and `<grism>` is
+detector + grism exposure (e.g. `wfi01_g0007`).
+
+## Caveats
+
+- **Wavelength zero point.** It relies on the official edge table. The
+  stellar check is consistent with it but only to ±400–500 Å. A planetary
+  nebula or a line-calibrated source would pin it down.
+- **Only first and zeroth orders are modelled.** Other orders, and the
+  ghosts of the brightest star, remain in the residual. The structure map
+  masks them for the line search.
+- **Morphology is assumed the same at all wavelengths.** The forward model
+  uses the reference-band morphology for every wavelength, so sources with
+  strong colour gradients leave residuals.
+- **Single-line redshifts are ambiguous.** Use the GUI to decide.
+- **Data coverage.** Tested on one detector and roll. Multi-roll data are
+  grouped separately; combining rolls is future work.
+
+See `docs/findings.md` for the full set of measurements and stress tests:
+synthetic large dithers, missing filters and single exposures.
+
+## Repository layout
+
+```
+grism_extract.py           pipeline command line (one sub-command per step)
+grism_gui.py               inspection GUI
+romangrism/                library: io, frames, detect, trace, sensitivity,
+                           calibrate, forward, extract, lines, zguess, plotting
+romangrism/refdata/        official effective areas, dispersion and edge tables,
+                           BT-Settl dwarf templates
+scripts/                   metadata summary, line-candidate plots, README figures
+docs/findings.md           detailed results log
+docs/images/               figures used in this README
+```
+
+---
+
+## GUI reference
+
+### Display
+
+The GUI is built with PyQt6 + pyqtgraph and needs a display: run it on your
+own machine, or over X forwarding or VNC. The forward model is rebuilt the
+first time each exposure is used, which takes about 15 s.
+
+**Theme.** Dark by default; `--theme light` gives a light one.
+
+**Fonts.** It uses the first available of Inter, Helvetica Neue, Segoe UI,
+Roboto, Fira Sans and DejaVu Sans. Inter is recommended:
+https://rsms.me/inter/. Fonts default to 125 %. Use the **Format** menu (or
+`Ctrl+=` / `Ctrl+-` / `Ctrl+0`) to make them larger, smaller or reset them.
+The size is remembered between sessions.
+
+**Layout.** Every panel can be resized by dragging the dividers:
+
+- between the source list and the main area;
+- between the top row, the grism image and the spectra;
+- between the three top panels;
+- between the 2D panels and the 1D spectrum;
+- between individual 2D panels.
+
+The layout and window size are remembered. **View → Reset layout**
 (`Ctrl+Shift+R`) restores the defaults.
 
-Fonts default to 125 %; use the **Format** menu (or `Ctrl+=` / `Ctrl+-` /
-`Ctrl+0`) to make them larger, smaller or reset them. The size is remembered
-between sessions.
+**Stretch.** Every image panel has a slim slider beside it: the detector
+overview, the direct cutout, the grism image and each 2D spectrum. Drag up
+to brighten and boost faint features, or down to see bright structure. The
+slider beside the 1D spectrum scales its vertical range. Double-click a
+slider to reset it.
 
-Keys: `→`/`n` next, `←`/`p` previous; `g`/`m`/`b` verdict good / maybe / bad
-(saved at once, then moves on); click a feature in the 1D plot, then
-`h` Hα, `o` [OIII]5007, `2` [OII], `l` Lyα, `e` Hβ, `s` [SIII]9531 to set z
-from it; `r` rest / observed; `1`/`3`/`5` 1D smoothing; `d` 2D smoothing;
-`Ctrl+S` save. The redshift box and the hypothesis menu also set z. Press
-Enter in the comment box to return to the plots.
-Verdicts go to `outputs/inspection_<group>.fits` and `.csv` (ID, group,
-RA/Dec, reference-frame x/y, number of exposures, z_visual, line ID, verdict,
-comment, time, calibration version) and are reloaded on the next start.
-With several groups (detectors / roll angles), choose one with `--group`.
+### Source list
 
-Batch screenshot (no display needed):
-`QT_QPA_PLATFORM=offscreen python grism_gui.py -i data/L2 -o outputs --start 1276 --screenshot out.png`
+The source list has these subsets:
+
+- `lines` (sorted by line S/N)
+- `unvetted lines`
+- `galaxies`
+- `stars`
+- `all`
+
+Click a column header to sort by it, and click again to reverse.
+Next/previous follow the sorted order.
+
+### Selecting sources
+
+- Click in the detector overview to select the nearest source. Line
+  sources are marked.
+- Click in the direct-image cutout to select the nearest source there.
+- Click a trace in the grism image to select its source.
+
+### Grism image
+
+Choose the exposure and what to show: data − background, data, the forward
+model or the residual. The selected trace is outlined, and its zeroth order
+is circled when it lands on the detector. Traces that overlap it are dashed
+and labelled; the "Overlapping traces" button switches them on and off.
+Drag to pan and use the wheel to zoom.
+
+### 1D spectrum
+
+Line markers are coloured by family:
+
+| colour | lines |
+|---|---|
+| pink | Balmer |
+| green | [OIII] |
+| violet | [OII], [NeIII] |
+| yellow | [NII], [SII] |
+| orange | [SIII] |
+| rust | Paschen |
+| cyan | HeI |
+| blue | UV lines |
+
+Check the contamination panels too: a "line" that sits on a compact feature
+there (another source's zeroth order, say) is not real.
+
+### Keys
+
+| key | action |
+|---|---|
+| `→` / `n`, `←` / `p` | next / previous source |
+| `g` / `m` / `b` | verdict good / maybe / bad (saved at once, then moves on) |
+| click a feature, then `h` `o` `2` `l` `e` `s` | set z with that feature as Hα, [OIII]5007, [OII], Lyα, Hβ, [SIII]9531 |
+| `r` | rest / observed wavelength |
+| `1` / `3` / `5` | 1D smoothing |
+| `d` | 2D smoothing |
+| `Ctrl+S` | save |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | font size |
+| `Ctrl+Shift+R` | reset layout |
+
+The redshift box and the hypothesis menu also set z. Press Enter in the
+comment box to return to the plots.
+
+### Saved verdicts
+
+Verdicts go to `outputs/inspection_<group>.fits` and `.csv` and are reloaded
+on the next start. Each row holds:
+
+- ID, group, RA/Dec, reference-frame x/y
+- number of exposures
+- `z_visual` and the line ID
+- verdict and comment
+- time and calibration version
+
+### Command line
+
+| option | meaning |
+|---|---|
+| `-i`, `-o` | input and output directories, as for the pipeline |
+| `--group` | choose one group when there are several detectors or rolls |
+| `--subset` | starting source list |
+| `--start ID` | open at this source |
+| `--theme dark\|light` | colour theme |
+| `--screenshot FILE` | render one view to a PNG and exit |
+
+For a batch screenshot with no display:
+
+```bash
+QT_QPA_PLATFORM=offscreen python grism_gui.py -i data/L2 -o outputs --start 1879 --screenshot out.png
+```
