@@ -9,3 +9,4 @@ matplotlib
 gdown
 PyQt6
 pyqtgraph
+packaging

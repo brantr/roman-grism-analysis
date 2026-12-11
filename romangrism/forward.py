@@ -12,7 +12,6 @@ Each source:
     adopted wavelength map lambda(r'), and the official grism response x a
     global throughput ratio.
 """
-import json
 import os
 
 import asdf
@@ -23,6 +22,7 @@ from . import CALIB_VERSION
 from . import refdata
 from . import sensitivity as sv
 from . import trace as tr
+from .util import load_json, nan_ok
 
 NROW = 880          # rows of each dispersed kernel (trace ~840 + margin)
 RPAD = 20           # rows before the blue edge included in the kernel
@@ -415,7 +415,7 @@ def column_background(resid, mask, block=128, xsmooth=3):
     r = np.where(mask, np.nan, resid)
     for b in range(nb):
         sl = slice(b * block, min((b + 1) * block, ny))
-        with np.errstate(all="ignore"):
+        with nan_ok():     # fully masked columns -> NaN, filled below
             med[b] = np.nanmedian(r[sl], axis=0)
     # fill gaps along y with neighbours, then smooth in x
     for j in range(nx):
@@ -451,15 +451,15 @@ def run(p, name, outdir="outputs", nrefine=400, ratio=0.95, niter=2,
 
     t = Table.read(os.path.join(outdir, f"sources_{name}.fits"))
     ref, ref_sub, segm = load_reference(outdir, t)
-    models = json.load(open(os.path.join(outdir, f"trace_{name}.json")))[
+    models = load_json(os.path.join(outdir, f"trace_{name}.json"))[
         "models"]
-    cal = json.load(open(os.path.join(outdir, f"calib_{name}.json")))
+    cal = load_json(os.path.join(outdir, f"calib_{name}.json"))
     lam_blue = cal["adopted"]["lam_blue_edge_A"]
     jy = band_conversions({b: d["path"] for b, d in p["direct"].items()})
     thr = sv.Throughputs(p["detector"])
 
     zfile = os.path.join(outdir, f"zeroth_{name}.json")
-    zeroth = json.load(open(zfile)) if (use_zeroth and os.path.exists(
+    zeroth = load_json(zfile) if (use_zeroth and os.path.exists(
         zfile)) else None
     fm = ForwardModel(t, segm, ref_sub, models, jy, lam_blue, thr,
                       ratio=ratio, zeroth=zeroth)

@@ -11,7 +11,6 @@ source's own model as the cross-dispersion profile at each row (Horne
     f(row) = sum(P * sci / var) / sum(P^2 / var),  P = own / sum(own)
 in DN/s per row, converted to f_lambda with the adopted response.
 """
-import json
 import os
 
 import numpy as np
@@ -21,6 +20,7 @@ from . import forward as fw
 from . import io as rio
 from . import sensitivity as sv
 from . import trace as tr
+from .util import load_json, nan_ok
 
 RP_GRID = np.arange(-20, 860)        # row offsets r' from the blue edge
 CONTAM_FRAC = 0.10                   # fractional uncertainty of the
@@ -36,10 +36,10 @@ def load_model(p, name, outdir="outputs"):
     from . import detect as det
     t = Table.read(os.path.join(outdir, f"sources_{name}.fits"))
     ref, ref_sub, segm = fw.load_reference(outdir, t)
-    models = json.load(open(os.path.join(outdir, f"trace_{name}.json")))[
+    models = load_json(os.path.join(outdir, f"trace_{name}.json"))[
         "models"]
-    cal = json.load(open(os.path.join(outdir, f"calib_{name}.json")))
-    zeroth = json.load(open(os.path.join(outdir, f"zeroth_{name}.json")))
+    cal = load_json(os.path.join(outdir, f"calib_{name}.json"))
+    zeroth = load_json(os.path.join(outdir, f"zeroth_{name}.json"))
     jy = fw.band_conversions({b: d["path"] for b, d in p["direct"].items()})
     thr = sv.Throughputs(p["detector"])
     fmh = fits.getheader(os.path.join(outdir, f"fmodel_{name}.fits"))
@@ -174,9 +174,15 @@ def run(p, name, outdir="outputs", idx=None, verbose=True):
             sb.append(fs)
             sbv.append(fse ** 2)
         if sb:
-            out["SIDEBAND"][k] = np.nanmean(sb, axis=0)
-            out["SIDEBAND_ERR"][k] = np.sqrt(np.nanmean(sbv, axis=0)
-                                             / len(sb))
+            # mean of the sidebands that have data at each row; the error
+            # of a mean of n independent values is sqrt(sum var) / n
+            sb, sbv = np.array(sb), np.array(sbv)
+            ok = np.isfinite(sb) & np.isfinite(sbv)
+            n = ok.sum(0)
+            with nan_ok():     # rows with no sideband data -> NaN
+                out["SIDEBAND"][k] = np.where(ok, sb, 0).sum(0) / n
+                out["SIDEBAND_ERR"][k] = (np.sqrt(np.where(ok, sbv, 0)
+                                                  .sum(0)) / n)
         if verbose and k % 1000 == 0:
             print(f"    {k}/{len(idx)}")
     # summary columns

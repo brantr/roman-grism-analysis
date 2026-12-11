@@ -26,6 +26,7 @@ from astropy.table import Table
 
 from . import CALIB_VERSION
 from . import io as rio
+from .util import nan_ok
 
 # Nominal central wavelengths (microns), Roman WFI reference information
 LAMBDA_C = {"F062": 0.620, "F087": 0.869, "F106": 1.060, "F129": 1.293,
@@ -251,6 +252,8 @@ def edges(rows, flux, smooth=5, inner=(8, 30), min_len=500):
         # sign=+1: rising edge (inside is at larger index)
         ins = slice(i + sign * inner[0], i + sign * inner[1], sign)
         out = slice(i - sign * inner[0], i - sign * inner[1], -sign)
+        if fs[ins].size == 0 or fs[out].size == 0:
+            return np.nan        # edge runs off the measured rows
         lin, lout = np.median(fs[ins]), np.median(fs[out])
         half = 0.5 * (lin + lout)
         j0, j1 = max(i - 15, 1), min(i + 15, len(fs) - 1)
@@ -475,8 +478,9 @@ def fit_from_files(p, catfile, outdir="outputs", name="trace",
     # bin rows to raise S/N per regression
     nb = len(grid) // rowbin
     gb = grid[:nb * rowbin].reshape(nb, rowbin).mean(1)
-    pb = np.nanmean(profs[:, :nb * rowbin].reshape(len(W), nb, rowbin),
-                    axis=2)
+    with nan_ok():     # bins with no measured rows stay NaN
+        pb = np.nanmean(profs[:, :nb * rowbin].reshape(len(W), nb, rowbin),
+                        axis=2)
     rows_fit_b = gb[(gb > lo_med + 40) & (gb < hi_med - 40)]
     wl = None
     if cb is not None and use_wl.sum() >= 6:
@@ -604,14 +608,16 @@ def _plots(G, use, W, use_wl, models, grid, profs, wl, res, path):
         return
     b = wl["b"]
     Pu = profs[use_wl]
-    P = Pu / np.nanmedian(Pu[:, (grid > -450) & (grid < 250)],
-                          axis=1)[:, None]
+    with nan_ok():     # plot only: columns without data stay NaN
+        P = Pu / np.nanmedian(Pu[:, (grid > -450) & (grid < 250)],
+                              axis=1)[:, None]
+        Pmed = np.nanmedian(P, axis=0)
     cmap = plt.get_cmap("coolwarm")
     for k in np.argsort(b):
         a.plot(grid, P[k], color=cmap((b[k] - b.min()) / max(np.ptp(b),
                                                               1e-6)),
                lw=0.8)
-    a.plot(grid, np.nanmedian(P, axis=0), "k", lw=2)
+    a.plot(grid, Pmed, "k", lw=2)
     a.set_ylim(-0.3, 2.5)
     a.set_xlabel("row offset from source y")
     a.set_title("wavelength-sample traces, 10-row bins (blue->red colour)")

@@ -9,6 +9,7 @@ confirmed; candidates at the position of another source's zeroth order
 are flagged.
 """
 import numpy as np
+from .util import load_json
 from scipy.ndimage import median_filter
 
 # vacuum rest wavelengths (Angstrom)
@@ -165,7 +166,6 @@ def trace_xy(t, i, models, rprime, xshift=0.0):
 # ---------------------------------------------------------------- driver
 def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0):
     """Line candidates in one exposure, with all rejection diagnostics."""
-    import json
     import os
 
     from astropy.io import fits
@@ -176,10 +176,10 @@ def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0):
     t = Table.read(os.path.join(outdir, f"sources_{name}.fits"))
     # search only inside the adopted bandpass edges (the trace ends are
     # sharp cutoffs that imperfect models turn into line-like residuals)
-    cal = json.load(open(os.path.join(outdir, f"calib_{name}.json")))
+    cal = load_json(os.path.join(outdir, f"calib_{name}.json"))
     lam_range = (float(cal["adopted"]["lam_blue_edge_A"]),
                  float(cal["adopted"]["lam_red_edge_predicted_A"]))
-    mdl = json.load(open(os.path.join(outdir, f"trace_{name}.json")))[
+    mdl = load_json(os.path.join(outdir, f"trace_{name}.json"))[
         "models"]
     R = fits.getdata(os.path.join(outdir, f"fmodel_{name}.fits"),
                      "RESIDUAL")

@@ -13,6 +13,7 @@ from . import io as rio
 from . import refdata
 from . import sensitivity as sv
 from . import trace as tr
+from .util import load_json, nan_ok
 
 
 def star_spectra(t, g, bad, models, grid, tmpl, offsets=None,
@@ -53,7 +54,7 @@ def star_spectra(t, g, bad, models, grid, tmpl, offsets=None,
             continue
         rp = m["rows"] - lo
         n = len(rp) // rowbin * rowbin
-        with np.errstate(invalid="ignore"):
+        with nan_ok():     # bins with no good rows stay NaN
             f = np.nanmean(m["flux"][:n].reshape(-1, rowbin), 1)
         fe = np.sqrt(np.nansum(m["ferr"][:n].reshape(-1, rowbin) ** 2,
                                1)) / rowbin
@@ -71,7 +72,7 @@ def star_spectra(t, g, bad, models, grid, tmpl, offsets=None,
 
 def run(p, name, outdir="outputs", length=None, make_plots=True):
     det = p["detector"]
-    tres = json.load(open(os.path.join(outdir, f"trace_{name}.json")))
+    tres = load_json(os.path.join(outdir, f"trace_{name}.json"))
     models = tres["models"]
     if length is None:
         # field-centre value of the fitted trace-length model

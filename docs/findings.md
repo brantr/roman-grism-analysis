@@ -449,3 +449,44 @@ table's `is_star`, and the GUI.
 
 **Line search edges:** two "lines" at ≈ 19050 Å were the red cutoff of the trace. Candidates are now searched only
 between the adopted blue edge and the predicted red edge (`calib_*.json`), 200 Å inside each.
+
+## Run-time warnings audit (issue #7)
+
+The full pipeline now runs with no warnings, even with `python -W always`.
+Each warning was traced to its source and checked for any effect on the
+results:
+
+- **photutils 3.x deprecations** (`npixels`, `nlevels`, `progress_bar`,
+  `xcentroid`/`ycentroid`, `segment_fluxerr`). The code now uses the new
+  names on photutils ≥ 3.0 and the old ones before that. The catalog is
+  identical.
+- **astropy `nan_treatment='interpolate'`** in the detection smoothing.
+  These NaNs only occur in bad-pixel regions larger than the kernel. They
+  were already set to 0 and masked from detection, so this one warning is
+  silenced, with an explanation in the code.
+- **numpy empty / all-NaN slices.** Found in:
+  - the trace edge refinement (an edge running off the measured rows);
+  - the binned stellar profiles;
+  - calibration row bins;
+  - column-background blocks that are fully masked;
+  - the trace plot.
+
+  In every case NaN ("no data") was the intended result and was already
+  handled downstream. These calls now say so explicitly, through
+  `romangrism.util.nan_ok`.
+- **zguess `amp/snr`.** The division is now done only where S/N is finite
+  and non-zero.
+- **Unclosed JSON files and an over-long FITS card comment.** Fixed.
+
+Products before and after the change were compared:
+
+- The catalog, trace, zeroth-order and calibration solutions, and every
+  spectrum column are bit-identical, with one exception.
+- The exception is `SIDEBAND_ERR`, which had a real bug: where only one
+  of the two sidebands had data, the error was divided by 2 instead of 1,
+  making it √2 too small. That affected about 1 % of sideband pixels.
+- The line-candidate table is identical (58 lines, 52 non-stellar
+  sources).
+
+The GUI shows one remaining DeprecationWarning, raised inside pyqtgraph
+itself under numpy ≥ 2.5. It goes away with a pyqtgraph update.

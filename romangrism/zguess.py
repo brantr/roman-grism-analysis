@@ -71,8 +71,9 @@ def line_measure(wave, flux, err, sigma_rows):
     flux, integrated over the profile)."""
     cont = L.continuum(flux)
     amp, snr = L.matched_filter(flux, err, cont, sigma_rows)
-    aerr = np.where(np.isfinite(snr) & (snr != 0), np.abs(amp / snr),
-                    np.nan)
+    good = np.isfinite(snr) & (snr != 0)
+    aerr = np.full(np.shape(amp), np.nan)
+    aerr[good] = np.abs(np.asarray(amp)[good] / np.asarray(snr)[good])
     return amp, aerr, cont
 
 

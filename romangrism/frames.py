@@ -194,7 +194,9 @@ def build_direct(group, outdir, verbose=True):
         hdr = fits.Header()
         hdr["GROUP"] = group["name"]
         hdr["FILTER"] = filt
-        hdr["REFPATH"] = (group["ref_meta"]["path"], "reference-frame exposure")
+        # long paths leave no room for an inline comment on the card
+        hdr["REFPATH"] = group["ref_meta"]["path"]
+        hdr.add_comment("REFPATH: reference-frame exposure")
         hdr["NCOMBINE"] = len(metas)
         hdr["EXPTIME"] = float(sum(m["exptime"] for m in metas))
         for k, (fn, dx, dy) in enumerate(info):

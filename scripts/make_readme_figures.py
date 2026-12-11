@@ -8,7 +8,6 @@ PNGs into docs/images/ (committed to the repository); the GUI screenshot is
 rendered off-screen.
 """
 import argparse
-import json
 import os
 import shutil
 import subprocess
@@ -51,6 +50,7 @@ def main():
     import grism_extract as ge
     from romangrism import frames as fr
     from romangrism import io as rio
+    from romangrism.util import load_json
     style(plt)
     os.makedirs(a.dest, exist_ok=True)
     ps = ge.plan(a.datadir)
@@ -92,7 +92,7 @@ def main():
     R = np.nan_to_num(F["RESIDUAL"].data)
     M = F["MODEL"].data
     B = F["BACKGROUND"].data
-    z = json.load(open(os.path.join(a.outdir, f"zeroth_{name}.json")))
+    z = load_json(os.path.join(a.outdir, f"zeroth_{name}.json"))
     tot = np.asarray(t["fm_counts_total"])
     D = np.nan_to_num(g.data) - B
     hx, hy = 40, 40

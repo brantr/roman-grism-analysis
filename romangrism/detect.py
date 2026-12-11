@@ -1,12 +1,43 @@
 """Source detection, segmentation and multiband photometry on the direct
 images, without any input catalog."""
+import warnings
+
 import numpy as np
 from astropy.convolution import convolve
 from astropy.stats import SigmaClip
 from astropy.table import Table
+from astropy.utils.exceptions import AstropyUserWarning
+from packaging.version import Version
+import photutils
 from photutils.background import Background2D, MedianBackground
 from photutils.segmentation import (SourceCatalog, deblend_sources,
                                     detect_sources, make_2dgaussian_kernel)
+
+# photutils 3.0 renamed npixels/nlevels -> n_pixels/n_levels and the
+# catalog attributes xcentroid/ycentroid/segment_fluxerr -> x_centroid/
+# y_centroid/segment_flux_err; 3.1 deprecated progress_bar. Use whichever
+# this installation expects.
+_PU = Version(photutils.__version__)
+_NPIX = "n_pixels" if _PU >= Version("3.0") else "npixels"
+_NLEV = "n_levels" if _PU >= Version("3.0") else "nlevels"
+_DEBLEND_EXTRA = {} if _PU >= Version("3.1") else {"progress_bar": False}
+
+
+def _attr(cat, new, old):
+    return getattr(cat, new) if _PU >= Version("3.0") else getattr(cat, old)
+
+
+def _smooth(sub, kern, bad):
+    """Convolve the background-subtracted image with the detection kernel,
+    interpolating over bad pixels. Bad regions larger than the kernel
+    (detector gaps, saturated cores) have no good pixels to interpolate
+    from and come back NaN; astropy warns about that. Those pixels are set
+    to 0 and are excluded from detection through `mask=bad` anyway, so the
+    warning carries no information here and is silenced."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=AstropyUserWarning,
+                                message="nan_treatment='interpolate'")
+        return np.nan_to_num(convolve(sub, kern, mask=bad))
 
 
 def background(img, box=64, filt=5, mask=None):
@@ -27,18 +58,20 @@ def detect(img, nsigma=2.5, npixels=7, fwhm=2.0, deblend=True):
     # second pass with detected sources masked gives a cleaner background
     sub = np.nan_to_num(img.data - bkg)
     kern = make_2dgaussian_kernel(fwhm, size=5)
-    conv = np.nan_to_num(convolve(sub, kern, mask=img.bad))
-    segm0 = detect_sources(conv, nsigma * rms, npixels=npixels,
-                           mask=img.bad)
+    conv = _smooth(sub, kern, img.bad)
+    segm0 = detect_sources(conv, nsigma * rms, mask=img.bad,
+                           **{_NPIX: npixels})
     if segm0 is not None:
         grow = segm0.make_source_mask(size=11)
         bkg, rms = background(img, mask=grow)
         sub = np.nan_to_num(img.data - bkg)
-        conv = np.nan_to_num(convolve(sub, kern, mask=img.bad))
-    segm = detect_sources(conv, nsigma * rms, npixels=npixels, mask=img.bad)
+        conv = _smooth(sub, kern, img.bad)
+    segm = detect_sources(conv, nsigma * rms, mask=img.bad,
+                          **{_NPIX: npixels})
     if deblend:
-        segm = deblend_sources(conv, segm, npixels=npixels, nlevels=32,
-                               contrast=0.005, progress_bar=False)
+        segm = deblend_sources(conv, segm, contrast=0.005,
+                               **{_NPIX: npixels, _NLEV: 32},
+                               **_DEBLEND_EXTRA)
     return segm, sub, rms, conv
 
 
@@ -54,8 +87,8 @@ def catalog(ref, segm, sub, rms, conv, others=None, radii=(2.0, 4.0)):
                         mask=ref.bad, wcs=ref.wcs)
     t = Table()
     t["id"] = cat.labels
-    t["x"] = cat.xcentroid
-    t["y"] = cat.ycentroid
+    t["x"] = _attr(cat, "x_centroid", "xcentroid")
+    t["y"] = _attr(cat, "y_centroid", "ycentroid")
     sky = ref.wcs(np.asarray(t["x"]), np.asarray(t["y"]))
     t["ra"], t["dec"] = sky[0], sky[1]
     t["area"] = cat.area.value
@@ -68,7 +101,7 @@ def catalog(ref, segm, sub, rms, conv, others=None, radii=(2.0, 4.0)):
     t["bbox_xmax"] = cat.bbox_xmax
     band = ref.element
     t[f"flux_{band}"] = cat.segment_flux
-    t[f"fluxerr_{band}"] = cat.segment_fluxerr
+    t[f"fluxerr_{band}"] = _attr(cat, "segment_flux_err", "segment_fluxerr")
     for r in radii:
         f, fe = cat.circular_photometry(r)
         t[f"apflux{r:g}_{band}"] = f
@@ -88,7 +121,8 @@ def catalog(ref, segm, sub, rms, conv, others=None, radii=(2.0, 4.0)):
                        + np.clip(osub, 0, None) / max(img.exptime, 1.0))
         oc = SourceCatalog(osub, segm, error=oerr, mask=img.bad)
         t[f"flux_{el}"] = oc.segment_flux
-        t[f"fluxerr_{el}"] = oc.segment_fluxerr
+        t[f"fluxerr_{el}"] = _attr(oc, "segment_flux_err",
+                                   "segment_fluxerr")
         for r in radii:
             f, fe = oc.circular_photometry(r)
             t[f"apflux{r:g}_{el}"] = f
