@@ -270,5 +270,5 @@ def _plot(stars, scans, Lg, sens, thr, lam_blue, res, path):
         a.set_ylabel("DN/s per row")
         a.legend(fontsize=8)
     plt.tight_layout()
-    plt.savefig(path, dpi=60)
+    plt.savefig(path, dpi=110)
     plt.close(fig)

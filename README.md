@@ -559,8 +559,19 @@ The GUI shows, for one source at a time:
   model, the subtracted contamination and line markers.
 
 Verdicts, visual redshifts and comments are saved to
-`outputs/inspection_<group>.fits` and `.csv`. Details are in
-[GUI reference](#gui-reference) below.
+`outputs/inspection_<group>.fits` and `.csv`.
+
+Tabs along the top switch between the inspector and four report views:
+- **Forward model:** a whole grism exposure as data − background, model
+  and residual, side by side. The three panels zoom and pan together.
+- **Line limits:** the line-flux sensitivity figure.
+- **Calibration:** each exposure's calibration figure, with the adopted
+  solution.
+- **Photo-z vs grism:** the photo-z comparison figure.
+
+![Forward-model tab](docs/images/13_gui_forward_model.png)
+
+Details are in [GUI reference](#gui-reference) below.
 
 ---
 
@@ -746,7 +757,8 @@ grism_extract.py           pipeline command line (one sub-command per step)
 grism_gui.py               inspection GUI
 romangrism/                library: io, frames, detect, trace, sensitivity,
                            calibrate, forward, extract, lines, zguess,
-                           linelimits, photoz, plotting
+                           linelimits, photoz, plotting, reportfigs
+                           (report figures shared by the scripts and the GUI)
 romangrism/refdata/        official effective areas, dispersion and edge tables,
                            BT-Settl dwarf templates
 scripts/                   metadata summary, line-candidate, line-limit and
@@ -816,6 +828,48 @@ Next/previous follow the sorted order.
 - Click in the direct image to select the nearest source there.
 - Click a trace in either grism panel to select its source.
 
+### Tabs
+
+The tab bar under the title switches views. `Ctrl+1` … `Ctrl+5` select
+the tabs in order. Each report tab is built the first time it is opened.
+The inspector's single-key shortcuts (verdicts, line keys, navigation)
+work only on the Inspector tab, so a key pressed on another tab never
+records a verdict.
+
+| tab | what it shows | needs |
+|---|---|---|
+| **Inspector** | the source-by-source view described above | the pipeline up to `lines` |
+| **Forward model** | data − background, forward model and residual of a whole grism exposure (detector orientation). See below | `model` |
+| **Line limits** | the line-flux sensitivity figure: limits vs wavelength by source size, completeness, recovery vs predicted S/N, noise calibration. The title gives the grism files and exposure times | `limits` |
+| **Calibration** | the `calibrate` figure of the chosen exposure: wavelength zero point from stellar features, measured/official response, one star's fit. A summary line gives the number of stars, band edges, dispersion, trace length, response ratio and gain | `calibrate` |
+| **Photo-z vs grism** | photo-z against grism redshift, the p(z) calibration curve, and p(z) of the ambiguous single-line sources with their line hypotheses | `photoz` |
+
+When a tab's products are missing, it says which step to run.
+
+**Figure tabs** (Line limits and Photo-z vs grism) are drawn live from the
+products, with matplotlib's toolbar: home, back/forward, pan, zoom to
+rectangle, subplot spacing and **save** (PNG, PDF, SVG and so on). The
+figures re-lay themselves out when the window is resized.
+
+**Calibration tab.** Choose the exposure at the top. Use the wheel to
+zoom and drag to pan; double-click to fit the figure.
+
+**Forward model tab:**
+- **Choose the exposure** at the top. The model is built on first use,
+  about 15 s. The header shows the residual's robust rms against the
+  data's.
+- **Three panels move together:** zooming or panning any of them moves
+  the other two.
+- **One stretch for all three.** The slider at the right sets it, from
+  the data's distribution, so model and residual are directly
+  comparable. Double-click the slider to reset it.
+- **The selected source's trace is outlined** in all three panels, with
+  its zeroth order circled. It follows the selection in the inspector.
+- **Click a trace to select its source.** **Open in Inspector** (or
+  `Ctrl+1`) switches to the inspector for that source.
+- **Go to selected** zooms to the selected trace; **Full frame** shows the
+  whole detector.
+
 ### Linked image panels
 
 The direct image, the same-frame grism panel and the rotated grism panel
@@ -872,6 +926,7 @@ there (another source's zeroth order, say) is not real.
 | `Ctrl+S` | save |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | font size |
 | `Ctrl+Shift+R` | reset layout |
+| `Ctrl+1` … `Ctrl+5` | switch tab: Inspector, Forward model, Line limits, Calibration, Photo-z vs grism |
 | `v` | reset the image views |
 | `Ctrl+L` | link / unlink the image panels |
 

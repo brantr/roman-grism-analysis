@@ -124,6 +124,15 @@ def stylesheet(T, family, sc=1.0):
         font-size: {z(10)}; }}
     QFrame#card {{ background: {T['panel']}; border: 1px solid {T['border']};
         border-radius: 10px; }}
+    QTabWidget::pane {{ border: none; top: -1px; }}
+    QTabBar::tab {{ background: transparent; color: {T['muted']};
+        padding: 6px 16px; margin-right: 4px; border: none;
+        border-bottom: 2px solid transparent; font-size: {z(10)}; }}
+    QTabBar::tab:selected {{ color: {T['text']};
+        border-bottom: 2px solid {T['accent']}; font-weight: 600; }}
+    QTabBar::tab:hover {{ color: {T['text']}; }}
+    QFrame#paper {{ background: #ffffff; border: 1px solid {T['border']};
+        border-radius: 8px; }}
     QLabel#title {{ font-size: {z(15)}; font-weight: 600; color: {T['text']}; }}
     QLabel#subtitle {{ color: {T['muted']}; font-size: {z(9.5)}; }}
     QLabel#panellabel {{ color: {T['muted']}; font-size: {z(8.5)}; }}
@@ -537,7 +546,21 @@ class Inspector(QtWidgets.QMainWindow):
         outer.addLayout(hdr)
 
         split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
-        outer.addWidget(split, 1)
+        # tabs: the inspector, then report views built on first use
+        self.tabs = QtWidgets.QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.addTab(split, "Inspector")
+        self._tab_builders = {}
+        for name, fn in (("Forward model", self._tab_forward_model),
+                         ("Line limits", self._tab_line_limits),
+                         ("Calibration", self._tab_calibration),
+                         ("Photo-z vs grism", self._tab_photoz)):
+            holder = QtWidgets.QWidget()
+            QtWidgets.QVBoxLayout(holder).setContentsMargins(0, 6, 0, 0)
+            idx = self.tabs.addTab(holder, name)
+            self._tab_builders[idx] = (fn, holder)
+        self.tabs.currentChanged.connect(self._tab_changed)
+        outer.addWidget(self.tabs, 1)
 
         # left: subset + table
         lw = QtWidgets.QVBoxLayout()
@@ -809,7 +832,13 @@ class Inspector(QtWidgets.QMainWindow):
             sc[k] = (lambda k=k: self._line_key(k))
         for key, fn in sc.items():
             s = QtGui.QShortcut(QtGui.QKeySequence(key), self)
-            s.activated.connect(fn)
+            # inspector keys act only on the inspector tab (so that typing
+            # "g" on another tab never records a verdict)
+            s.activated.connect(lambda fn=fn: fn() if
+                                self.tabs.currentIndex() == 0 else None)
+        for i in range(5):
+            s = QtGui.QShortcut(QtGui.QKeySequence(f"Ctrl+{i + 1}"), self)
+            s.activated.connect(lambda i=i: self.tabs.setCurrentIndex(i))
 
     # ------------------------------------------------------- grism panel
     GR_TYPES = ["data − background", "data", "model", "residual"]
@@ -1067,6 +1096,348 @@ class Inspector(QtWidgets.QMainWindow):
         self._select_id(int(self.S.spec[0]["ID"][k]))
 
 
+
+    # ------------------------------------------------------- report tabs
+    def _tab_changed(self, idx):
+        b = self._tab_builders.pop(idx, None)
+        if b is None:
+            if idx == 1 and hasattr(self, "fm_view"):
+                self._fm_draw()
+            return
+        fn, holder = b
+        self.status.showMessage("Building the view…")
+        QtWidgets.QApplication.processEvents()
+        try:
+            w = fn()
+        except Exception as err:          # never break the inspector
+            w = self._tab_message(f"Could not build this view:\n{err}")
+        holder.layout().addWidget(w)
+        self.status.showMessage(self.HELP)
+
+    def _tab_message(self, text):
+        lab = QtWidgets.QLabel(text)
+        lab.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        lab.setWordWrap(True)
+        lab.setObjectName("subtitle")
+        lab.setTextInteractionFlags(
+            QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        return lab
+
+    def _mpl_tab(self, make, caption):
+        """A card holding a matplotlib figure (with the zoom/pan/save
+        toolbar) drawn by `make(fig)` on a white page."""
+        from matplotlib.backends.backend_qtagg import (FigureCanvasQTAgg,
+                                                       NavigationToolbar2QT)
+        from matplotlib.figure import Figure
+        # screen resolution: the canvas sets the figure size from its pixel
+        # size, so fonts keep their point sizes (matplotlibrc may say 200)
+        dpi = QtWidgets.QApplication.primaryScreen().logicalDotsPerInch()
+        fig = Figure(figsize=(13, 9), dpi=dpi)
+        make(fig)
+        canvas = FigureCanvasQTAgg(fig)
+        canvas.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding,
+                             QtWidgets.QSizePolicy.Policy.Expanding)
+        paper = QtWidgets.QFrame()
+        paper.setObjectName("paper")
+        pl_ = QtWidgets.QVBoxLayout(paper)
+        pl_.setContentsMargins(8, 8, 8, 8)
+        pl_.addWidget(canvas, 1)
+        box = QtWidgets.QVBoxLayout()
+        bar = QtWidgets.QHBoxLayout()
+        tb = NavigationToolbar2QT(canvas, None)
+        tb.setIconSize(QtCore.QSize(18, 18))
+        bar.addWidget(tb)
+        bar.addStretch(1)
+        cap = QtWidgets.QLabel(caption)
+        cap.setObjectName("subtitle")
+        bar.addWidget(cap)
+        box.addLayout(bar)
+        box.addWidget(paper, 1)
+        return card(box)
+
+    def _tab_line_limits(self):
+        from romangrism import reportfigs as rf
+        g = self.S.group
+        if not os.path.exists(os.path.join(self.S.outdir,
+                                           f"line_limits_{g}.fits")):
+            return self._tab_message(
+                "No line-flux sensitivity products for this group.\n\n"
+                "Run:  python grism_extract.py limits -i <input> -o "
+                f"{self.S.outdir}")
+        return self._mpl_tab(lambda fig: rf.line_limits_figure(
+            self.S.outdir, g, fig), "from line_limits / line_completeness "
+            "/ line_fluxes products · toolbar: zoom, pan, save")
+
+    def _tab_photoz(self):
+        from romangrism import reportfigs as rf
+        g = self.S.group
+        if not os.path.exists(os.path.join(self.S.outdir,
+                                           f"photoz_specz_{g}.fits")):
+            return self._tab_message(
+                "No photo-z comparison for this group.\n\n"
+                "Run:  python grism_extract.py photoz -i <input> -o "
+                f"{self.S.outdir}   (after lines)")
+
+        def make(fig):
+            fig.set_size_inches(14, 5.2)
+            rf.photoz_specz_figure(self.S.outdir, g, fig)
+        return self._mpl_tab(make, "from photoz_specz / photoz products · "
+                             "toolbar: zoom, pan, save")
+
+    def _tab_calibration(self):
+        """The calibration figures written by `grism_extract.py
+        calibrate`, one per exposure, with the adopted solution."""
+        box = QtWidgets.QVBoxLayout()
+        top = QtWidgets.QHBoxLayout()
+        self.cal_exp = QtWidgets.QComboBox()
+        self.cal_exp.addItems([f"exposure {e + 1}  ({n})"
+                               for e, n in enumerate(self.S.names)])
+        top.addWidget(self.cal_exp)
+        self.cal_info = QtWidgets.QLabel()
+        self.cal_info.setObjectName("subtitle")
+        self.cal_info.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        self.cal_info.setWordWrap(True)
+        top.addWidget(self.cal_info, 1)
+        box.addLayout(top)
+        self.cal_view = pg.GraphicsLayoutWidget()
+        self.cal_view.setBackground("#ffffff")
+        vb = self.cal_view.addViewBox(lockAspect=True, invertY=True)
+        vb.setMenuEnabled(False)
+        self.cal_img = pg.ImageItem()
+        vb.addItem(self.cal_img)
+        self._cal_vb = vb
+        paper = QtWidgets.QFrame()
+        paper.setObjectName("paper")
+        pl_ = QtWidgets.QVBoxLayout(paper)
+        pl_.setContentsMargins(6, 6, 6, 6)
+        pl_.addWidget(self.cal_view)
+        box.addWidget(paper, 1)
+        hint = QtWidgets.QLabel("wheel to zoom · drag to pan · double-click "
+                                "to fit")
+        hint.setObjectName("subtitle")
+        box.addWidget(hint)
+        self.cal_view.scene().sigMouseClicked.connect(
+            lambda ev: vb.autoRange(padding=0.01) if ev.double() else None)
+        self.cal_exp.currentIndexChanged.connect(self._cal_show)
+        self._cal_show(0)
+        return card(box)
+
+    def _cal_show(self, e):
+        import json
+        name = self.S.names[e]
+        png = os.path.join(self.S.outdir, f"calib_{name}.png")
+        js = os.path.join(self.S.outdir, f"calib_{name}.json")
+        if os.path.exists(png):
+            img = QtGui.QImage(png).convertToFormat(
+                QtGui.QImage.Format.Format_RGBA8888)
+            w, h = img.width(), img.height()
+            ptr = img.constBits()
+            ptr.setsize(h * w * 4)
+            arr = np.frombuffer(ptr, np.uint8).reshape(h, w, 4).copy()
+            self.cal_img.setImage(arr, autoLevels=False, levels=(0, 255))
+            self.cal_img.setRect(QtCore.QRectF(0, 0, w, h))
+            self._cal_vb.autoRange(padding=0.01)
+        else:
+            self.cal_img.clear()
+        txt = (f"no calib_{name}.png (run grism_extract.py calibrate)"
+               if not os.path.exists(png) else "")
+        if os.path.exists(js):
+            with open(js) as fh:
+                c = json.load(fh)
+            ad = c.get("adopted", {})
+            parts = [f"{c.get('n_stars', '?')} stars"]
+            for v, lab, fmt in (
+                    (ad.get("lam_blue_edge_A"), "blue edge", "{:.0f} Å"),
+                    (ad.get("lam_red_edge_predicted_A"), "red edge",
+                     "{:.0f} Å"),
+                    (ad.get("mean_dispersion_A_per_px"), "dispersion",
+                     "{:.2f} Å/px"),
+                    (c.get("trace_length_px"), "trace", "{:.0f} px"),
+                    (c.get("median_throughput_ratio_1p2_1p8um"),
+                     "response / official", "{:.3f}"),
+                    (c.get("implied_gain_e_per_DN"), "gain",
+                     "{:.2f} e/DN")):
+                if isinstance(v, (int, float)):
+                    parts.append(f"{lab} <b>{fmt.format(v)}</b>")
+                elif isinstance(v, dict) and v:
+                    vals = [x for x in v.values()
+                            if isinstance(x, (int, float))]
+                    if vals:
+                        parts.append(f"{lab} <b>{fmt.format(np.median(vals))}"
+                                     f"</b>")
+            notes = c.get("notes")
+            if notes:
+                parts.append("notes: " + (notes if isinstance(notes, str)
+                                          else "; ".join(map(str, notes))))
+            txt = " &nbsp;·&nbsp; ".join(parts) + (
+                "<br>" + txt if txt else "")
+        self.cal_info.setText(txt or name)
+
+    def _tab_forward_model(self):
+        """Data − background, the forward model and the residual of a whole
+        grism exposure, side by side with zoom/pan linked; the selected
+        source's trace is outlined and clicking a trace selects it."""
+        T = self.T
+        box = QtWidgets.QVBoxLayout()
+        top = QtWidgets.QHBoxLayout()
+        self.fm_exp = QtWidgets.QComboBox()
+        self.fm_exp.addItems([f"exposure {e + 1}  ({n})"
+                              for e, n in enumerate(self.S.names)])
+        top.addWidget(self.fm_exp)
+        for lab, fn in (("Go to selected", lambda: self._fm_home(True)),
+                        ("Full frame", lambda: self._fm_home(False)),
+                        ("Open in Inspector",
+                         lambda: self.tabs.setCurrentIndex(0))):
+            b = QtWidgets.QPushButton(lab)
+            b.clicked.connect(fn)
+            top.addWidget(b)
+        self.fm_info = QtWidgets.QLabel()
+        self.fm_info.setObjectName("subtitle")
+        top.addWidget(self.fm_info, 1)
+        box.addLayout(top)
+        row = QtWidgets.QHBoxLayout()
+        self.fm_view = []
+        for title in ("data − background", "forward model",
+                      "residual (data − bkg − model)"):
+            pw = pg.PlotWidget()
+            pw.setBackground(T["panel"])
+            self._style_plot(pw.getPlotItem(), bottom="detector x",
+                             left="detector y")
+            pw.setAspectLocked(True)
+            pw.setMenuEnabled(False)
+            pw.setTitle(title, color=T["muted"], size=f"{self.fs(10):.0f}pt")
+            im = pg.ImageItem(autoDownsample=True)
+            im.setColorMap(self._cmap(T["cmap_2d"]))
+            pw.addItem(im)
+            sel = pg.PlotDataItem(pen=pg.mkPen(T["pick"], width=2))
+            pw.addItem(sel)
+            zero = pg.ScatterPlotItem(size=14, brush=None, symbol="o",
+                                      pen=pg.mkPen(T["pick"], width=2))
+            pw.addItem(zero)
+            lab = pg.TextItem("", color=T["pick"], anchor=(0, 1))
+            lab.setFont(pick_font(self.fs(9), QtGui.QFont.Weight.Bold))
+            pw.addItem(lab, ignoreBounds=True)
+            self._limit_view(pw, 4088, 4088)
+            pw.scene().sigMouseClicked.connect(
+                lambda ev, pw=pw: self._fm_click(ev, pw))
+            self.fm_view.append((pw, im, sel, zero, lab))
+            row.addWidget(pw, 1)
+        for pw, *_ in self.fm_view[1:]:
+            pw.setXLink(self.fm_view[0][0])
+            pw.setYLink(self.fm_view[0][0])
+        row.addWidget(self._make_slider("fm", self._slider_from_pct(99.5)))
+        box.addLayout(row, 1)
+        hint = QtWidgets.QLabel("the three panels zoom and pan together · "
+                                "same stretch in all three (slider) · click "
+                                "a trace to select its source")
+        hint.setObjectName("subtitle")
+        box.addWidget(hint)
+        self.fm_exp.currentIndexChanged.connect(
+            lambda _: self._fm_draw(reload=True))
+        self._fm_loaded = None
+        self._fm_draw(reload=True)
+        self._fm_home(True)
+        return card(box)
+
+    def _fm_draw(self, reload=False):
+        e = self.fm_exp.currentIndex()
+        if reload or self._fm_loaded != e:
+            if self.S._fm[e] is None:
+                self.status.showMessage(f"Building the forward model for "
+                                        f"exposure {e + 1} (first time "
+                                        f"only)…")
+                QtWidgets.QApplication.processEvents()
+            ims = [self._grism_image(e, k) for k in
+                   ("data − background", "model", "residual")]
+            ny, nx = ims[0].shape
+            v = ims[0][np.isfinite(ims[0])][::97]
+            for (pw, im, *_), a in zip(self.fm_view, ims):
+                im.setImage(np.nan_to_num(a.astype(np.float32)),
+                            autoLevels=False)
+                im.setRect(QtCore.QRectF(-0.5, -0.5, nx, ny))
+            # one stretch for all three, from the data
+            self._level_src["fm"] = (None, v[np.isfinite(v)], 1, None)
+            self._fm_geom = self._trace_geometry(e)
+            self._fm_loaded = e
+            fm, (data, bkg, err, bad) = self.S.model(e)
+            r = ims[2][np.isfinite(ims[2])][::53]
+            d = ims[0][np.isfinite(ims[0])][::53]
+            self.fm_info.setText(
+                f"{self.S.names[e]} · residual rms "
+                f"{1.4826 * np.median(np.abs(r - np.median(r))):.4f} DN/s "
+                f"(data {1.4826 * np.median(np.abs(d - np.median(d))):.4f})")
+            self.status.showMessage(self.HELP)
+        self._apply_stretch("fm")
+        self._fm_mark()
+
+    def _fm_mark(self):
+        if not hasattr(self, "k") or not hasattr(self, "_fm_geom"):
+            return
+        e = self.fm_exp.currentIndex()
+        G = self._fm_geom
+        sid = int(self.S.spec[0]["ID"][self.k])
+        k = self.S.row(e, sid)
+        for pw, im, sel, zero, lab in self.fm_view:
+            if k is None:
+                sel.setData([], [])
+                zero.setData([], [])
+                lab.setText("")
+                continue
+            y0, y1 = G["y0"][k], G["y1"][k]
+            xa = G["xc"][k] + G["tilt"][k] * (y0 - G["ys"][k])
+            xb = G["xc"][k] + G["tilt"][k] * (y1 - G["ys"][k])
+            h = G["half"][k]
+            sel.setData([xa - h, xb - h, xb + h, xa + h, xa - h],
+                        [y0, y1, y1, y0, y0])
+            if np.isfinite(G["zx"][k]):
+                zero.setData([G["zx"][k]], [G["zy"][k]])
+            else:
+                zero.setData([], [])
+            lab.setText(f"ID {sid}")
+            lab.setPos(max(xa, xb) + h + 2, y1)
+
+    def _fm_home(self, selected=True):
+        if not hasattr(self, "fm_view"):
+            return
+        pw0 = self.fm_view[0][0]
+        e = self.fm_exp.currentIndex()
+        k = (self.S.row(e, int(self.S.spec[0]["ID"][self.k]))
+             if selected and hasattr(self, "k") else None)
+        if k is None:
+            pw0.setRange(xRange=(0, 4088), yRange=(0, 4088), padding=0.01)
+            return
+        G = self._fm_geom
+        y0, y1 = G["y0"][k], G["y1"][k]
+        xc = G["xc"][k] + G["tilt"][k] * (0.5 * (y0 + y1) - G["ys"][k])
+        pad = 0.1 * (y1 - y0)
+        pw0.setRange(xRange=(xc - 160, xc + 160),
+                     yRange=(y0 - pad, y1 + pad), padding=0)
+
+    def _fm_click(self, ev, pw):
+        if ev.double() or not hasattr(self, "_fm_geom"):
+            return
+        vb = pw.plotItem.vb
+        if not vb.sceneBoundingRect().contains(ev.scenePos()):
+            return
+        pos = vb.mapSceneToView(ev.scenePos())
+        G = self._fm_geom
+        x, y = pos.x(), pos.y()
+        xc = G["xc"] + G["tilt"] * (y - G["ys"])
+        inside = (y >= G["y0"]) & (y <= G["y1"]) & (np.abs(x - xc)
+                                                     <= G["half"])
+        if not inside.any():
+            self.status.showMessage("No modelled trace at this position")
+            return
+        e = self.fm_exp.currentIndex()
+        cand = np.where(inside)[0]
+        flux = np.nan_to_num(np.asarray(self.S.t[e]["flux_"
+                                                    + self.S.refband]))
+        i = cand[np.lexsort((-flux[cand], np.abs(x - xc[cand])))[0]]
+        sid = int(self.S.t[e]["id"][i])
+        self._select_id(sid)
+        self.status.showMessage(f"Selected ID {sid} · \"Open in Inspector\" "
+                                f"(or Ctrl+1) to vet it")
+
     # ------------------------------------------- linked image panels
     @staticmethod
     def _limit_view(pw, nx, ny):
@@ -1322,7 +1693,10 @@ class Inspector(QtWidgets.QMainWindow):
             return
         hi = np.percentile(v, self._pct_from_slider(self.sliders[key].value()))
         lo = abs_lo if abs_lo is not None else np.percentile(v, lo_pct)
-        item.setLevels([lo, max(hi, lo + 1e-6)])
+        items = ([im for _, im, *_ in self.fm_view] if key == "fm"
+                 else [item])
+        for it in items:
+            it.setLevels([lo, max(hi, lo + 1e-6)])
 
     def _apply_y_stretch(self):
         yr = getattr(self, "_yrange_base", None)
@@ -1806,6 +2180,8 @@ class Inspector(QtWidgets.QMainWindow):
         self._draw_spectra()
         self._reset_view()
         self.reset_image_views()
+        if hasattr(self, "fm_view"):
+            self._fm_mark()
 
     def _draw_info(self):
         S, k, T = self.S, self.k, self.T
