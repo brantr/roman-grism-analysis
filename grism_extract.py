@@ -19,6 +19,10 @@ Steps (run in order; each writes to the output directory):
               every source vs wavelength, the noise calibration of the
               line search, and its completeness from injected lines
               (line_limits_<group>.fits, line_completeness_<group>.fits).
+    combine - several roll angles (exposure groups): associate sources on
+              the sky, merge each roll's confirmed lines, re-measure them on
+              the stack of all exposures, and stack the 1D spectra
+              (field_assoc.fits, field_lines.fits/.csv, field_spec1d.fits).
     photoz  - photometric redshifts of every source from the direct-image
               photometry with EAZY (needs only `detect`); if `lines` has
               been run, compares them with the grism line redshifts
@@ -32,6 +36,7 @@ Example:
     python grism_extract.py extract -i data/L2 -o outputs
     python grism_extract.py lines -i data/L2 -o outputs
     python grism_extract.py limits -i data/L2 -o outputs
+    python grism_extract.py combine -i data/L2 -o outputs   # >1 roll
     python grism_extract.py photoz -i data/L2 -o outputs
 """
 import argparse
@@ -211,7 +216,8 @@ def run_extract(args):
     for p in plan(args.datadir, args.ref):
         name = tag(p["grism"], p)
         t0 = time.time()
-        fm, out, idx = ex.run(p, name, outdir=args.outdir)
+        fm, out, idx = ex.run(p, name, outdir=args.outdir,
+                              bkg_mode=args.bkg)
         ok = np.isfinite(out["COUNTS"]).sum(1) > 100
         print(f"{name}: extracted {ok.sum()} / {len(idx)} sources "
               f"({time.time() - t0:.0f}s)")
@@ -222,15 +228,18 @@ def run_lines(args):
     group (common catalog IDs). Writes line_candidates_<group>.fits/.csv
     (and line_candidates.fits/.csv when there is a single group)."""
     from romangrism import lines as L
+    from romangrism.extract import SUFFIX
+    sfx = SUFFIX[args.bkg]
     groups = groups_of(plan(args.datadir, args.ref))
     for gname, ps in groups.items():
         found, names = [], []
         for p in ps:
             name = tag(p["grism"], p)
             if not os.path.exists(os.path.join(args.outdir,
-                                               f"spec1d_{name}.fits")):
+                                               f"spec1d_{name}{sfx}.fits")):
                 continue
-            res, A, t = L.search_exposure(p, name, outdir=args.outdir)
+            res, A, t = L.search_exposure(p, name, outdir=args.outdir,
+                                          suffix=sfx)
             print(f"{name}: {len(res)} S/N>5 candidates, "
                   f"{sum(L.passes(r) for r in res)} pass all tests")
             found.append((res, A, t))
@@ -246,9 +255,10 @@ def run_lines(args):
                           "single exposure: S/N>=7 and all tests; "
                           "NOT confirmed")
         C.meta["CALVER"] = CALIB_VERSION
-        outs = [f"line_candidates_{gname}"]
+        C.meta["BKGMODE"] = args.bkg
+        outs = [f"line_candidates_{gname}{sfx}"]
         if len(groups) == 1:
-            outs.append("line_candidates")
+            outs.append(f"line_candidates{sfx}")
         for o in outs:
             C.write(os.path.join(args.outdir, o + ".fits"), overwrite=True)
             C.write(os.path.join(args.outdir, o + ".csv"), overwrite=True)
@@ -453,6 +463,126 @@ def run_limits(args):
               f"{100 * out.meta['PLATEAU']:.0f} % ({time.time() - t0:.0f}s)")
 
 
+def run_combine(args):
+    """Combine exposure groups (roll angles): association, merged lines
+    with cross-roll confirmation, stacked spectra."""
+    from astropy.table import Table
+    from romangrism import combine as cb
+    from romangrism import lines as L
+    from romangrism import linelimits as LL
+    from romangrism.extract import SUFFIX
+    sfx = SUFFIX[args.bkg]
+    groups = groups_of(plan(args.datadir, args.ref))
+    have = {}
+    for g, ps in groups.items():
+        catp = os.path.join(args.outdir, f"catalog_{g}.fits")
+        names = [tag(p["grism"], p) for p in ps
+                 if os.path.exists(os.path.join(
+                     args.outdir, f"spec1d_{tag(p['grism'], p)}{sfx}.fits"))]
+        if os.path.exists(catp) and names:
+            have[g] = (Table.read(catp), names)
+    if len(have) < 2:
+        print(f"combine: {len(have)} exposure group(s) with spectra; nothing "
+              "to combine (needs two or more roll angles / detectors)")
+        return
+    primary = args.group if args.group in have else next(iter(have))
+    t0 = time.time()
+    A = cb.associate({g: c for g, (c, _) in have.items()}, primary)
+    A.write(os.path.join(args.outdir, "field_assoc.fits"), overwrite=True)
+    for g in have:
+        if g != primary:
+            n = int(np.sum(A[f"id_{g}"] >= 0))
+            print(f"  {g}: {n} of {len(A)} {primary} sources matched "
+                  f"(median separation "
+                  f"{np.nanmedian(A[f'sep_{g}']):.3f}\")")
+    # all exposures of all groups, with IDs mapped to the primary's
+    specs, rows_of, sg_of = [], {}, {}
+    for g, (cat, names) in have.items():
+        own2p = {int(o): int(p_) for o, p_ in zip(A[f"id_{g}"], A["id"])
+                 if o >= 0}
+        for n in names:
+            S_ = Table(fits.getdata(os.path.join(args.outdir,
+                                                 f"spec1d_{n}{sfx}.fits")))
+            e = len(specs)
+            specs.append(S_)
+            for k, own in enumerate(np.asarray(S_["ID"], int)):
+                pid = own2p.get(int(own))
+                if pid is not None:
+                    rows_of.setdefault(pid, []).append((e, k))
+        if g == primary:
+            st = Table.read(os.path.join(args.outdir,
+                                         f"sources_{names[0]}.fits"))
+            sg_of = {int(st["id"][i]): L.source_sigma_rows(st, i)
+                     for i in range(len(st))}
+    # merged line list, re-measured on the stack of every exposure
+    tabs = {}
+    for g in have:
+        lc = os.path.join(args.outdir, f"line_candidates_{g}{sfx}.fits")
+        tabs[g] = Table.read(lc) if os.path.exists(lc) else None
+    rows = cb.merge_lines(tabs, A, primary)
+    for r in rows:
+        if r["id"] >= 0 and r["id"] in rows_of:
+            f, fe, _ = LL.measure_line(specs, rows_of[r["id"]],
+                                       sg_of.get(r["id"], 1.3), r["wave"])
+            r["flux_stack"], r["flux_err_stack"] = f, fe
+            r["snr_stack"] = f / fe if fe and fe > 0 else np.nan
+            r["n_exp"] = len(rows_of[r["id"]])
+        else:
+            r["flux_stack"] = r["flux_err_stack"] = r["snr_stack"] = np.nan
+            r["n_exp"] = 0
+    F = Table(rows=rows) if rows else Table()
+    F.meta["PRIMARY"] = primary
+    F.meta["GROUPS"] = ",".join(have)
+    F.meta["BKGMODE"] = args.bkg
+    F.meta["NOTE"] = ("one row per line per primary source: n_rolls = number "
+                      "of exposure groups (roll angles) in which it was "
+                      "confirmed; snr_stack/flux_stack measured on the "
+                      "inverse-variance stack of all exposures of all rolls; "
+                      "id = -1: source outside the primary group's catalog")
+    for ext in ("fits", "csv"):
+        F.write(os.path.join(args.outdir, f"field_lines{sfx}.{ext}"),
+                overwrite=True)
+    # stacked spectra of every primary source
+    grid = np.arange(9900.0, 19400.0 + cb.DLAM, cb.DLAM)
+    ids = np.asarray(A["id"], int)
+    SF = np.full((len(ids), len(grid)), np.nan, np.float32)
+    SE = np.full_like(SF, np.nan)
+    SN = np.zeros((len(ids), len(grid)), np.int16)
+    for i, pid in enumerate(ids):
+        rr = rows_of.get(int(pid), [])
+        if not rr:
+            continue
+        stk = cb.stack_spectra([(specs[e]["WAVE"][k], specs[e]["FLAM"][k],
+                                 specs[e]["FLAM_ERR"][k]) for e, k in rr],
+                               grid=grid)
+        SF[i], SE[i], SN[i] = stk["flam"], stk["err"], stk["n"]
+    cols = [fits.Column("ID", "J", array=ids),
+            fits.Column("N_EXP", "J", array=np.array(
+                [len(rows_of.get(int(p_), [])) for p_ in ids])),
+            fits.Column("FLAM", f"{len(grid)}E", array=SF,
+                        unit="erg/s/cm2/A"),
+            fits.Column("FLAM_ERR", f"{len(grid)}E", array=SE,
+                        unit="erg/s/cm2/A"),
+            fits.Column("N", f"{len(grid)}I", array=SN)]
+    hdu = fits.BinTableHDU.from_columns(cols, name="STACK")
+    hdu.header["PRIMARY"] = primary
+    hdu.header["COMMENT"] = ("inverse-variance stack of every exposure of "
+                             "every roll on the WAVE grid; N = exposures "
+                             "per pixel")
+    fits.HDUList([fits.PrimaryHDU(), hdu,
+                  fits.ImageHDU(grid.astype(np.float32), name="WAVE")]
+                 ).writeto(os.path.join(args.outdir,
+                                        f"field_spec1d{sfx}.fits"),
+                           overwrite=True)
+    nl = [r for r in rows if not r["is_star"] and r["id"] >= 0]
+    multi = [r for r in nl if r["n_rolls"] > 1]
+    print(f"combine ({', '.join(have)}; primary {primary}): "
+          f"{len(nl)} non-stellar lines in {len({r['id'] for r in nl})} "
+          f"sources; {len(multi)} confirmed in more than one roll; "
+          f"stacked spectra for {int(np.sum([len(rows_of.get(int(p_), [])) > 0 for p_ in ids]))} sources "
+          f"({time.time() - t0:.0f}s)")
+
+
 def run_photoz(args):
     """EAZY photometric redshifts per group, and the comparison with the
     grism redshifts of the line galaxies."""
@@ -562,7 +692,7 @@ def main():
                                  formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("step", choices=["detect", "trace", "calibrate", "model",
                                     "extract", "lines", "limits",
-                                    "photoz"])
+                                    "combine", "photoz"])
     ap.add_argument("-i", "--input", dest="datadir", default="data/L2",
                     help="directory of L2 *_cal.asdf files (searched "
                          "recursively; default data/L2)")
@@ -573,11 +703,22 @@ def main():
     ap.add_argument("--npixels", type=int, default=7)
     ap.add_argument("--refit-zeroth", action="store_true",
                     help="model: refit zeroth-order offsets")
+    ap.add_argument("--group", default=None,
+                    help="combine: the primary exposure group (whose "
+                         "catalog defines the field's source IDs); default "
+                         "the first")
+    ap.add_argument("--bkg", choices=["model", "median"], default="model",
+                    help="extract/lines: 'model' (default) subtracts the "
+                         "forward-model background and neighbours; "
+                         "'median' a two-pass running median along the "
+                         "dispersion (emission-line-only spectra, no "
+                         "contamination model; products with suffix _mf)")
     args = ap.parse_args()
     {"detect": run_detect, "trace": run_trace,
      "calibrate": run_calibrate, "model": run_model,
      "extract": run_extract, "lines": run_lines,
-     "limits": run_limits, "photoz": run_photoz}[args.step](args)
+     "limits": run_limits, "combine": run_combine,
+     "photoz": run_photoz}[args.step](args)
 
 
 if __name__ == "__main__":

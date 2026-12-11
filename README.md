@@ -27,7 +27,12 @@ python grism_extract.py model     -i data/L2 -o outputs
 python grism_extract.py extract   -i data/L2 -o outputs
 python grism_extract.py lines     -i data/L2 -o outputs
 python grism_extract.py limits    -i data/L2 -o outputs   # optional: line-flux sensitivity
+python grism_extract.py combine   -i data/L2 -o outputs   # only with several roll angles
 python grism_extract.py photoz    -i data/L2 -o outputs   # optional: EAZY photo-z
+
+# optional: median-filter background instead of the forward model (products *_mf)
+python grism_extract.py extract   -i data/L2 -o outputs --bkg median
+python grism_extract.py lines     -i data/L2 -o outputs --bkg median
 
 python grism_gui.py -i data/L2 -o outputs                    # inspect and vet
 
@@ -56,6 +61,11 @@ Exposures are grouped by detector and roll angle, for example
 reference frame and coadded per filter. A single source catalog is built
 from the coadd, so source IDs are common to every grism exposure in the
 group.
+
+Each roll angle is processed as its own group by every step up to
+`limits`. The `combine` step then joins them: it matches sources on the
+sky, merges their lines and stacks their spectra. See
+[`combine`](#9-combine--several-roll-angles).
 
 With fewer filters the steps degrade gracefully, and the outputs say so.
 For example, with only one filter there is no colour information, so the
@@ -261,6 +271,48 @@ Output: `spec1d_<grism>.fits`, one row per source with:
 - `COUNTS`, `COUNTS_ERR`, `MODEL`, `CONTAM`, `COVERAGE`
 - `SIDEBAND`, `SIDEBAND_ERR`
 
+The cutouts also keep the data before any subtraction. The GUI and the
+report can show it, and they mark the **extraction window**: the
+cross-dispersion range holding 90 % of the source's model profile, which
+carries the optimal-extraction weight. Anything else inside the window (an
+interloper) affects the 1D spectrum.
+
+#### Background modes: forward model or median filter
+
+(`romangrism/medfilt.py`; `--bkg median` for `extract`, `lines`, the GUI
+and the report)
+
+The default subtracts the forward model's background and every
+neighbour's modelled spectrum, as above. `--bkg median` uses instead the
+running-median continuum subtraction common in JWST/NIRCam slitless surveys
+(EIGER, FRESCO; Kashino et al. 2023, Matthee et al. 2024):
+
+1. **First pass.** Along the dispersion, each pixel's continuum is the
+   median of the pixels within ±35 px, excluding a central hole of 10 px so
+   an emission line does not subtract itself.
+2. **Second pass.** Residual pixels with S/N > 3 (lines and other compact
+   features, grown by one pixel along the dispersion) are masked, and the
+   median is recomputed without them. This improves the continuum next to
+   lines.
+
+This removes every continuum, the source's own included, so the spectra
+contain emission lines only and no contamination model is needed. The
+source's model profile still sets the optimal weights. It is more robust
+where the model is poor and less powerful elsewhere. As the EIGER paper
+notes, a long kernel over-smooths continua that change quickly, notably at
+the ends of each trace.
+
+The median filter takes about 35 s per exposure and is cached in
+`mfcont_<grism>.fits`. Its products have the suffix `_mf`
+(`spec1d_<grism>_mf.fits`, `line_candidates_<group>_mf.fits`), so both modes
+can be kept side by side.
+
+On the test data the median mode confirms lines in 57 sources and the
+forward model in 52; 39 are found by both, with line wavelengths agreeing
+to 0.1 Å (median). The differences are mostly near bright contaminating
+traces, where the two methods fail in different ways. Sources found by
+only one method deserve a closer look in the GUI.
+
 ### 6. `lines` – emission-line search and redshifts
 
 (`romangrism/lines.py`, `romangrism/zguess.py`)
@@ -289,6 +341,24 @@ Each score combines:
 - whether the other lines expected at that redshift are present, or absent
   where they should be detectable;
 - any line pairs found at a consistent redshift.
+
+**Which redshift is shown.** Two lines at the wavelength ratio of a known
+pair fix z. A single line is identified by the highest posterior over the
+identifications:
+
+posterior = ln L (companion lines) + ln prior (line) + ln p_phot
+
+Here ln p_phot is the photo-z probability near that z, relative to the
+best identification. It is included in the GUI and the report when
+`photoz` has been run, and `--no-photoz-prior` leaves it out. The line
+table itself is not changed, so it stays independent of the photometry.
+
+The GUI's source card and the report header say how the shown z was chosen
+("z shown: …"). They also note when the lines alone would prefer another
+line. The card's tooltip and the hypothesis menu give every term. An
+identification is flagged **ambiguous** when the runner-up is within 2 in
+ln-posterior (odds better than 1:7). On the test data the photo-z changes 7
+of the 52 identifications.
 
 The best identification and the alternatives are written to
 `line_candidates_<group>.fits` and `.csv`. Stars are kept in the table but
@@ -534,7 +604,60 @@ z = 2.80, but its photometry clearly prefers z ≈ 0.5, which is
 identification by more than 5:1. The GUI shows each source's p(z) next to
 its line hypotheses.
 
-### 9. Inspection GUI
+### 9. `combine` – several roll angles
+
+(`romangrism/combine.py`)
+
+Observing a field at two or more roll angles disperses each source in
+different directions, so a neighbour that contaminates it at one roll
+usually does not at another. Every roll is a group of its own up to
+`limits`; `combine` joins them:
+
+```bash
+python grism_extract.py combine -i data/L2 -o outputs [--group wfi01_pa164p9] [--bkg median]
+```
+
+1. **Associate.** Each roll's catalog is matched on the sky to the primary
+   roll's catalog (`--group`, by default the first). Matches are mutual
+   nearest neighbours within 0.2″. From here on, every source is known by
+   its primary-roll ID.
+2. **Merge lines.** Lines found in different rolls within 25 Å are one
+   line. `n_rolls` counts the rolls where it passed every test; its flux
+   and S/N are also measured on the stack of all exposures.
+3. **Stack.** Each source's spectra from all exposures of all rolls are
+   resampled to a common grid (10.87 Å, the native dispersion) and
+   averaged with inverse-variance weights. Gaps are not bridged.
+
+Outputs: `field_assoc.fits`, `field_lines.fits`/`.csv` and
+`field_spec1d.fits` (with `_mf` in median mode).
+
+After `combine`, the GUI and the report show every roll by default:
+
+- the Inspector lists the merged lines and shows the 2D spectra of every
+  exposure of every roll in its scroll area, and the stack of them all in
+  the 1D panel;
+- the **Rolls** tab shows each grism exposure around the source in its own
+  detector frame;
+- the report adds a page per source with all the 2D tracks.
+
+`--single-roll` restricts them to the `--group` roll.
+
+**Testing without real multi-roll data.** `scripts/simulate_roll.py`
+makes a synthetic second roll from the first: it rotates every exposure's
+WCS by `--dtheta` (default 30°) and simulates its grism images from the
+forward model with injected lines:
+
+```bash
+python scripts/simulate_roll.py -i data/L2 -o outputs --dtheta 30 --out data/L2_sim
+for s in detect trace calibrate model extract lines combine; do
+  python grism_extract.py $s -i data/L2_sim/combined -o outputs_tworoll
+done
+python grism_gui.py -i data/L2_sim/combined -o outputs_tworoll --group wfi01_pa164p9
+```
+
+See `docs/findings.md` for what this simulation does and does not test.
+
+### 10. Inspection GUI
 
 (`grism_gui.py`)
 
@@ -543,7 +666,10 @@ its line hypotheses.
 The GUI shows, for one source at a time:
 
 - **Detector overview and the direct image** (top left), centred on the
-  source and sized to its footprint.
+  source and sized to its footprint. Under the direct image is a cutout in
+  **every filter** plus a colour (RGB) composite. Each cutout shows the
+  source's S/N, in red below 3σ (a possible drop-out). Click a cutout to
+  show that band in the panel above.
 - **The grism exposure in the same orientation as the direct image** (top
   centre). With **Link** on, zooming or panning the direct image, this
   panel or the rotated grism panel moves the others to the matching
@@ -554,16 +680,29 @@ The GUI shows, for one source at a time:
   verdict buttons (top right).
 - **The grism exposure**, rotated so dispersion runs left to right. It zooms
   to the selected trace, with overlapping neighbours dashed and labelled.
-- **For each exposure:** data, contamination and cleaned 2D spectra.
-- **The 1D spectra of all exposures in rest wavelength**, with the continuum
-  model, the subtracted contamination and line markers.
+- **2D spectra for each exposure** (and each roll), in a scroll area.
+  - Choose which panels each exposure shows: **raw** (the data before any
+    subtraction, asinh stretch), **data − bkg**, **contam** (the
+    neighbours' model) and **cleaned**.
+  - Dashed lines mark the **extraction window**.
+  - Each panel is labelled with its exposure and the **telescope position
+    angle (PA)** of that observation; the tooltip adds the dispersion
+    direction on the sky. These are observation angles, not the source's
+    morphological PA.
+- **The 1D spectra of all exposures in rest wavelength.** With more than
+  one exposure, their **inverse-variance stack** is drawn bold. The **1σ
+  noise** is drawn as a red spectrum. Also shown are the continuum model,
+  the subtracted contamination and line markers.
 
 Verdicts, visual redshifts and comments are saved to
 `outputs/inspection_<group>.fits` and `.csv`.
 
-Tabs along the top switch between the inspector and four report views:
+Tabs along the top switch between the inspector and five other views:
 - **Forward model:** a whole grism exposure as data − background, model
   and residual, side by side. The three panels zoom and pan together.
+- **Rolls:** every grism exposure of every roll angle around the selected
+  source, one row per roll, each in its own detector orientation. Each
+  panel shows the trace, the overlapping neighbours and the zeroth order.
 - **Line limits:** the line-flux sensitivity figure.
 - **Calibration:** each exposure's calibration figure, with the adopted
   solution.
@@ -597,15 +736,20 @@ verdicts.
      those apply.
    - RA/Dec, the reference-frame position, the flux in each band, the
      detected lines (wavelength, S/N) and the photo-z with its 68 % range.
-2. **Direct image and colour image** (left)
-   - The reference-band stamp, with the detection segment outlined.
+   - **z shown:** how the adopted redshift was chosen, for example "single
+     line, best posterior (lines + prior + photo-z)". It also notes when
+     the lines alone would prefer a different line.
+2. **Direct image, every band, and colour** (left)
+   - A stamp in **every filter**, titled with the source's S/N in that
+     band. Below 3σ the title is red (a possible drop-out). The
+     reference-band stamp shows the detection segment.
    - An RGB stamp from three bands: the reddest, a middle and the bluest
      available (here F213/F158/F106). The bands are converted to the same
      flux units, so the colours are physical. They are combined with a
      Lupton asinh stretch scaled to the source, and each band's black
      point is set at its own noise level, so noisy bands don't speckle
      the background.
-   - Both stamps cover the same area, sized to the source, with a 1″ scale
+   - All stamps cover the same area, sized to the source, with a 1″ scale
      bar.
 3. **Photo-z p(z)** (left, below)
    - The EAZY p(z), with every line hypothesis marked at its redshift and
@@ -615,17 +759,32 @@ verdicts.
 4. **Extracted 2D grism spectra** (right)
    - For each exposure: the data minus background, the contamination
      model, and the cleaned spectrum (data − background −
-     contamination).
+     contamination). Optionally (`--panels`) also the data before any
+     subtraction, in an asinh stretch.
    - The three panels of an exposure share one stretch, so you can see how
-     much was removed. The panel labels are colour-coded by exposure.
+     much was removed. Each label gives the exposure and its telescope
+     position angle (PA), colour-coded by exposure.
+   - Dashed lines mark the extraction window.
    - Masked pixels and the part of the trace that falls off the detector
      are grey.
 5. **1D spectra** (right, below)
-   - Every exposure, with the 1σ band, the continuum model and the
-     emission and absorption lines expected at the adopted redshift.
+   - Every exposure, the bold inverse-variance stack of all exposures, the
+     1σ noise as a red spectrum, the continuum model, and the emission and
+     absorption lines expected at the adopted redshift.
    - The x-axis is rest wavelength, aligned with the 2D panels above, so a
      feature can be followed from the 2D images to the 1D spectrum.
 6. **Footer:** the group, page number and calibration version.
+
+**A second page per source for many tracks.** With `--per-page 1`, when
+there are more than two exposures or several roll angles, each source gets
+two pages (`--tracks-page auto`, the default; `always` or `never` override
+it):
+
+- **Page 1** shows the cleaned 2D spectrum of one exposure per roll, and
+  the 1D spectra of every exposure with their stack.
+- **Page 2** shows **every exposure's 2D tracks**, all rolls, each labelled
+  with its exposure and telescope PA. They are aligned on the rest
+  wavelength, with the stacked 1D spectrum underneath.
 
 **Which sources, and in what order.** By default it takes the strongest
 sources, line pairs first, then by line S/N. `-n 0` takes all of them, and
@@ -661,11 +820,15 @@ python scripts/plot_line_candidates.py -i data/L2 -o outputs
 | `--format` | `pdf` for pages, `png` for one figure | `pdf` gives one multi-page file; `png` gives one file per page (`…_p001.png`, …) |
 | `--dpi` | 200 | resolution of PNG output (PDFs are vector) |
 | `--font-size` | from the layout | base font size in pt: 11 for one per page, 9.5 for two, 8 for three or more, 10.5 for the tall figure |
-| `--panels` | `all` | 2D panels per exposure: `all`, `data+cleaned` or `cleaned`. With more than two exposures, `all` becomes `data+cleaned` |
+| `--panels` | `all` | 2D panels per exposure: `all` (data, contam, cleaned) or a comma list of `raw`, `data`, `contam`, `cleaned` (`raw` = no subtraction, asinh stretch). Without a tracks page and with more than two exposures, `all` becomes `data,cleaned` |
+| `--tracks-page` | `auto` | with `--per-page 1`: a second page with every exposure's 2D tracks (`auto`: when there are more than two exposures or several rolls) |
+| `--bkg` | `model` | forward-model or median-filter (`median`, `_mf` products) extraction |
+| `--single-roll` | all rolls | only the `--group` roll, even after `combine` |
+| `--no-photoz-prior` | photo-z used | choose single-line identifications without the photo-z |
 | `--observed` | rest frame | observed instead of rest wavelength |
 | `--smooth N` | 1 | boxcar smoothing of the 1D spectra (pixels) |
 | `--no-smooth2d` | smoothed | turn off the light (σ = 0.8 px) smoothing of the 2D cutouts |
-| `--group` | first group | detector/roll group, when there are several |
+| `--group` | first group | the primary detector/roll group, whose IDs are used |
 | `--out` | see below | output file or stem |
 
 **Output names:**
@@ -717,6 +880,11 @@ exposure times. `--format png` or `pdf` writes just one of them. What it shows a
 | `line_candidates_<group>.pdf` (or `_pNNN.png`) | report | line-candidate report pages |
 | `line_candidates_rest_<group>.png` | report | line-candidate report, one tall figure |
 | `line_limits_<group>.png`, `.pdf` | report | line-flux sensitivity figure, titled with the grism files and exposure times |
+| `mfcont_<grism>.fits` | extract `--bkg median` | running-median continuum image |
+| `spec1d_<grism>_mf.fits`, `line_candidates_<group>_mf.fits`, `.csv` | extract/lines `--bkg median` | median-filter spectra and lines |
+| `field_assoc.fits` | combine | primary source ID with each roll's ID and separation |
+| `field_lines.fits`, `.csv` (`_mf`) | combine | lines merged across rolls: `n_rolls`, stacked S/N and flux |
+| `field_spec1d.fits` (`_mf`) | combine | inverse-variance stacked spectrum of every source over all exposures of all rolls |
 | `line_limits_<group>.fits` | limits | 1σ line flux per source, exposure and wavelength; 5σ limits; noise calibration |
 | `line_completeness_<group>.fits` | limits | completeness of injected lines vs flux, by source size |
 | `line_fluxes_<group>.fits`, `.csv` | limits | measured fluxes of the confirmed lines |
@@ -757,12 +925,15 @@ grism_extract.py           pipeline command line (one sub-command per step)
 grism_gui.py               inspection GUI
 romangrism/                library: io, frames, detect, trace, sensitivity,
                            calibrate, forward, extract, lines, zguess,
-                           linelimits, photoz, plotting, reportfigs
+                           linelimits, photoz, plotting, reportfigs,
+                           combine (stacking, multi-roll association),
+                           medfilt (median-filter background)
                            (report figures shared by the scripts and the GUI)
 romangrism/refdata/        official effective areas, dispersion and edge tables,
                            BT-Settl dwarf templates
 scripts/                   metadata summary, line-candidate, line-limit and
-                           photo-z plots,
+                           photo-z plots, simulate_roll (a synthetic second
+                           roll for testing),
                            README figures
 docs/findings.md           detailed results log
 docs/images/               figures used in this README
@@ -830,8 +1001,8 @@ Next/previous follow the sorted order.
 
 ### Tabs
 
-The tab bar under the title switches views. `Ctrl+1` … `Ctrl+5` select
-the tabs in order. Each report tab is built the first time it is opened.
+The tab bar under the title switches views. `Ctrl+1` … `Ctrl+6` (⌘ on a
+Mac) select the tabs in order. Each report tab is built the first time it is opened.
 The inspector's single-key shortcuts (verdicts, line keys, navigation)
 work only on the Inspector tab, so a key pressed on another tab never
 records a verdict.
@@ -840,6 +1011,7 @@ records a verdict.
 |---|---|---|
 | **Inspector** | the source-by-source view described above | the pipeline up to `lines` |
 | **Forward model** | data − background, forward model and residual of a whole grism exposure (detector orientation). See below | `model` |
+| **Rolls** | every grism exposure of every roll angle around the selected source: one row per roll, each panel in its own detector frame with the telescope PA and the dispersion direction on the sky in its title. The selected trace is outlined, overlapping traces are dashed and the zeroth order is circled. Click a trace to select its source; one slider sets the stretch of all panels | `model` (and `combine` for several rolls) |
 | **Line limits** | the line-flux sensitivity figure: limits vs wavelength by source size, completeness, recovery vs predicted S/N, noise calibration. The title gives the grism files and exposure times | `limits` |
 | **Calibration** | the `calibrate` figure of the chosen exposure: wavelength zero point from stellar features, measured/official response, one star's fit. A summary line gives the number of stars, band edges, dispersion, trace length, response ratio and gain | `calibrate` |
 | **Photo-z vs grism** | photo-z against grism redshift, the p(z) calibration curve, and p(z) of the ambiguous single-line sources with their line hypotheses | `photoz` |
@@ -951,10 +1123,13 @@ on the next start. Each row holds:
 | option | meaning |
 |---|---|
 | `-i`, `-o` | input and output directories, as for the pipeline |
-| `--group` | choose one group when there are several detectors or rolls |
+| `--group` | the primary group (roll) when there are several. After `combine`, every roll is shown with this group's source IDs |
 | `--subset` | starting source list |
 | `--start ID` | open at this source |
 | `--theme dark\|light` | colour theme |
+| `--bkg model\|median` | show the forward-model (default) or median-filter extraction |
+| `--single-roll` | show only the `--group` roll even after `combine` |
+| `--no-photoz-prior` | choose single-line identifications without the photo-z |
 | `--screenshot FILE` | render one view to a PNG and exit |
 
 For a batch screenshot with no display:

@@ -74,6 +74,16 @@ def main():
                          "cleaned), or a comma list of raw, data, contam, "
                          "cleaned (raw = no subtraction, asinh stretch); "
                          "'data+cleaned' and 'cleaned' also work")
+    ap.add_argument("--tracks-page", choices=["auto", "always", "never"],
+                    default="auto",
+                    help="with --per-page 1: a second page per source with "
+                         "every exposure's 2D track (all roll angles); "
+                         "'auto' = when there are more than two exposures "
+                         "or several rolls")
+    ap.add_argument("--bkg", choices=["model", "median"], default="model",
+                    help="forward-model or median-filter (_mf) products")
+    ap.add_argument("--single-roll", action="store_true",
+                    help="only the chosen group, even after combine")
     ap.add_argument("--no-photoz-prior", action="store_true",
                     help="choose single-line identifications from the line "
                          "evidence and prior only (default: also use the "
@@ -91,7 +101,8 @@ def main():
     from romangrism import plotting as pl
 
     S = gg.Session(a.datadir, a.outdir, group=a.group,
-                   photoz_prior=not a.no_photoz_prior)
+                   photoz_prior=not a.no_photoz_prior, bkg_mode=a.bkg,
+                   field=not a.single_roll)
     if a.ids:
         missing = [i for i in a.ids if i not in S.zinfo]
         if missing:
@@ -115,7 +126,20 @@ def main():
         except KeyError as err:
             sys.exit(f"--panels: unknown panel {err}; use raw, data, "
                      "contam, cleaned")
-    if S.n_exp > 2 and a.panels == "all":
+    many = S.n_exp > 2 or len(getattr(S, "field_groups", [S.group])) > 1
+    tracks = (a.per_page == 1 and (a.tracks_page == "always"
+                                   or (a.tracks_page == "auto" and many)))
+    kinds_tracks = kinds
+    rows2d = None
+    if tracks:
+        # page 1: the cleaned spectrum of the first exposure of each roll;
+        # page 2: every exposure's tracks
+        first = {}
+        for e, g in enumerate(getattr(S, "expgroup", [S.group] * S.n_exp)):
+            first.setdefault(g, e)
+        rows2d = set(first.values())
+        kinds = (2,)
+    elif S.n_exp > 2 and a.panels == "all":
         kinds = (0, 2)          # keep blocks readable with many exposures
     n2d = S.n_exp * len(kinds)
     fmt = a.format or ("pdf" if a.per_page else "png")
@@ -127,7 +151,7 @@ def main():
         c = cuts.setdefault(sid, {})
         pl.source_block(fig, spec, S, sid, zi, fs, rest=rest,
                         smooth=a.smooth, smooth2d=smooth2d, kinds=kinds,
-                        cuts=c)
+                        cuts=c, rows2d=rows2d)
 
     t0 = time.time()
     if a.per_page <= 0:
@@ -179,13 +203,28 @@ def main():
         fig.text(m / W, 0.3 / H, "Roman grism line candidates · "
                  f"calibration {S.calver}", ha="left", va="bottom",
                  fontsize=0.7 * fs, color="0.45")
-        if pdf is not None:
-            pdf.savefig(fig)
-        else:
-            out = f"{stem}_p{ip + 1:03d}.png"
-            fig.savefig(out, dpi=a.dpi)
-            outs.append(out)
-        plt.close(fig)
+        figs = [fig]
+        if tracks:
+            sid, zi = page[0]
+            f2 = plt.figure(figsize=(W, H))
+            gs2 = gridspec.GridSpec(1, 1, figure=f2, left=(m + 0.1) / W,
+                                    right=1 - m / W, top=1 - m / H,
+                                    bottom=(m + 0.55) / H)
+            pl.tracks_block(f2, gs2[0], S, sid, zi, fs, rest=rest,
+                            smooth=a.smooth, smooth2d=smooth2d,
+                            kinds=kinds_tracks, cuts=cuts.setdefault(sid, {}))
+            f2.text(1 - m / W, 0.3 / H, f"{S.group} · page {ip + 1}b of "
+                    f"{len(pages)} (all 2D tracks)", ha="right", va="bottom",
+                    fontsize=0.7 * fs, color="0.45")
+            figs.append(f2)
+        for jf, ff in enumerate(figs):
+            if pdf is not None:
+                pdf.savefig(ff)
+            else:
+                out = f"{stem}_p{ip + 1:03d}{'b' if jf else ''}.png"
+                ff.savefig(out, dpi=a.dpi)
+                outs.append(out)
+            plt.close(ff)
     if pdf is not None:
         pdf.close()
         outs = [stem + ".pdf"]

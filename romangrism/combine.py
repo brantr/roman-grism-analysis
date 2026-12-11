@@ -75,3 +75,100 @@ def stack_spectra(spectra, grid=None, dlam=DLAM):
     flam[den <= 0] = np.nan
     err[den <= 0] = np.nan
     return dict(wave=grid, flam=flam, err=err, n=n)
+
+
+# ---------------------------------------------------------------- fields
+MATCH_ARCSEC = 0.2
+
+
+def associate(cats, primary, tol=MATCH_ARCSEC):
+    """Match the catalogs of several exposure groups on the sky.
+
+    cats: dict group -> Table with id, ra, dec. Returns a Table with one
+    row per source of the primary group: `id` (primary ID), and for every
+    group g `id_<g>` (-1 if unmatched) and `sep_<g>` [arcsec]. Matches are
+    mutual nearest neighbours within `tol`."""
+    import astropy.units as u
+    from astropy.coordinates import SkyCoord
+    from astropy.table import Table
+    P = cats[primary]
+    cp = SkyCoord(np.asarray(P["ra"]) * u.deg, np.asarray(P["dec"]) * u.deg)
+    out = Table()
+    out["id"] = np.asarray(P["id"], int)
+    for g, C in cats.items():
+        if g == primary:
+            out[f"id_{g}"] = np.asarray(P["id"], int)
+            out[f"sep_{g}"] = np.zeros(len(P))
+            continue
+        cg = SkyCoord(np.asarray(C["ra"]) * u.deg,
+                      np.asarray(C["dec"]) * u.deg)
+        i, d, _ = cp.match_to_catalog_sky(cg)
+        j, _, _ = cg.match_to_catalog_sky(cp)
+        mutual = j[i] == np.arange(len(P))
+        ok = (d.arcsec < tol) & mutual
+        ids = np.where(ok, np.asarray(C["id"], int)[i], -1)
+        out[f"id_{g}"] = ids
+        out[f"sep_{g}"] = np.where(ok, d.arcsec, np.nan)
+    out.meta["PRIMARY"] = primary
+    out.meta["GROUPS"] = ",".join(cats)
+    out.meta["TOLASEC"] = tol
+    return out
+
+
+def remap_ids(ids, mapping):
+    """Group IDs -> primary IDs (-1 where the source has no primary
+    counterpart). mapping: dict own_id -> primary_id."""
+    return np.array([mapping.get(int(v), -1) for v in ids], int)
+
+
+def merge_lines(tables, assoc, primary, dwave=25.0):
+    """Combine per-group confirmed-line tables into one list per primary
+    source: a line found in several groups (rolls) at the same wavelength
+    (within dwave) is one entry with n_rolls > 1.
+
+    tables: dict group -> line table (columns id, wave, snr_min, is_star,
+    pair_id, ...). Returns a list of dict rows."""
+    maps = {g: {int(o): int(p) for o, p in zip(assoc[f"id_{g}"],
+                                                assoc["id"]) if o >= 0}
+            for g in tables}
+    entries = []
+    for g, C in tables.items():
+        if C is None or not len(C):
+            continue
+        idc = "id" if "id" in C.colnames else "id_a"
+        for r in C:
+            pid = maps[g].get(int(r[idc]), -1)
+            entries.append(dict(group=g, id=pid, id_own=int(r[idc]),
+                                wave=float(r["wave"]),
+                                snr=float(r["snr_min"]),
+                                is_star=bool(r["is_star"]),
+                                pair_id=str(r["pair_id"]) if "pair_id" in
+                                C.colnames else ""))
+    out = []
+    used = np.zeros(len(entries), bool)
+    for i, a in enumerate(entries):
+        if used[i]:
+            continue
+        grp = [i]
+        if a["id"] >= 0:
+            for j in range(i + 1, len(entries)):
+                b = entries[j]
+                if (not used[j] and b["id"] == a["id"]
+                        and abs(b["wave"] - a["wave"]) < dwave
+                        and b["group"] not in {entries[k]["group"]
+                                               for k in grp}):
+                    grp.append(j)
+        used[grp] = True
+        es = [entries[k] for k in grp]
+        best = max(es, key=lambda e_: e_["snr"])
+        out.append(dict(
+            id=a["id"], wave=float(np.mean([e_["wave"] for e_ in es])),
+            snr_min=best["snr"], is_star=any(e_["is_star"] for e_ in es),
+            pair_id=next((e_["pair_id"] for e_ in es if e_["pair_id"]), ""),
+            n_rolls=len({e_["group"] for e_ in es}),
+            groups=",".join(sorted({e_["group"] for e_ in es})),
+            in_primary=any(e_["group"] == primary for e_ in es),
+            ids_own=",".join(f"{e_['group']}:{e_['id_own']}" for e_ in es),
+            snr_by_group=",".join(f"{e_['group']}:{e_['snr']:.1f}"
+                                  for e_ in es)))
+    return out

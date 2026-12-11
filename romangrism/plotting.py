@@ -115,6 +115,9 @@ def plot_spectrum(ax, spectra, z, title="", line_label="", rest=True,
         ax.plot(ws[oks] * f, fsk[oks], color=STACK_COLOR, lw=1.7,
                 label="inverse-variance stack", drawstyle="steps-mid",
                 zorder=5)
+        inner = oks & (ws > lam_obs_range[0] + 350) & (
+            ws < lam_obs_range[1] - 350)
+        ys.append(fsk[inner])
     ax.axhline(0, color="0.6", lw=0.6)
     yy = np.concatenate(ys) if ys else np.array([0, 1])
     yy = yy[np.isfinite(yy)]
@@ -315,7 +318,7 @@ def plot_pz(ax, zgrid, pz, hyps=(), z_now=None, zmax=6.0):
 
 
 def source_block(fig, spec, S, sid, zi, fs, rest=True, smooth=1,
-                 smooth2d=0.8, kinds=(0, 1, 2), cuts=None):
+                 smooth2d=0.8, kinds=(0, 1, 2), cuts=None, rows2d=None):
     """Everything about one line source in a SubplotSpec: header, direct
     stamp, photo-z p(z), each exposure's 2D cutouts (data − background,
     contamination model, cleaned) and the 1D spectra, sharing the
@@ -329,7 +332,11 @@ def source_block(fig, spec, S, sid, zi, fs, rest=True, smooth=1,
     z = float(v["z_visual"]) if v else float(zi["z"])
     line = str(v["line_id"]) if v else zi["line"]
     rows = [(e, k) for e, k in zi["rows"]]
-    n2d = len(rows) * len(kinds)
+    # 2D panels for these exposures (all by default); the 1D panel always
+    # shows every exposure and their stack
+    rows2d = rows if rows2d is None else [(e, k) for e, k in rows
+                                          if e in rows2d]
+    n2d = len(rows2d) * len(kinds)
     # fixed (inch) heights for text rows, scaled with the font, so the
     # block works at any size: header, the 2D title and the 1D legend
     bh = spec.get_position(fig).height * fig.get_figheight()
@@ -458,14 +465,45 @@ def source_block(fig, spec, S, sid, zi, fs, rest=True, smooth=1,
         n2d + 4, 1, subplot_spec=outer[1, 1],
         height_ratios=[title_in] + [h2d] * n2d + [leg_in, h1d, 2.6 * pt],
         hspace=0.0)
+    ax1 = fig.add_subplot(right[n2d + 2])
+    axes2d = _draw_tracks(fig, right, 1, ax1, S, rows2d, kinds, z, rest,
+                          smooth2d, cuts, fs)
+    specs = []
+    for j, (e, k) in enumerate(rows):
+        A = S.spec[e]
+        specs.append(dict(wave=A["WAVE"][k], flam=A["FLAM"][k],
+                          err=A["FLAM_ERR"][k] if j == 0 else None,
+                          model=A["FLAM_MODEL"][k] if j == 0 else None,
+                          label=f"exp {e + 1} ({S.names[e]})",
+                          color=EXP_COLORS[e % 6]))
+    from .combine import stack_spectra
+    stk = (stack_spectra([(S.spec[e]["WAVE"][k], S.spec[e]["FLAM"][k],
+                           S.spec[e]["FLAM_ERR"][k]) for e, k in rows])
+           if len(rows) > 1 else None)
+    if stk is not None:
+        for sp in specs:
+            sp["err"] = None
+    plot_spectrum(ax1, specs, z, rest=rest, smooth=smooth, fs=fs,
+                  top_axis=False, stack=stk)
+    ax1.legend(loc="lower left", bbox_to_anchor=(0.0, 1.0),
+               ncol=min(len(specs) + 4, 7), frameon=False,
+               fontsize=0.75 * fs, handlelength=1.6, columnspacing=1.2,
+               borderaxespad=0.15)
+    return dict(header=hax, stamp=sax, rgb=rax, pz=pax, spec=ax1,
+                panels2d=axes2d)
+
+
+def _draw_tracks(fig, gs, first, ax1, S, rows2d, kinds, z, rest, smooth2d,
+                 cuts, fs):
+    """2D panels (exposures x kinds) in rows first.. of GridSpec gs,
+    sharing ax1's wavelength axis."""
     labels = {0: "data − background", 1: "contamination model",
               2: "cleaned (data − bkg − contamination)",
               3: "data, no subtraction (asinh)"}
     from .extract import extraction_window
-    ax1 = fig.add_subplot(right[n2d + 2])
     axes2d = []
     ip = 0
-    for e, k in rows:
+    for e, k in rows2d:
         c = cuts.get(e) if cuts is not None else None
         if c is None:
             c = S.cutout(e, k)
@@ -483,7 +521,7 @@ def source_block(fig, spec, S, sid, zi, fs, rest=True, smooth=1,
                 else (np.nan, np.nan))
         lo_w, hi_w = extraction_window(c)
         for j in kinds:
-            ax = fig.add_subplot(right[ip + 1], sharex=ax1)
+            ax = fig.add_subplot(gs[ip + first], sharex=ax1)
             if j == 3:
                 raw = np.asarray(c["raw"], float)
                 fin = np.isfinite(raw)
@@ -520,28 +558,56 @@ def source_block(fig, spec, S, sid, zi, fs, rest=True, smooth=1,
                              loc="left", color="0.3", pad=0.35 * fs)
             axes2d.append(ax)
             ip += 1
-    specs = []
-    for j, (e, k) in enumerate(rows):
-        A = S.spec[e]
-        specs.append(dict(wave=A["WAVE"][k], flam=A["FLAM"][k],
-                          err=A["FLAM_ERR"][k] if j == 0 else None,
-                          model=A["FLAM_MODEL"][k] if j == 0 else None,
-                          label=f"exp {e + 1} ({S.names[e]})",
-                          color=EXP_COLORS[e % 6]))
+    return axes2d
+
+
+def tracks_block(fig, spec, S, sid, zi, fs, rest=True, smooth=1,
+                 smooth2d=0.8, kinds=(0, 1, 2), cuts=None):
+    """A page of every exposure's 2D track for one source (all rolls),
+    with the stacked 1D spectrum below for reference: the second page of
+    a source in the line-candidate report when there are many tracks."""
+    from matplotlib import gridspec
+
     from .combine import stack_spectra
-    stk = (stack_spectra([(S.spec[e]["WAVE"][k], S.spec[e]["FLAM"][k],
-                           S.spec[e]["FLAM_ERR"][k]) for e, k in rows])
-           if len(rows) > 1 else None)
-    if stk is not None:
-        for sp in specs:
-            sp["err"] = None
-    plot_spectrum(ax1, specs, z, rest=rest, smooth=smooth, fs=fs,
-                  top_axis=False, stack=stk)
-    ax1.legend(loc="lower left", bbox_to_anchor=(0.0, 1.0),
-               ncol=len(specs) + 4, frameon=False, fontsize=0.75 * fs,
-               handlelength=1.6, columnspacing=1.2, borderaxespad=0.15)
-    return dict(header=hax, stamp=sax, rgb=rax, pz=pax, spec=ax1,
-                panels2d=axes2d)
+    v = S.verdicts.get(sid)
+    z = float(v["z_visual"]) if v else float(zi["z"])
+    line = str(v["line_id"]) if v else zi["line"]
+    rows = [(e, k) for e, k in zi["rows"]]
+    n2d = len(rows) * len(kinds)
+    bh = spec.get_position(fig).height * fig.get_figheight()
+    pt = fs / 72.0
+    head_in, title_in, leg_in = 3.2 * pt, 1.9 * pt, 2.0 * pt
+    avail = bh - head_in - title_in - leg_in - 2.6 * pt
+    h1d = max(0.26 * avail, 0.9)
+    h2d = max((avail - h1d) / max(n2d, 1), 0.08)
+    gs = gridspec.GridSpecFromSubplotSpec(
+        n2d + 5, 1, subplot_spec=spec,
+        height_ratios=[head_in, title_in] + [h2d] * n2d
+        + [leg_in, h1d, 2.6 * pt], hspace=0.0)
+    hax = fig.add_subplot(gs[0])
+    hax.axis("off")
+    rolls = sorted({S.exposure_pa(e)[0] for e, _ in rows}) if hasattr(
+        S, "exposure_pa") else []
+    hax.text(0.0, 0.6, f"ID {sid}   ·   z = {z:.4f} ({pretty(line)})   ·   "
+             f"all 2D tracks: {len(rows)} exposure(s), "
+             f"{len(rolls)} roll angle(s)"
+             + (" (PA " + ", ".join(f"{r:.1f}°" for r in rolls) + ")"
+                if rolls else ""),
+             fontsize=1.1 * fs, fontweight="bold",
+             color=LINE_COLORS.get(line.split("+")[0], "k"),
+             va="center", transform=hax.transAxes)
+    ax1 = fig.add_subplot(gs[n2d + 3])
+    axes2d = _draw_tracks(fig, gs, 2, ax1, S, rows, kinds, z, rest,
+                          smooth2d, cuts, fs)
+    if axes2d:
+        axes2d[0].set_title("")
+    stk = stack_spectra([(S.spec[e]["WAVE"][k], S.spec[e]["FLAM"][k],
+                          S.spec[e]["FLAM_ERR"][k]) for e, k in rows])
+    plot_spectrum(ax1, [], z, rest=rest, smooth=smooth, fs=fs,
+                  top_axis=False, stack=stk, line_names=False)
+    ax1.legend(loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=2,
+               frameon=False, fontsize=0.75 * fs)
+    return dict(header=hax, spec=ax1, panels2d=axes2d)
 
 
 def _lines_of(S, sid):

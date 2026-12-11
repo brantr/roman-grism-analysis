@@ -587,3 +587,112 @@ compact-source limit curve.
 (Wang et al. 2022) reaches 1×10⁻¹⁶ at 6.5σ, which is 1.5×10⁻¹⁷ per σ. These
 two exposures give 1.9 (compact) to 2.3 (median) ×10⁻¹⁷ per σ in the
 combined spectrum.
+
+## Identifying single lines with the photo-z (issue #11)
+
+The GUI showed the identification with the best line score, while the
+photo-z panel showed a posterior that could favour a different line, and
+nothing said which one was shown. The identification of a single line now
+maximises one posterior:
+
+ln P = ln L (companion lines present or absent, −χ²/2) + ln prior (line)
++ ln p_phot
+
+p_phot is the photo-z probability within ±0.05(1+z) of each
+identification, relative to the best one, with a floor of 10⁻⁴ so that a
+catastrophic photo-z cannot veto the lines outright. The "ambiguous" flag
+now uses the same posterior (margin < 2), where before it used the line
+score alone.
+
+On the test data the photo-z changes 7 of 52 identifications (IDs 180, 952,
+2069, 2613, 3569, 4419, 5158); 18 remain ambiguous. The line table written
+by `lines` is unchanged, so it stays independent of the photometry. The GUI
+and the report apply the photo-z and say so ("z shown: …").
+
+## Median-filter background (issue #9)
+
+`--bkg median` follows the NIRCam slitless practice (EIGER, Kashino et
+al. 2023; FRESCO, Oesch et al. 2023; Matthee et al. 2024; the
+`nircam_grism` code of F. Sun). It runs a median along the dispersion
+(71 px, with a 10 px hole), then masks pixels with S/N > 3 and runs it again.
+Roman's dispersion is lower than NIRCam's: a 71 px kernel is about
+770 Å, against a line FWHM of about 2–3 px.
+
+Comparison on the test data (2 exposures, same line tests in both modes):
+
+| | forward model | median filter |
+|---|---|---|
+| sources with confirmed lines | 52 | 57 |
+| lines | – | 59 |
+| in common | 39 | 39 |
+| only in this mode | 13 | 18 |
+
+The common lines agree in wavelength to 0.1 Å (median). Cases worth a
+look:
+
+- **ID 1752** (model only). Its "Hα" sits where a bright neighbour's
+  contamination begins. The median mode finds it in exposure 1 (S/N 16)
+  but not in exposure 2. It is probably an artefact of the contamination
+  edge.
+- **ID 4419.** The strongest feature, at about 14 500 Å observed, is a
+  compact round blob in both exposures. It looks like an unmodelled zeroth
+  order of a source above the detector edge, not an emission line, and it
+  is correctly not in the line list.
+
+The median filter costs about 35 s per exposure (two passes, NaN-aware
+median by sorting). The two modes fail in different places: the model fails
+where the model is poor (sources outside the image, ghosts), and the
+median filter where continua change quickly (trace ends, bright
+neighbours' trace edges). Agreement between the two is a useful
+confidence check.
+
+## Several roll angles
+
+The test data has a single roll (PA 164.9°), so a second roll was
+simulated (`scripts/simulate_roll.py`) to exercise the multi-roll code:
+
+1. Every L2 file is copied with the detector rotated by Δθ = 30° about its
+   centre. The new WCS is a rotation composed with the original forward
+   transform, so pixel → sky stays exact: the sky positions agree to
+   0.000″ and the round trip is good to ≤ 0.0003 px. `roll_ref` is
+   increased by Δθ and the exposure numbers by 10.
+2. The roll-2 direct images are the rotated (interpolated) originals.
+3. The roll-2 grism images are the forward model of the roll-2 catalog
+   (with the roll-1 trace, calibration and zeroth order), plus the roll-1
+   background, Gaussian noise at the error array's level and 43 injected
+   emission lines (`truth_lines.fits`).
+
+Interpolation smooths the noise of the rotated direct images, so roll 2
+detects more sources (9926 against 5218). This is an artefact of the
+simulation, not something to expect of real data.
+
+Results of running the whole pipeline on both rolls (`outputs_tworoll`):
+
+- **Trace and calibration.** Roll 2 is measured independently: 26 stars,
+  trace length 840 px (roll 1: 836–842). Its response ratio is 0.88 (roll
+  1: 0.94–0.96); the interpolated direct images are a likely cause.
+- **Association.** 3879 of the 5218 roll-1 sources are matched in roll 2,
+  with a median separation of 0.017″.
+- **GUI and report.** Each source shows 4 exposures in 2 rolls, labelled
+  PA 164.9° and 194.9°. The fitted dispersion directions on the sky are
+  104.7° and 135.2° E of N.
+- **Injected lines.** They are present in the roll-2 spectra with 95 % of
+  the injected integrated flux, but no roll-2 line passes all the tests
+  at the injected wavelength. There are two reasons:
+  1. **Wavelength offset.** The lines come out ≈ −25 Å (about 2 px) from
+     where they were injected. The roll-2 trace measurement places the
+     blue end of the trace (`lo`) 3.0 px from the roll-1 trace that was
+     used to render it, and the wavelength scale is tied to that edge.
+  2. **Broader lines.** The rotated, interpolated direct images make
+     broader monochromatic line images, so the peak S/N per exposure is
+     lower (often < 5).
+
+  So `combine` finds no line in both rolls, though the stacked spectra show
+  the lines. The simulation exercises the geometry, association, stacking
+  and display. It is not a fair test of line recovery.
+
+What this suggests for real multi-roll data: the wavelength zero point of
+each roll rests on its measured trace edge, and a 2–3 px error in that
+edge shifts every wavelength by 20–30 Å. Lines detected in both rolls
+should be used to measure, and remove, the offset between rolls before
+merging (the merge tolerance is 25 Å).

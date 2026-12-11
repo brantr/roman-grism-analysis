@@ -205,9 +205,17 @@ def badge(text, color, fg="white"):
 class Session:
     """All pipeline products of one exposure group (detector + roll),
     loaded lazily. Exposures of a group share one source catalog, so a
-    source has the same ID in every exposure."""
+    source has the same ID in every exposure.
 
-    def __init__(self, datadir, outdir, group=None, photoz_prior=True):
+    Field mode (several roll angles, after `grism_extract.py combine`): the
+    exposures of every group are loaded, the primary group's catalog
+    defines the source IDs, and the other groups' IDs are translated to
+    them in memory through field_assoc.fits (sources without a primary
+    counterpart get ID -1). bkg_mode "median" loads the median-filter
+    products (suffix _mf) instead of the forward-model ones."""
+
+    def __init__(self, datadir, outdir, group=None, photoz_prior=True,
+                 bkg_mode="model", field=True):
         from astropy.io import fits
         from astropy.table import Table
 
@@ -221,19 +229,53 @@ class Session:
         self.groups = list(dict.fromkeys(p["group"] for p in allp))
         if not self.groups:
             raise SystemExit("no grism exposures found in " + datadir)
+        from romangrism.extract import SUFFIX
+        self.bkg_mode = bkg_mode
+        self.sfx = sfx = SUFFIX[bkg_mode]
         self.group = group if group in self.groups else self.groups[0]
-        ps = [p for p in allp if p["group"] == self.group]
-        have = [p for p in ps if os.path.exists(os.path.join(
-            outdir, f"spec1d_{ge.tag(p['grism'], p)}.fits"))]
-        if not have:
-            raise SystemExit(f"no extracted spectra for group {self.group} in "
-                             f"{outdir}; run the pipeline first")
+        # field mode: every roll, IDs of the primary group
+        apath = os.path.join(outdir, "field_assoc.fits")
+        self.assoc = None
+        order = [self.group]
+        if field and len(self.groups) > 1 and os.path.exists(apath):
+            A = Table.read(apath)
+            if A.meta.get("PRIMARY") == self.group:
+                self.assoc = A
+                order += [g for g in str(A.meta["GROUPS"]).split(",")
+                          if g != self.group and g in self.groups]
+            else:
+                print(f"field_assoc.fits has primary "
+                      f"{A.meta.get('PRIMARY')}; showing {self.group} alone "
+                      f"(rerun combine with --group {self.group})")
+
+        def has_spec(p):
+            return os.path.exists(os.path.join(
+                outdir, f"spec1d_{ge.tag(p['grism'], p)}{sfx}.fits"))
+        have = [p for g in order for p in allp
+                if p["group"] == g and has_spec(p)]
+        if not [p for p in have if p["group"] == self.group]:
+            raise SystemExit(f"no extracted spectra ({bkg_mode}) for group "
+                             f"{self.group} in {outdir}; run the pipeline "
+                             "first")
         self.plans = have
+        self.expgroup = [p["group"] for p in have]
+        self.field_groups = list(dict.fromkeys(self.expgroup))
         self.names = [ge.tag(p["grism"], p) for p in self.plans]
         self.t = [Table.read(os.path.join(outdir, f"sources_{n}.fits"))
                   for n in self.names]
-        self.spec = [fits.getdata(os.path.join(outdir, f"spec1d_{n}.fits"))
-                     for n in self.names]
+        self.spec = [fits.getdata(os.path.join(outdir,
+                                               f"spec1d_{n}{sfx}.fits"),
+                                  memmap=False) for n in self.names]
+        # translate other groups' IDs to the primary group's
+        for e, g in enumerate(self.expgroup):
+            if g == self.group:
+                continue
+            own2p = {int(o): int(p_) for o, p_ in
+                     zip(self.assoc[f"id_{g}"], self.assoc["id"]) if o >= 0}
+            from romangrism.combine import remap_ids
+            self.t[e]["id_own"] = self.t[e]["id"]
+            self.t[e]["id"] = remap_ids(self.t[e]["id"], own2p)
+            self.spec[e]["ID"] = remap_ids(self.spec[e]["ID"], own2p)
         self.n_exp = len(self.names)
         self.refband = tr.ref_band(self.t[0])
         self.bands = tr.bands_in(self.t[0])
@@ -241,10 +283,16 @@ class Session:
         self._img = [None] * self.n_exp
         self._rows = [{int(v): k for k, v in enumerate(A["ID"])}
                       for A in self.spec]
-        lc = os.path.join(outdir, f"line_candidates_{self.group}.fits")
+        lc = os.path.join(outdir, f"line_candidates_{self.group}{sfx}.fits")
         if not os.path.exists(lc):
-            lc = os.path.join(outdir, "line_candidates.fits")
+            lc = os.path.join(outdir, f"line_candidates{sfx}.fits")
+        fl = os.path.join(outdir, f"field_lines{sfx}.fits")
+        if self.assoc is not None and os.path.exists(fl):
+            lc = fl                    # lines merged across rolls
+        self.lines_file = lc
         self.lines = Table.read(lc) if os.path.exists(lc) else None
+        if self.lines is not None and "id" in self.lines.colnames:
+            self.lines = self.lines[np.asarray(self.lines["id"]) >= 0]
         if self.lines is not None and "id" not in self.lines.colnames \
                 and "id_a" in self.lines.colnames:
             self.lines.rename_column("id_a", "id")
@@ -332,6 +380,14 @@ class Session:
                             float)
             yr = np.asarray(t["y_ref"] if "y_ref" in t.colnames else t["y"],
                             float)
+            if self.expgroup[e] != self.group:
+                # another roll: its x_ref/y_ref are in its own reference
+                # frame; use the primary frame positions of matched sources
+                pos = {int(i): (a, b) for i, a, b in
+                       zip(self.t[0]["id"], self.xr, self.yr)}
+                ids = np.asarray(t["id"], int)
+                xr = np.array([pos.get(i, (np.nan, np.nan))[0] for i in ids])
+                yr = np.array([pos.get(i, (np.nan, np.nan))[1] for i in ids])
             xg, yg = np.asarray(t["x"], float), np.asarray(t["y"], float)
             ok = np.isfinite(xr) & np.isfinite(yr) & np.isfinite(xg) \
                 & np.isfinite(yg)
@@ -394,6 +450,10 @@ class Session:
             from romangrism import extract as ex
             fm, g, bkg, cal = ex.load_model(self.plans[e], self.names[e],
                                             self.outdir)
+            if self.bkg_mode == "median":
+                bkg = np.nan_to_num(ex.median_background(
+                    self.plans[e], self.names[e], self.outdir, g=g,
+                    verbose=False))
             data = np.nan_to_num(g.data).astype(np.float32)
             err = np.where(np.isfinite(g.err) & (g.err > 0), g.err,
                            np.inf).astype(np.float32)
@@ -405,7 +465,8 @@ class Session:
     def cutout(self, e, k):
         from romangrism import extract as ex
         fm, (data, bkg, err, bad) = self.model(e)
-        return ex.cutout(fm, k, data, bkg, err, bad)
+        return ex.cutout(fm, k, data, bkg, err, bad,
+                         subtract_contam=self.bkg_mode != "median")
 
     # verdicts (one file per group)
     def _vpath(self, ext):
@@ -562,9 +623,14 @@ class Inspector(QtWidgets.QMainWindow):
         title = QtWidgets.QLabel("Roman Grism Inspector")
         title.setObjectName("title")
         hdr.addWidget(title)
+        nroll = len(getattr(self.S, "field_groups", [self.S.group]))
+        rolls = (f"{nroll} rolls (primary {self.S.group})" if nroll > 1
+                 else self.S.group)
+        mode = ("background: <b>median filter</b>"
+                if self.S.bkg_mode == "median" else "background: forward model")
         sub = QtWidgets.QLabel(
-            f"{self.S.group} &nbsp;·&nbsp; {' · '.join(self.S.names)} "
-            f"&nbsp;·&nbsp; calibration "
+            f"{rolls} &nbsp;·&nbsp; {' · '.join(self.S.names)} "
+            f"&nbsp;·&nbsp; {mode} &nbsp;·&nbsp; calibration "
             f"{self.S.calver}")
         sub.setObjectName("subtitle")
         sub.setTextFormat(QtCore.Qt.TextFormat.RichText)
@@ -586,6 +652,7 @@ class Inspector(QtWidgets.QMainWindow):
         self.tabs.addTab(split, "Inspector")
         self._tab_builders = {}
         for name, fn in (("Forward model", self._tab_forward_model),
+                         ("Rolls", self._tab_rolls),
                          ("Line limits", self._tab_line_limits),
                          ("Calibration", self._tab_calibration),
                          ("Photo-z vs grism", self._tab_photoz)):
@@ -850,7 +917,7 @@ class Inspector(QtWidgets.QMainWindow):
             # "g" on another tab never records a verdict)
             s.activated.connect(lambda fn=fn: fn() if
                                 self.tabs.currentIndex() == 0 else None)
-        for i in range(5):
+        for i in range(6):
             s = QtGui.QShortcut(QtGui.QKeySequence(f"Ctrl+{i + 1}"), self)
             s.activated.connect(lambda i=i: self.tabs.setCurrentIndex(i))
 
@@ -946,7 +1013,10 @@ class Inspector(QtWidgets.QMainWindow):
         elif kind == "model":
             img = fm.image
         elif kind == "residual":
-            img = data - bkg - fm.image
+            # median mode: bkg is the running-median continuum, which
+            # already contains every source's continuum
+            img = (data - bkg if self.S.bkg_mode == "median"
+                   else data - bkg - fm.image)
         else:
             img = data - bkg
         return np.where(bad, np.nan, img)
@@ -1061,8 +1131,11 @@ class Inspector(QtWidgets.QMainWindow):
 
     def _select_id(self, sid):
         """Select a source by ID (switching to 'all' if needed)."""
-        k0 = self.S.row(0, sid)
+        k0 = self.S.row(0, sid) if sid >= 0 else None
         if k0 is None:
+            self.status.showMessage(
+                "That trace belongs to a source not in the primary roll's "
+                "catalog" if sid < 0 else f"ID {sid} not found")
             return
         if k0 not in self.order:
             self.subset_box.setCurrentText("all")
@@ -1729,6 +1802,168 @@ class Inspector(QtWidgets.QMainWindow):
             f.setBold(bb == b)
             lab.setFont(f)
 
+
+    # ------------------------------------------------------------- rolls
+    def _tab_rolls(self):
+        """Every grism exposure of every roll angle around the selected
+        source, each in its own detector orientation (rows: rolls)."""
+        T = self.T
+        box = QtWidgets.QVBoxLayout()
+        top = QtWidgets.QHBoxLayout()
+        self.roll_kind = QtWidgets.QComboBox()
+        self.roll_kind.addItems(["data − background", "model", "residual",
+                                 "data"])
+        top.addWidget(self.roll_kind)
+        b = QtWidgets.QPushButton("Re-centre")
+        b.clicked.connect(lambda: self._rolls_draw(home=True))
+        top.addWidget(b)
+        self.roll_info = QtWidgets.QLabel()
+        self.roll_info.setObjectName("subtitle")
+        top.addWidget(self.roll_info, 1)
+        box.addLayout(top)
+        grid = QtWidgets.QGridLayout()
+        grid.setSpacing(6)
+        self.roll_views = []
+        for gi, g in enumerate(self.S.field_groups):
+            exps = [e for e, gg in enumerate(self.S.expgroup) if gg == g]
+            for j, e in enumerate(exps):
+                roll, pa_d = self.S.exposure_pa(e)
+                pw = pg.PlotWidget()
+                pw.setBackground(T["panel"])
+                self._style_plot(pw.getPlotItem(), bottom="detector x",
+                                 left="detector y")
+                pw.setMenuEnabled(False)
+                pw.setTitle(f"{self.S.names[e]} · telescope PA {roll:.1f}° · "
+                            f"dispersion → PA {pa_d:.0f}° (E of N)",
+                            color=T["muted"], size=f"{self.fs(9.5):.0f}pt")
+                im = pg.ImageItem(autoDownsample=True)
+                im.setColorMap(self._cmap(T["cmap_2d"]))
+                pw.addItem(im)
+                nbc = QtGui.QColor(T["contam"])
+                nbc.setAlpha(150)
+                nb = pg.PlotDataItem(pen=pg.mkPen(
+                    nbc, width=1, style=QtCore.Qt.PenStyle.DashLine))
+                pw.addItem(nb)
+                sel = pg.PlotDataItem(pen=pg.mkPen(T["pick"], width=2))
+                pw.addItem(sel)
+                zero = pg.ScatterPlotItem(size=14, brush=None, symbol="o",
+                                          pen=pg.mkPen(T["pick"], width=2))
+                pw.addItem(zero)
+                self._limit_view(pw, 4088, 4088)
+                pw.scene().sigMouseClicked.connect(
+                    lambda ev, pw=pw, e=e: self._roll_click(ev, pw, e))
+                grid.addWidget(pw, gi, j)
+                self.roll_views.append(dict(e=e, pw=pw, im=im, nb=nb, sel=sel,
+                                            zero=zero, loaded=None))
+        holder = QtWidgets.QWidget()
+        holder.setLayout(grid)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(holder, 1)
+        row.addWidget(self._make_slider("rolls", self._slider_from_pct(99.5)))
+        box.addLayout(row, 1)
+        hint = QtWidgets.QLabel(
+            "one row per roll angle; each panel in its own detector frame "
+            "(dispersion along +y) · outlined: the selected source's trace, "
+            "dashed: traces overlapping it, circle: its zeroth order · click "
+            "a trace to select its source · wheel/drag to zoom/pan")
+        hint.setObjectName("subtitle")
+        hint.setWordWrap(True)
+        box.addWidget(hint)
+        self.roll_kind.currentIndexChanged.connect(
+            lambda _: self._rolls_draw(reload=True))
+        self._roll_geom = {}
+        self._rolls_draw(home=True)
+        return card(box)
+
+    def _rolls_draw(self, reload=False, home=True):
+        if not hasattr(self, "roll_views") or not hasattr(self, "k"):
+            return
+        kind = self.roll_kind.currentText()
+        sid = int(self.S.spec[0]["ID"][self.k])
+        vals = []
+        nrolls = len(self.S.field_groups)
+        seen = 0
+        for v in self.roll_views:
+            e = v["e"]
+            if v["loaded"] != kind or reload:
+                if self.S._fm[e] is None:
+                    self.status.showMessage(
+                        f"Building the forward model of {self.S.names[e]} "
+                        "(first time only)…")
+                    QtWidgets.QApplication.processEvents()
+                img = self._grism_image(e, kind)
+                ny, nx = img.shape
+                v["im"].setImage(np.nan_to_num(img.astype(np.float32)),
+                                 autoLevels=False)
+                v["im"].setRect(QtCore.QRectF(-0.5, -0.5, nx, ny))
+                v["loaded"] = kind
+                v["vals"] = img[np.isfinite(img)][::131]
+                self._roll_geom[e] = self._trace_geometry(e)
+            vals.append(v["vals"])
+            G = self._roll_geom[e]
+            k = self.S.row(e, sid)
+            if k is None:
+                for it in ("sel", "nb"):
+                    v[it].setData([], [])
+                v["zero"].setData([], [])
+                continue
+            seen += 1
+            xa = G["xc"][k] + G["tilt"][k] * (G["y0"][k] - G["ys"][k])
+            xb = G["xc"][k] + G["tilt"][k] * (G["y1"][k] - G["ys"][k])
+            h = G["half"][k]
+            v["sel"].setData([xa - h, xb - h, xb + h, xa + h, xa - h],
+                             [G["y0"][k], G["y1"][k], G["y1"][k], G["y0"][k],
+                              G["y0"][k]])
+            if np.isfinite(G["zx"][k]):
+                v["zero"].setData([G["zx"][k]], [G["zy"][k]])
+            else:
+                v["zero"].setData([], [])
+            # overlapping neighbours (same test as the grism panel)
+            xc0 = 0.5 * (xa + xb)
+            over = np.where((np.abs(G["xc"] - xc0) < G["half"] + h + 2)
+                            & (G["y1"] > G["y0"][k]) & (G["y0"] < G["y1"][k])
+                            & (np.arange(len(G["xc"])) != k))[0][:25]
+            xx, yy = [], []
+            for i in over:
+                a_ = G["xc"][i] + G["tilt"][i] * (G["y0"][i] - G["ys"][i])
+                b_ = G["xc"][i] + G["tilt"][i] * (G["y1"][i] - G["ys"][i])
+                hh = G["half"][i]
+                xx += [a_ - hh, b_ - hh, b_ + hh, a_ + hh, a_ - hh, np.nan]
+                yy += [G["y0"][i], G["y1"][i], G["y1"][i], G["y0"][i],
+                       G["y0"][i], np.nan]
+            v["nb"].setData(xx, yy, connect="finite")
+            if home:
+                pad = 0.08 * (G["y1"][k] - G["y0"][k])
+                v["pw"].setRange(xRange=(xc0 - 90, xc0 + 90),
+                                 yRange=(G["y0"][k] - pad, G["y1"][k] + pad),
+                                 padding=0)
+        v_all = np.concatenate(vals) if vals else np.array([0.0, 1.0])
+        self._level_src["rolls"] = (None, v_all, 1, None)
+        self._apply_stretch("rolls")
+        self.roll_info.setText(
+            f"ID {sid}: on {seen} of {len(self.roll_views)} exposure(s) in "
+            f"{nrolls} roll(s)" + ("" if nrolls > 1 else
+                                   " — only one roll angle in this data"))
+        self.status.showMessage(self.HELP)
+
+    def _roll_click(self, ev, pw, e):
+        if ev.double() or e not in self._roll_geom:
+            return
+        vb = pw.plotItem.vb
+        if not vb.sceneBoundingRect().contains(ev.scenePos()):
+            return
+        pos = vb.mapSceneToView(ev.scenePos())
+        G = self._roll_geom[e]
+        x, y = pos.x(), pos.y()
+        xc = G["xc"] + G["tilt"] * (y - G["ys"])
+        inside = (y >= G["y0"]) & (y <= G["y1"]) & (np.abs(x - xc)
+                                                     <= G["half"])
+        if not inside.any():
+            return
+        cand = np.where(inside)[0]
+        i = cand[np.argmin(np.abs(x - xc[cand]))]
+        self._select_id(int(self.S.t[e]["id"][i]))
+
     # ------------------------------------------- linked image panels
     @staticmethod
     def _limit_view(pw, nx, ny):
@@ -1985,6 +2220,7 @@ class Inspector(QtWidgets.QMainWindow):
         hi = np.percentile(v, self._pct_from_slider(self.sliders[key].value()))
         lo = abs_lo if abs_lo is not None else np.percentile(v, lo_pct)
         items = ([im for _, im, *_ in self.fm_view] if key == "fm"
+                 else [v["im"] for v in self.roll_views] if key == "rolls"
                  else [item])
         for it in items:
             it.setLevels([lo, max(hi, lo + 1e-6)])
@@ -2477,6 +2713,8 @@ class Inspector(QtWidgets.QMainWindow):
         self.reset_image_views()
         if hasattr(self, "fm_view"):
             self._fm_mark()
+        if hasattr(self, "roll_views"):
+            self._rolls_draw()
 
     def _draw_info(self):
         S, k, T = self.S, self.k, self.T
@@ -2885,6 +3123,13 @@ def main():
     ap.add_argument("--group", default=None,
                     help="exposure group (detector + roll, e.g. "
                          "wfi01_pa164p9); default: the first")
+    ap.add_argument("--bkg", choices=["model", "median"], default="model",
+                    help="which extraction to show: forward-model ('model', "
+                         "default) or median-filter background ('median', "
+                         "products with suffix _mf)")
+    ap.add_argument("--single-roll", action="store_true",
+                    help="show only the chosen group even when "
+                         "field_assoc.fits (from combine) exists")
     ap.add_argument("--no-photoz-prior", action="store_true",
                     help="choose between single-line identifications from "
                          "the line evidence and prior only (default: also "
@@ -2897,7 +3142,8 @@ def main():
     app.setStyle("Fusion")
     print("loading pipeline products...")
     S = Session(args.datadir, args.outdir, group=args.group,
-                photoz_prior=not args.no_photoz_prior)
+                photoz_prior=not args.no_photoz_prior, bkg_mode=args.bkg,
+                field=not args.single_roll)
     if len(S.groups) > 1:
         print(f"groups: {', '.join(S.groups)}; showing {S.group} "
               "(use --group to choose)")
