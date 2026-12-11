@@ -218,10 +218,56 @@ def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0,
 
 
 def passes(r, side_snr=3.0, side_ratio=0.3, struct=1.5, contam_feat=0.5):
-    return ((not r["broad"]) and abs(r["side_snr"]) < side_snr
-            and r["side_ratio"] < side_ratio and r["struct"] < struct
-            and r.get("contam_feature_ratio", 0.0) < contam_feat
-            and r.get("n_shared", 0) == 0)
+    return not failed_tests(r, side_snr, side_ratio, struct, contam_feat)
+
+
+# tests that a neighbour's light or a detector feature can fail; a line
+# failing only these in one roll angle can be vindicated by another roll,
+# where the dispersion direction (and so the contamination) differs
+CONTAM_TESTS = ("sideband", "structure", "contam_feature", "shared")
+
+
+def failed_tests(r, side_snr=3.0, side_ratio=0.3, struct=1.5,
+                 contam_feat=0.5):
+    """Names of the rejection tests a candidate fails ([] = passes)."""
+    out = []
+    if r["broad"]:
+        out.append("broad")
+    if not (abs(r["side_snr"]) < side_snr and r["side_ratio"] < side_ratio):
+        out.append("sideband")
+    if not r["struct"] < struct:
+        out.append("structure")
+    if not r.get("contam_feature_ratio", 0.0) < contam_feat:
+        out.append("contam_feature")
+    if r.get("n_shared", 0) != 0:
+        out.append("shared")
+    return out
+
+
+def candidates_table(res, A, name):
+    """Every S/N >= 5 candidate of one exposure with its test results
+    (written by `lines` as candidates_<grism>.fits, read by `combine`)."""
+    from astropy.table import Table
+    rows = []
+    for r in res:
+        f = failed_tests(r)
+        rows.append(dict(id=int(A["ID"][r["k"]]), wave=float(r["wave"]),
+                         snr=float(r["snr"]), row=int(r["row"]),
+                         xdet=float(r["xdet"]), ydet=float(r["ydet"]),
+                         side_snr=float(r["side_snr"]),
+                         side_ratio=float(r["side_ratio"]),
+                         structure=float(r["struct"]),
+                         contam_feature_ratio=float(
+                             r.get("contam_feature_ratio", 0.0)),
+                         n_shared=int(r.get("n_shared", 0)),
+                         broad=bool(r["broad"]), passes=not f,
+                         failed=",".join(f)))
+    T = Table(rows=rows) if rows else Table(names=("id", "wave", "snr",
+                                                   "passes", "failed"),
+                                            dtype=(int, float, float, bool,
+                                                   str))
+    T.meta["EXPOSURE"] = name
+    return T
 
 
 def flag_shared(res, dx=4.0, dy=8.0, min_snr=4.0):

@@ -242,6 +242,8 @@ def run_lines(args):
                                           suffix=sfx)
             print(f"{name}: {len(res)} S/N>5 candidates, "
                   f"{sum(L.passes(r) for r in res)} pass all tests")
+            L.candidates_table(res, A, name).write(os.path.join(
+                args.outdir, f"candidates_{name}{sfx}.fits"), overwrite=True)
             found.append((res, A, t))
             names.append(name)
         if not found:
@@ -463,13 +465,25 @@ def run_limits(args):
               f"{100 * out.meta['PLATEAU']:.0f} % ({time.time() - t0:.0f}s)")
 
 
+# a line rejected in one roll only by contamination tests is rescued when
+# another roll sees it at S/N >= RESCUE_SNR_OTHER, with a consistent flux,
+# not contaminated there, and the stack of all exposures has
+# S/N >= RESCUE_SNR_STACK; RESCUE_DW: same line [A]
+RESCUE_SNR_OTHER, RESCUE_SNR_STACK, RESCUE_DW = 4.0, 7.0, 50.0
+
+
 def run_combine(args):
-    """Combine exposure groups (roll angles): association, merged lines
-    with cross-roll confirmation, stacked spectra."""
+    """Combine exposure groups (roll angles): a field catalog, the
+    wavelength offsets between rolls, merged lines with cross-roll
+    evidence (and lines rescued by another roll), stacked spectra."""
+    import json
+
     from astropy.table import Table
     from romangrism import combine as cb
+    from romangrism import frames as fr
     from romangrism import lines as L
     from romangrism import linelimits as LL
+    from romangrism import trace as tr
     from romangrism.extract import SUFFIX
     sfx = SUFFIX[args.bkg]
     groups = groups_of(plan(args.datadir, args.ref))
@@ -486,7 +500,10 @@ def run_combine(args):
               "to combine (needs two or more roll angles / detectors)")
         return
     primary = args.group if args.group in have else next(iter(have))
+    have = {primary: have[primary],
+            **{g: v for g, v in have.items() if g != primary}}
     t0 = time.time()
+    # 1. association and the field catalog
     A = cb.associate({g: c for g, (c, _) in have.items()}, primary)
     A.write(os.path.join(args.outdir, "field_assoc.fits"), overwrite=True)
     for g in have:
@@ -495,70 +512,200 @@ def run_combine(args):
             print(f"  {g}: {n} of {len(A)} {primary} sources matched "
                   f"(median separation "
                   f"{np.nanmedian(A[f'sep_{g}']):.3f}\")")
-    # all exposures of all groups, with IDs mapped to the primary's
-    specs, rows_of, sg_of = [], {}, {}
+    srcs = {g: Table.read(os.path.join(args.outdir, f"sources_{names[0]}.fits"))
+            for g, (_, names) in have.items()}
+    maps = cb.field_ids(A, srcs, primary)
+    ref = fr.load_direct(args.outdir, primary, tr.ref_band(srcs[primary]))
+    FC = cb.field_catalog(srcs, maps, primary, ref_wcs=ref.wcs)
+    FC.write(os.path.join(args.outdir, "field_catalog.fits"), overwrite=True)
+    n_only = {g: int(np.sum(FC["group"] == g)) for g in have if g != primary}
+    print("  field catalog: " + f"{len(FC)} sources ({len(srcs[primary])} "
+          f"from {primary}; " + ", ".join(f"{n} only in {g}"
+                                         for g, n in n_only.items()) + ")")
+    # 2. all exposures, rows per field ID and group
+    specs, rows_g, sig_g, star_g, exp_names = [], {}, {}, {}, []
     for g, (cat, names) in have.items():
-        own2p = {int(o): int(p_) for o, p_ in zip(A[f"id_{g}"], A["id"])
-                 if o >= 0}
+        st = srcs[g]
+        sig_g[g] = {maps[g][int(st["id"][i])]: L.source_sigma_rows(st, i)
+                    for i in range(len(st))}
+        pl = tr.point_like(st)
+        star_g[g] = {maps[g][int(v)]: bool(pl[i])
+                     for i, v in enumerate(st["id"])}
+        R = rows_g.setdefault(g, {})
         for n in names:
             S_ = Table(fits.getdata(os.path.join(args.outdir,
                                                  f"spec1d_{n}{sfx}.fits")))
             e = len(specs)
             specs.append(S_)
+            exp_names.append((g, n))
             for k, own in enumerate(np.asarray(S_["ID"], int)):
-                pid = own2p.get(int(own))
-                if pid is not None:
-                    rows_of.setdefault(pid, []).append((e, k))
-        if g == primary:
-            st = Table.read(os.path.join(args.outdir,
-                                         f"sources_{names[0]}.fits"))
-            sg_of = {int(st["id"][i]): L.source_sigma_rows(st, i)
-                     for i in range(len(st))}
-    # merged line list, re-measured on the stack of every exposure
+                R.setdefault(maps[g][int(own)], []).append((e, k))
     tabs = {}
     for g in have:
         lc = os.path.join(args.outdir, f"line_candidates_{g}{sfx}.fits")
         tabs[g] = Table.read(lc) if os.path.exists(lc) else None
-    rows = cb.merge_lines(tabs, A, primary)
+    lines_g = {g: [(maps[g][int(r["id"])], float(r["wave"]),
+                    float(r["snr_min"]), bool(r["is_star"])) for r in T]
+               for g, T in tabs.items() if T is not None and len(T)}
+    # 3. wavelength offsets between rolls; shift the other rolls' spectra
+    off = cb.roll_offsets(specs, rows_g, lines_g, primary)
+    for g, o in off.items():
+        if g != primary:
+            print(f"  {g}: wavelength offset {o['dlam']:+.1f} "
+                  f"+- {o['err']:.1f} A from {o['n']} line(s)"
+                  + ("" if o["n"] >= 3 else " (too few lines: not applied)"))
+    dl = {g: o["dlam"] for g, o in off.items()}
+    for e, (g, n) in enumerate(exp_names):
+        if dl.get(g, 0.0):
+            specs[e]["WAVE"] = specs[e]["WAVE"] + dl[g]
+    with open(os.path.join(args.outdir, f"field_offsets{sfx}.json"),
+              "w") as f:
+        json.dump(dict(primary=primary, bkg=args.bkg, offsets=off,
+                       note="lambda(primary scale) = lambda(group) + dlam"),
+                  f, indent=1)
+
+    def meas(g, sid, lam):
+        rr = rows_g[g].get(sid, [])
+        if not rr:
+            return np.nan, np.nan
+        f, fe, _ = LL.measure_line(specs, rr, sig_g[g].get(sid, 1.3), lam)
+        return f, fe
+
+    # 4. merged lines and the evidence of every roll
+    rows = cb.merge_lines(tabs, maps, primary, offsets=dl)
     for r in rows:
-        if r["id"] >= 0 and r["id"] in rows_of:
-            f, fe, _ = LL.measure_line(specs, rows_of[r["id"]],
-                                       sg_of.get(r["id"], 1.3), r["wave"])
-            r["flux_stack"], r["flux_err_stack"] = f, fe
-            r["snr_stack"] = f / fe if fe and fe > 0 else np.nan
-            r["n_exp"] = len(rows_of[r["id"]])
-        else:
-            r["flux_stack"] = r["flux_err_stack"] = r["snr_stack"] = np.nan
-            r["n_exp"] = 0
+        found = r["groups"].split(",")
+        M = {g: meas(g, r["id"], r["wave"]) for g in have}
+        allr = [rr for g in have for rr in rows_g[g].get(r["id"], [])]
+        f, fe, _ = (LL.measure_line(specs, allr, sig_g[primary].get(
+            r["id"], 1.3), r["wave"]) if allr else (np.nan, np.nan, []))
+        r["flux_stack"], r["flux_err_stack"] = f, fe
+        r["snr_stack"] = f / fe if fe and fe > 0 else np.nan
+        r["n_exp"] = len(allr)
+        fr_ = [M[g] for g in found if np.isfinite(M[g][0])]
+        ref_ = ((np.mean([v[0] for v in fr_]),
+                 np.sqrt(np.sum([v[1] ** 2 for v in fr_])) / len(fr_))
+                if fr_ else (np.nan, np.nan))
+        others = {g: M[g] for g in have if g not in found}
+        st, sup, con = cb.cross_roll_status(r["n_rolls"], others, ref_)
+        r.update(status=st, rescued=False, support=",".join(sup),
+                 conflict=",".join(con), failed_own="",
+                 flux_by_group=",".join(
+                     f"{g}:{M[g][0]:.3g}+-{M[g][1]:.2g}" for g in have))
+    # 5. lines that failed only contamination tests in one roll, rescued by
+    #    a clean, consistent detection in another roll
+    rescued = []
+    cand_tab = {}
+    for g, (_, names) in have.items():
+        for n in names:
+            cp = os.path.join(args.outdir, f"candidates_{n}{sfx}.fits")
+            if os.path.exists(cp):
+                C = Table.read(cp)
+                C["fid"] = [maps[g][int(v)] for v in C["id"]]
+                C["wave_p"] = np.asarray(C["wave"], float) + dl.get(g, 0.0)
+                cand_tab[n] = C
+    for g, (_, names) in have.items():
+        cand = []
+        for n in names:
+            if n not in cand_tab:
+                continue
+            for c in cand_tab[n]:
+                fl = [x for x in str(c["failed"]).split(",") if x]
+                if c["passes"] or not fl or not set(fl) <= set(
+                        L.CONTAM_TESTS):
+                    continue
+                cand.append((int(c["fid"]), float(c["wave_p"]),
+                             float(c["snr"]), n, ",".join(fl)))
+        cand.sort(key=lambda c: -c[2])
+        done = []
+        for sid, w, snr, n, fl in cand:
+            if star_g[g].get(sid, False) or not np.isfinite(w):
+                continue
+            if any(sid == r["id"] and abs(w - r["wave"]) < RESCUE_DW
+                   for r in rows + rescued) or any(
+                       sid == d[0] and abs(w - d[1]) < RESCUE_DW
+                       for d in done):
+                continue
+            done.append((sid, w))
+            fg, eg = meas(g, sid, w)
+            if not (np.isfinite(fg) and eg > 0 and fg / eg >= 5):
+                continue
+            # another roll must see it, consistently, and not be
+            # contaminated there itself
+            sup = []
+            for h in have:
+                if h == g:
+                    continue
+                fh, eh = meas(h, sid, w)
+                if not (np.isfinite(fh) and eh > 0
+                        and fh / eh >= RESCUE_SNR_OTHER
+                        and cb.consistent(fg, eg, fh, eh)):
+                    continue
+                bad_h = False
+                for nh in have[h][1]:
+                    if nh not in cand_tab:
+                        continue
+                    Ch = cand_tab[nh]
+                    near = Ch[(Ch["fid"] == sid)
+                              & (np.abs(Ch["wave_p"] - w) < 25)]
+                    bad_h |= bool(len(near) and not near["passes"].any())
+                if not bad_h:
+                    sup.append(h)
+            if not sup:
+                continue
+            allr = [rr for h in have for rr in rows_g[h].get(sid, [])]
+            f, fe, _ = LL.measure_line(specs, allr,
+                                       sig_g[g].get(sid, 1.3), w)
+            if not (fe and fe > 0 and f / fe >= RESCUE_SNR_STACK):
+                continue
+            rescued.append(dict(
+                id=sid, wave=w, snr_min=snr, is_star=False, pair_id="",
+                n_rolls=0, groups=g, in_primary=g == primary,
+                ids_own="", snr_by_group=f"{g}:{snr:.1f}",
+                flux_stack=f, flux_err_stack=fe,
+                snr_stack=f / fe if fe and fe > 0 else np.nan,
+                n_exp=len(allr), status="rescued", rescued=True,
+                support=",".join(sup), conflict="", failed_own=fl,
+                flux_by_group=",".join(
+                    f"{h}:{meas(h, sid, w)[0]:.3g}+-{meas(h, sid, w)[1]:.2g}"
+                    for h in have)))
+    rows += rescued
     F = Table(rows=rows) if rows else Table()
     F.meta["PRIMARY"] = primary
     F.meta["GROUPS"] = ",".join(have)
     F.meta["BKGMODE"] = args.bkg
-    F.meta["NOTE"] = ("one row per line per primary source: n_rolls = number "
-                      "of exposure groups (roll angles) in which it was "
-                      "confirmed; snr_stack/flux_stack measured on the "
-                      "inverse-variance stack of all exposures of all rolls; "
-                      "id = -1: source outside the primary group's catalog")
+    F.meta["IDBASE"] = cb.FIELD_ID_BASE
+    for g, o in off.items():
+        F.meta[f"DLAM_{g}"] = round(float(o["dlam"]), 2)
+    F.meta["NOTE"] = ("one row per line per field source (id: primary ID, "
+                      "or n*IDBASE + own ID for a source seen only in the "
+                      "n-th group); wavelengths on the primary roll's scale; "
+                      "n_rolls = rolls where it passed every test; status: "
+                      "multi-roll / confirmed (another roll sees it) / "
+                      "single-roll / conflict / rescued (failed only "
+                      "contamination tests in its roll, seen cleanly in "
+                      "another)")
     for ext in ("fits", "csv"):
         F.write(os.path.join(args.outdir, f"field_lines{sfx}.{ext}"),
                 overwrite=True)
-    # stacked spectra of every primary source
+    # 6. stacked spectra of every field source
     grid = np.arange(9900.0, 19400.0 + cb.DLAM, cb.DLAM)
-    ids = np.asarray(A["id"], int)
+    ids = np.asarray(FC["id"], int)
     SF = np.full((len(ids), len(grid)), np.nan, np.float32)
     SE = np.full_like(SF, np.nan)
     SN = np.zeros((len(ids), len(grid)), np.int16)
-    for i, pid in enumerate(ids):
-        rr = rows_of.get(int(pid), [])
+    nexp = np.zeros(len(ids), int)
+    for i, sid in enumerate(ids):
+        rr = [x for g in have for x in rows_g[g].get(int(sid), [])]
+        nexp[i] = len(rr)
         if not rr:
             continue
         stk = cb.stack_spectra([(specs[e]["WAVE"][k], specs[e]["FLAM"][k],
                                  specs[e]["FLAM_ERR"][k]) for e, k in rr],
                                grid=grid)
         SF[i], SE[i], SN[i] = stk["flam"], stk["err"], stk["n"]
-    cols = [fits.Column("ID", "J", array=ids),
-            fits.Column("N_EXP", "J", array=np.array(
-                [len(rows_of.get(int(p_), [])) for p_ in ids])),
+    cols = [fits.Column("ID", "K", array=ids),
+            fits.Column("N_EXP", "J", array=nexp),
             fits.Column("FLAM", f"{len(grid)}E", array=SF,
                         unit="erg/s/cm2/A"),
             fits.Column("FLAM_ERR", f"{len(grid)}E", array=SE,
@@ -567,19 +714,21 @@ def run_combine(args):
     hdu = fits.BinTableHDU.from_columns(cols, name="STACK")
     hdu.header["PRIMARY"] = primary
     hdu.header["COMMENT"] = ("inverse-variance stack of every exposure of "
-                             "every roll on the WAVE grid; N = exposures "
-                             "per pixel")
+                             "every roll on the WAVE grid (primary roll's "
+                             "wavelength scale); N = exposures per pixel")
     fits.HDUList([fits.PrimaryHDU(), hdu,
                   fits.ImageHDU(grid.astype(np.float32), name="WAVE")]
                  ).writeto(os.path.join(args.outdir,
                                         f"field_spec1d{sfx}.fits"),
                            overwrite=True)
-    nl = [r for r in rows if not r["is_star"] and r["id"] >= 0]
-    multi = [r for r in nl if r["n_rolls"] > 1]
+    nl = [r for r in rows if not r["is_star"]]
+    cnt = {k: sum(1 for r in nl if r["status"] == k)
+           for k in ("multi-roll", "confirmed", "single-roll", "conflict",
+                     "rescued")}
     print(f"combine ({', '.join(have)}; primary {primary}): "
           f"{len(nl)} non-stellar lines in {len({r['id'] for r in nl})} "
-          f"sources; {len(multi)} confirmed in more than one roll; "
-          f"stacked spectra for {int(np.sum([len(rows_of.get(int(p_), [])) > 0 for p_ in ids]))} sources "
+          f"sources: " + ", ".join(f"{v} {k}" for k, v in cnt.items())
+          + f"; stacked spectra for {int(np.sum(nexp > 0))} sources "
           f"({time.time() - t0:.0f}s)")
 
 

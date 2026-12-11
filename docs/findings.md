@@ -696,3 +696,63 @@ each roll rests on its measured trace edge, and a 2–3 px error in that
 edge shifts every wavelength by 20–30 Å. Lines detected in both rolls
 should be used to measure, and remove, the offset between rolls before
 merging (the merge tolerance is 25 Å).
+
+### Cross-roll calibration, evidence and the field catalog
+
+`combine` now does what the previous paragraph suggests, and more. On the
+simulated two-roll data:
+
+**Wavelength offset.** Roll 2 is offset by **+32.6 ± 1.8 Å**, from 24
+lines (median mode: +32.4 ± 2.3 Å, from 18 lines). At 10.87 Å/px that is
+3.0 px, exactly the difference between the trace edge measured on roll 2
+(`lo` −530.9) and the roll-1 edge used to simulate it (−533.9). The offset
+is now removed before lines are merged or spectra stacked, and the GUI and
+the report show every roll on the primary roll's wavelength scale.
+
+**Cross-roll evidence** (forward-model mode, 70 non-stellar lines):
+
+| status | injected lines | other lines |
+|---|---|---|
+| multi-roll | 4 | 0 |
+| confirmed | 38 | 1 |
+| single-roll | 1 | 18 |
+| conflict | 0 | 8 |
+| rescued | 0 | 0 |
+
+- **Injected lines.** 42 of the 43 lines injected into roll 2 (copies of
+  roll-1 lines) are now multi-roll or confirmed; before this change, 0
+  were found in both rolls. The remaining one falls where roll 2 has no
+  usable spectrum.
+- **Conflicts.** All 8 are roll-2 lines that roll 1 contradicts. The
+  simulated roll 2 has no real lines other than the injected ones, so
+  these are artefacts, and flagging them as conflict is correct.
+- **Single-roll.** These lines are in sources or at wavelengths that the
+  other roll does not cover.
+- **Why a systematic term is needed.** Without the 20 % systematic in the
+  flux comparison, 5 injected lines were called conflicts. One of them
+  (ID 4064) differs by only 5 %, but was formally 16σ off at its high S/N.
+
+**Rescues.** The forward-model run rescues none. ID 485 is a near-case:
+it failed the structure test in roll 1 but passed every test in roll 2,
+so roll 1 confirms it.
+
+The median-filter run rescues 7 lines:
+
+- 3 are injected lines that failed only the shared-position test in roll
+  2 and are clean in roll 1 — the intended case.
+- 4 are not injected lines. In this simulation the roll-2 continuum is
+  built from roll 1's forward model, so continuum artefacts of the median
+  filter can appear at the same wavelength in both rolls. Real rolls do
+  not share artefacts that way, so the simulation cannot tell whether
+  these 4 are real. Rescued lines should be vetted by eye.
+
+**Field catalog.** 11 265 sources: 5218 from roll 1 and 6047 seen only in
+roll 2. Roll 2's excess is mostly the over-detection caused by its
+interpolated direct images. Six of these roll-2-only sources have lines.
+The brightest, ID 1001251 (S/N 55), is an edge where a bright neighbour's
+contamination begins.
+
+These sources are now listed, shown and reported, but the other roll
+cannot test them. They have no spectrum there, because extraction only
+covers each roll's own catalog. A forced extraction of field-catalog
+sources in every roll would close that gap.

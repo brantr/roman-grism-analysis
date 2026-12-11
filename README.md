@@ -617,25 +617,76 @@ usually does not at another. Every roll is a group of its own up to
 python grism_extract.py combine -i data/L2 -o outputs [--group wfi01_pa164p9] [--bkg median]
 ```
 
-1. **Associate.** Each roll's catalog is matched on the sky to the primary
-   roll's catalog (`--group`, by default the first). Matches are mutual
-   nearest neighbours within 0.2″. From here on, every source is known by
-   its primary-roll ID.
-2. **Merge lines.** Lines found in different rolls within 25 Å are one
-   line. `n_rolls` counts the rolls where it passed every test; its flux
-   and S/N are also measured on the stack of all exposures.
-3. **Stack.** Each source's spectra from all exposures of all rolls are
+1. **Field catalog.** Each roll's catalog is matched on the sky to the
+   primary roll's catalog (`--group`, by default the first). Matches are
+   mutual nearest neighbours within 0.2″.
+   - A matched source keeps its primary-roll ID.
+   - A source found only in another roll is kept too: it gets the ID
+     *n* × 1 000 000 + its own ID, where *n* is that roll's position in the
+     group list (`1001251` is source 1251 of the second roll). Its position
+     is mapped into the primary reference frame.
+
+   The union is `field_catalog.fits`.
+2. **Wavelength offsets between rolls.** Each roll's wavelength scale rests
+   on its own measured trace edge, and a 2–3 px error there shifts every
+   wavelength by 20–30 Å.
+   - Lines confirmed (S/N ≥ 6) in one roll are located again in the other
+     roll's spectra of the same source: the centroid of the strongest
+     peak within ±80 Å, on the continuum-subtracted stack of that roll's
+     exposures.
+   - The clipped median of the differences is that roll's offset from the
+     primary. It is applied to its spectra and lines before anything else,
+     here and in the GUI and the report.
+   - With fewer than 3 lines no offset is applied.
+
+   The offsets are written to `field_offsets.json` and printed.
+3. **Merge lines.** Lines found in different rolls within 25 Å are one
+   line. `n_rolls` counts the rolls where it passed every test.
+4. **Cross-roll evidence.** Each line's flux is also measured, with the same
+   matched filter, in every other roll at the same wavelength. It gets a
+   `status`:
+
+   | status | meaning |
+   |---|---|
+   | `multi-roll` | passed every test in two or more rolls |
+   | `confirmed` | passed in one roll; another roll sees it (S/N ≥ 3) with a consistent flux |
+   | `single-roll` | no other roll covers it, or none is deep enough to tell |
+   | `conflict` | another roll should see it at S/N ≥ 5 but finds significantly less flux (3σ) |
+   | `rescued` | see below |
+
+   Fluxes are "consistent" within 3σ. Besides the statistical errors, σ
+   includes a 20 % systematic difference between rolls (flux calibration,
+   line shape).
+5. **Rescue.** A candidate that failed *only* contamination-type tests
+   (sideband, structure map, contamination feature, shared detector
+   position) in one roll is kept, as `rescued`, if all of these hold:
+   - another roll sees it at S/N ≥ 4 with a consistent flux;
+   - that roll has no rejected candidate there (it is not contaminated
+     there too);
+   - the stack of all exposures has S/N ≥ 7.
+
+   The dispersion direction differs between rolls, so a neighbour that
+   overlaps a source in one roll rarely does in the other. `failed_own`
+   lists the tests it failed, and `support` the roll(s) that vindicate it.
+   Rescued lines deserve a look in the GUI.
+6. **Stack.** Each source's spectra from all exposures of all rolls are
    resampled to a common grid (10.87 Å, the native dispersion) and
    averaged with inverse-variance weights. Gaps are not bridged.
+   `flux_stack` and `snr_stack` are measured on this stack.
 
-Outputs: `field_assoc.fits`, `field_lines.fits`/`.csv` and
-`field_spec1d.fits` (with `_mf` in median mode).
+Outputs: `field_catalog.fits`, `field_assoc.fits`, `field_offsets.json`,
+`field_lines.fits`/`.csv` and `field_spec1d.fits` (with `_mf` in median
+mode). The `lines` step also writes `candidates_<grism>.fits`, every
+S/N ≥ 5 candidate with the tests it failed, which the rescue uses.
 
 After `combine`, the GUI and the report show every roll by default:
 
-- the Inspector lists the merged lines and shows the 2D spectra of every
-  exposure of every roll in its scroll area, and the stack of them all in
-  the 1D panel;
+- the Inspector lists the merged lines, including sources seen only in
+  another roll. The source card gives each line's status, and says when a
+  source is not in the primary catalog;
+- the 2D area shows every exposure, of every roll, that holds the source,
+  and the 1D panel shows the stack of them all. Every roll's wavelengths
+  are on the primary roll's scale;
 - the **Rolls** tab shows each grism exposure around the source in its own
   detector frame;
 - the report adds a page per source with all the 2D tracks.
@@ -882,9 +933,12 @@ exposure times. `--format png` or `pdf` writes just one of them. What it shows a
 | `line_limits_<group>.png`, `.pdf` | report | line-flux sensitivity figure, titled with the grism files and exposure times |
 | `mfcont_<grism>.fits` | extract `--bkg median` | running-median continuum image |
 | `spec1d_<grism>_mf.fits`, `line_candidates_<group>_mf.fits`, `.csv` | extract/lines `--bkg median` | median-filter spectra and lines |
+| `candidates_<grism>.fits` (`_mf`) | lines | every S/N ≥ 5 candidate and the tests it failed |
+| `field_catalog.fits` | combine | every source of every roll: primary IDs, plus sources seen only in another roll |
 | `field_assoc.fits` | combine | primary source ID with each roll's ID and separation |
-| `field_lines.fits`, `.csv` (`_mf`) | combine | lines merged across rolls: `n_rolls`, stacked S/N and flux |
-| `field_spec1d.fits` (`_mf`) | combine | inverse-variance stacked spectrum of every source over all exposures of all rolls |
+| `field_offsets.json` (`_mf`) | combine | wavelength offset of each roll relative to the primary |
+| `field_lines.fits`, `.csv` (`_mf`) | combine | lines merged across rolls: `n_rolls`, `status`, rescues, per-roll fluxes, stacked S/N and flux |
+| `field_spec1d.fits` (`_mf`) | combine | inverse-variance stacked spectrum of every field source over all exposures of all rolls |
 | `line_limits_<group>.fits` | limits | 1σ line flux per source, exposure and wavelength; 5σ limits; noise calibration |
 | `line_completeness_<group>.fits` | limits | completeness of injected lines vs flux, by source size |
 | `line_fluxes_<group>.fits`, `.csv` | limits | measured fluxes of the confirmed lines |

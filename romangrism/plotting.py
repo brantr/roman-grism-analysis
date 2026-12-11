@@ -327,7 +327,8 @@ def source_block(fig, spec, S, sid, zi, fs, rest=True, smooth=1,
     S: a grism_gui.Session; cuts: dict exposure -> cutout (optional
     cache)."""
     from matplotlib import gridspec
-    k0 = S.row(0, sid)
+    cat = getattr(S, "cat", S.t[0])
+    k0 = S.k_of[int(sid)] if hasattr(S, "k_of") else S.row(0, sid)
     v = S.verdicts.get(sid)
     z = float(v["z_visual"]) if v else float(zi["z"])
     line = str(v["line_id"]) if v else zi["line"]
@@ -363,15 +364,20 @@ def source_block(fig, spec, S, sid, zi, fs, rest=True, smooth=1,
     lc = LINE_COLORS.get(line.split("+")[0], "k")
     hax.text(0.0, 0.88, head, fontsize=1.25 * fs, fontweight="bold",
              color=lc, va="center", transform=hax.transAxes)
-    t = S.t[0]
+    t = cat
     fl = "  ".join(f"{b} {t['flux_' + b][k0]:.2f}" for b in S.bands
                    if np.isfinite(t["flux_" + b][k0]))
     pzi = S.photoz_of(sid) if hasattr(S, "photoz_of") else None
-    l1 = (f"RA, Dec {S.spec[0]['RA'][k0]:.6f}, {S.spec[0]['DEC'][k0]:.6f}"
+    l1 = (f"RA, Dec {t['ra'][k0]:.6f}, {t['dec'][k0]:.6f}"
           f"   ·   x, y (ref. frame) {S.xr[k0]:.0f}, {S.yr[k0]:.0f}"
           f"   ·   flux [DN/s]  {fl}")
-    l2 = "lines: " + ", ".join(f"{w:.0f} Å (S/N {s:.0f})" for w, s in zip(
-        *_lines_of(S, sid)))
+    st = _line_status(S, sid)
+    l2 = "lines: " + ", ".join(
+        f"{w:.0f} Å (S/N {s:.0f}" + (f", {st[i]}" if st else "") + ")"
+        for i, (w, s) in enumerate(zip(*_lines_of(S, sid))))
+    og = (str(cat["group"][k0]) if "group" in cat.colnames else S.group)
+    if og != S.group:
+        flags.append(f"only in {og}")
     if pzi is not None:
         l2 += f"   ·   photo-z {pzi[0]:.2f}  [{pzi[1]:.2f}–{pzi[2]:.2f}]"
     hax.text(0.0, 0.60, l1, fontsize=0.8 * fs, color="0.3", va="center",
@@ -608,6 +614,13 @@ def tracks_block(fig, spec, S, sid, zi, fs, rest=True, smooth=1,
     ax1.legend(loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=2,
                frameon=False, fontsize=0.75 * fs)
     return dict(header=hax, spec=ax1, panels2d=axes2d)
+
+
+def _line_status(S, sid):
+    """Cross-roll status of each line of sid (after combine), else []."""
+    if S.lines is None or "status" not in S.lines.colnames:
+        return []
+    return [str(v) for v in S.lines["status"][S.lines["id"] == sid]]
 
 
 def _lines_of(S, sid):

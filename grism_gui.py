@@ -266,16 +266,60 @@ class Session:
         self.spec = [fits.getdata(os.path.join(outdir,
                                                f"spec1d_{n}{sfx}.fits"),
                                   memmap=False) for n in self.names]
-        # translate other groups' IDs to the primary group's
+        # field catalog: the primary group's sources (rows aligned with
+        # exposure 0), then sources seen only in another roll
+        self.cat = self.t[0]
+        fcp = os.path.join(outdir, "field_catalog.fits")
+        maps = {}
+        if self.assoc is not None:
+            FC = Table.read(fcp) if os.path.exists(fcp) else None
+            if FC is not None:
+                FC.convert_bytestring_to_unicode()
+            for g in self.field_groups:
+                if g == self.group:
+                    continue
+                m = {int(o): int(p_) for o, p_ in
+                     zip(self.assoc[f"id_{g}"], self.assoc["id"]) if o >= 0}
+                if FC is not None:
+                    sel = np.asarray(FC["group"]) == g
+                    m.update({int(o): int(f_) for o, f_ in
+                              zip(FC["id_own"][sel], FC["id"][sel])})
+                maps[g] = m
+            if FC is not None:
+                extra = FC[np.asarray(FC["group"]) != self.group]
+                if len(extra):
+                    from astropy.table import vstack
+                    keep = [c for c in self.t[0].colnames
+                            if c in extra.colnames]
+                    base = self.t[0][keep].copy()
+                    base["group"] = self.group
+                    base["id_own"] = np.asarray(base["id"])
+                    self.cat = vstack([base, extra[keep + ["group",
+                                                           "id_own"]]],
+                                      join_type="exact")
+        # wavelength offsets between rolls (combine): put every roll on the
+        # primary roll's wavelength scale
+        self.dlam = {}
+        op = os.path.join(outdir, f"field_offsets{sfx}.json")
+        if self.assoc is not None and os.path.exists(op):
+            import json
+            with open(op) as f:
+                O = json.load(f)
+            if O.get("primary") == self.group:
+                self.dlam = {g: float(o["dlam"])
+                             for g, o in O["offsets"].items()}
+        # translate other groups' IDs to field IDs
+        from romangrism.combine import remap_ids
         for e, g in enumerate(self.expgroup):
             if g == self.group:
                 continue
-            own2p = {int(o): int(p_) for o, p_ in
-                     zip(self.assoc[f"id_{g}"], self.assoc["id"]) if o >= 0}
-            from romangrism.combine import remap_ids
             self.t[e]["id_own"] = self.t[e]["id"]
-            self.t[e]["id"] = remap_ids(self.t[e]["id"], own2p)
-            self.spec[e]["ID"] = remap_ids(self.spec[e]["ID"], own2p)
+            self.t[e]["id"] = remap_ids(self.t[e]["id"], maps.get(g, {}))
+            self.spec[e]["ID"] = remap_ids(self.spec[e]["ID"], maps.get(g, {}))
+            if self.dlam.get(g):
+                self.spec[e]["WAVE"] = self.spec[e]["WAVE"] + self.dlam[g]
+        self.ids = np.asarray(self.cat["id"], np.int64)
+        self.k_of = {int(v): k for k, v in enumerate(self.ids)}
         self.n_exp = len(self.names)
         self.refband = tr.ref_band(self.t[0])
         self.bands = tr.bands_in(self.t[0])
@@ -317,9 +361,26 @@ class Session:
         self._aff = {}
         self.segm = fits.getdata(os.path.join(outdir,
                                               f"segm_{self.group}.fits"))
-        t = self.t[0]
-        self.xr = np.asarray(t["x_ref"] if "x_ref" in t.colnames else t["x"])
-        self.yr = np.asarray(t["y_ref"] if "y_ref" in t.colnames else t["y"])
+        t = self.cat
+        self.xr = np.asarray(t["x_ref"] if "x_ref" in t.colnames else t["x"],
+                             float)
+        self.yr = np.asarray(t["y_ref"] if "y_ref" in t.colnames else t["y"],
+                             float)
+
+    def first_row(self, sid):
+        """(exposure, row) of the first exposure holding source sid, or
+        (None, None) (a source seen only in other rolls is not in
+        exposure 0)."""
+        for e in range(self.n_exp):
+            k = self.row(e, sid)
+            if k is not None:
+                return e, k
+        return None, None
+
+    def origin_group(self, k):
+        """The group whose catalog row k of the field catalog comes from."""
+        return (str(self.cat["group"][k]) if "group" in self.cat.colnames
+                else self.group)
 
     def exposure_pa(self, e):
         """(telescope roll_ref, sky PA of the dispersion direction) of
@@ -384,7 +445,7 @@ class Session:
                 # another roll: its x_ref/y_ref are in its own reference
                 # frame; use the primary frame positions of matched sources
                 pos = {int(i): (a, b) for i, a, b in
-                       zip(self.t[0]["id"], self.xr, self.yr)}
+                       zip(self.ids, self.xr, self.yr)}
                 ids = np.asarray(t["id"], int)
                 xr = np.array([pos.get(i, (np.nan, np.nan))[0] for i in ids])
                 yr = np.array([pos.get(i, (np.nan, np.nan))[1] for i in ids])
@@ -442,7 +503,7 @@ class Session:
             return {}
         from romangrism import zguess as zg
         C = self.lines[~self.lines["is_star"]]
-        return zg.source_redshifts(C, self.spec, self.t[0])
+        return zg.source_redshifts(C, self.spec, self.cat)
 
     # forward model + images for 2D cutouts (built on first use)
     def model(self, e):
@@ -571,7 +632,7 @@ class Inspector(QtWidgets.QMainWindow):
         self.restore_layout()
         self.set_subset(subset)
         if start is not None:
-            ids = [int(S.spec[0]["ID"][k]) for k in self.order]
+            ids = [int(S.ids[k]) for k in self.order]
             if start in ids:
                 self.goto(ids.index(start))
                 return
@@ -1027,8 +1088,17 @@ class Inspector(QtWidgets.QMainWindow):
         T = self.T
         e = self.gr_exp.currentIndex()
         kind = self.gr_type.currentText()
-        sid = int(self.S.spec[0]["ID"][self.k])
+        sid = int(self.S.ids[self.k])
         k = self.S.row(e, sid)
+        if k is None:
+            # the source is not in this exposure (another roll, or off the
+            # detector): show the first exposure that holds it
+            e1, k1 = self.S.first_row(sid)
+            if e1 is not None:
+                self.gr_exp.blockSignals(True)
+                self.gr_exp.setCurrentIndex(e1)
+                self.gr_exp.blockSignals(False)
+                e, k = e1, k1
         if self._gr_loaded != (e, kind) or reload:
             if self.S._fm[e] is None:
                 self.status.showMessage(f"Building the forward model for "
@@ -1180,7 +1250,7 @@ class Inspector(QtWidgets.QMainWindow):
         k = int(np.argmin(d))
         if d[k] > 15 ** 2:
             return
-        self._select_id(int(self.S.spec[0]["ID"][k]))
+        self._select_id(int(self.S.ids[k]))
 
 
 
@@ -1462,7 +1532,7 @@ class Inspector(QtWidgets.QMainWindow):
             return
         e = self.fm_exp.currentIndex()
         G = self._fm_geom
-        sid = int(self.S.spec[0]["ID"][self.k])
+        sid = int(self.S.ids[self.k])
         k = self.S.row(e, sid)
         for pw, im, sel, zero, lab in self.fm_view:
             if k is None:
@@ -1488,7 +1558,7 @@ class Inspector(QtWidgets.QMainWindow):
             return
         pw0 = self.fm_view[0][0]
         e = self.fm_exp.currentIndex()
-        k = (self.S.row(e, int(self.S.spec[0]["ID"][self.k]))
+        k = (self.S.row(e, int(self.S.ids[self.k]))
              if selected and hasattr(self, "k") else None)
         if k is None:
             pw0.setRange(xRange=(0, 4088), yRange=(0, 4088), padding=0.01)
@@ -1734,7 +1804,7 @@ class Inspector(QtWidgets.QMainWindow):
         if not getattr(self, "band_thumbs", None):
             return
         S, k = self.S, self.k
-        t = S.t[0]
+        t = S.cat
         x, y = float(S.xr[k]), float(S.yr[k])
         (xa, xb), _ = self._dc_home()
         h = int(np.clip(0.5 * (xb - xa), 12, 60))
@@ -1879,7 +1949,7 @@ class Inspector(QtWidgets.QMainWindow):
         if not hasattr(self, "roll_views") or not hasattr(self, "k"):
             return
         kind = self.roll_kind.currentText()
-        sid = int(self.S.spec[0]["ID"][self.k])
+        sid = int(self.S.ids[self.k])
         vals = []
         nrolls = len(self.S.field_groups)
         seen = 0
@@ -2377,18 +2447,17 @@ class Inspector(QtWidgets.QMainWindow):
     # ---------------------------------------------------------- subsets
     def set_subset(self, mode):
         S = self.S
-        t, A = S.t[0], S.spec[0]
-        n = len(A)
+        t = S.cat
+        n = len(t)
         from romangrism import trace as tr
         star = tr.point_like(t)
-        id2k = {int(v): k for k, v in enumerate(A["ID"])}
-        line_k = [id2k[i] for i in S.zinfo]
-        by_snr = sorted(line_k, key=lambda k: -S.zinfo[int(A["ID"][k])][
+        line_k = [S.k_of[i] for i in S.zinfo if i in S.k_of]
+        by_snr = sorted(line_k, key=lambda k: -S.zinfo[int(S.ids[k])][
             "snr_primary"])
         if mode == "lines":
             order = by_snr
         elif mode == "unvetted lines":
-            order = [k for k in by_snr if int(A["ID"][k]) not in S.verdicts]
+            order = [k for k in by_snr if int(S.ids[k]) not in S.verdicts]
         elif mode == "stars":
             order = list(np.where(star)[0][np.argsort(
                 -np.asarray(t["flux_" + S.refband])[star])])
@@ -2412,8 +2481,8 @@ class Inspector(QtWidgets.QMainWindow):
     def _sort_key(self, k, col):
         """(missing?, value) so that empty cells always sort last."""
         S = self.S
-        A, t = S.spec[0], S.t[0]
-        ida = int(A["ID"][k])
+        t = S.cat
+        ida = int(S.ids[k])
         zi = S.zinfo.get(ida)
         v = S.verdicts.get(ida, {})
         if col == 0:
@@ -2471,8 +2540,8 @@ class Inspector(QtWidgets.QMainWindow):
 
     def _row_items(self, r, k):
         S, T = self.S, self.T
-        A, t = S.spec[0], S.t[0]
-        ida = int(A["ID"][k])
+        t = S.cat
+        ida = int(S.ids[k])
         zi = S.zinfo.get(ida)
         v = S.verdicts.get(ida, {})
         z = v.get("z_visual", zi["z"] if zi else None)
@@ -2524,10 +2593,9 @@ class Inspector(QtWidgets.QMainWindow):
 
     def _update_marks(self):
         S, T = self.S, self.T
-        A, t = S.spec[0], S.t[0]
         xs, ys, brushes, pens = [], [], [], []
         for ida in S.zinfo:
-            k = int(np.where(A["ID"] == ida)[0][0])
+            k = S.k_of[ida]
             xs.append(float(S.xr[k]))
             ys.append(float(S.yr[k]))
             v = S.verdicts.get(ida, {}).get("verdict")
@@ -2563,8 +2631,7 @@ class Inspector(QtWidgets.QMainWindow):
         self.k = self.order[row]
         self.table.selectRow(row)
         self.table.scrollToItem(self.table.item(row, 0))
-        A = self.S.spec[0]
-        ida = int(A["ID"][self.k])
+        ida = int(self.S.ids[self.k])
         v = self.S.verdicts.get(ida)
         zi = self.S.zinfo.get(ida)
         self.hyp.blockSignals(True)
@@ -2661,12 +2728,11 @@ class Inspector(QtWidgets.QMainWindow):
         self._draw_2d()
 
     def set_verdict(self, verdict):
-        A = self.S.spec[0]
         k = self.k
-        ida = int(A["ID"][k])
+        ida = int(self.S.ids[k])
         self.S.verdicts[ida] = dict(
-            id=ida, group=self.S.group, ra=float(A["RA"][k]),
-            dec=float(A["DEC"][k]), x_ref=float(self.S.xr[k]),
+            id=ida, group=self.S.group, ra=float(self.S.cat["ra"][k]),
+            dec=float(self.S.cat["dec"][k]), x_ref=float(self.S.xr[k]),
             y_ref=float(self.S.yr[k]), n_exp=sum(
                 self.S.row(e, ida) is not None
                 for e in range(self.S.n_exp)), z_visual=float(self.z),
@@ -2685,8 +2751,10 @@ class Inspector(QtWidgets.QMainWindow):
     # --------------------------------------------------------- drawing
     def _robust_yrange(self):
         """y-range from the trace interior (avoids edge spikes)."""
-        A = self.S.spec[0]
-        k = self.k
+        e, k = self.S.first_row(self.S.ids[self.k])
+        if e is None:
+            return -1, 1
+        A = self.S.spec[e]
         w = A["WAVE"][k].astype(float)
         fl = A["FLAM"][k].astype(float) * 1e19
         if self.smooth > 1:
@@ -2718,8 +2786,8 @@ class Inspector(QtWidgets.QMainWindow):
 
     def _draw_info(self):
         S, k, T = self.S, self.k, self.T
-        t, A = S.t[0], S.spec[0]
-        ida = int(A["ID"][k])
+        t = S.cat
+        ida = int(S.ids[k])
         zi = S.zinfo.get(ida)
         v = S.verdicts.get(ida)
 
@@ -2785,9 +2853,9 @@ class Inspector(QtWidgets.QMainWindow):
             rows.append(txt)
         self._draw_pz(pzi, zi)
         rows.append(
-            f"<span style='color:{mut}'>RA, Dec</span> {A['RA'][k]:.6f}, "
-            f"{A['DEC'][k]:.6f} &nbsp; <span style='color:{mut}'>x, y</span> "
-            f"{A['X'][k]:.1f}, {A['Y'][k]:.1f}")
+            f"<span style='color:{mut}'>RA, Dec</span> {t['ra'][k]:.6f}, "
+            f"{t['dec'][k]:.6f} &nbsp; <span style='color:{mut}'>x, y</span> "
+            f"{S.xr[k]:.1f}, {S.yr[k]:.1f}")
         rows.append(
             f"<span style='color:{mut}'>{' · '.join(S.bands)} [DN/s]</span> "
             + " · ".join(fx(b) for b in S.bands))
@@ -2798,9 +2866,28 @@ class Inspector(QtWidgets.QMainWindow):
             f"<span style='color:{mut}'>model scale</span> "
             f"{t['fm_scale'][k]:.2f} &nbsp; <span style='color:{mut}'>"
             f"concentration</span> {conc:.2f}")
+        og = S.origin_group(k)
+        if og != S.group:
+            acc2 = T["accent2"]
+            rows.append(f"<span style='color:{acc2}'>seen only in "
+                        f"{og}</span> <span style='color:{mut}'>(not in the "
+                        f"{S.group} catalog: direct images from {S.group} "
+                        "may not cover it)</span>")
         if S.lines is not None:
             L = S.lines[S.lines["id"] == ida]
-            if len(L):
+            if len(L) and "status" in L.colnames:
+                # field mode: cross-roll evidence of every line
+                stc = {"multi-roll": T["good"], "confirmed": T["good"],
+                       "rescued": T["maybe"], "conflict": T["bad"],
+                       "single-roll": mut}
+                rows.append(f"<span style='color:{mut}'>lines (rolls)"
+                            "</span> " + " · ".join(
+                                f"{r['wave']:.0f} Å <span style='color:"
+                                f"{mut}'>S/N {r['snr_min']:.0f}</span> "
+                                f"<span style='color:"
+                                f"{stc.get(str(r['status']), mut)}'>"
+                                f"{r['status']}</span>" for r in L))
+            elif len(L):
                 nexp = int(L["n_exp"][0]) if "n_exp" in L.colnames else 2
                 rows.append(f"<span style='color:{mut}'>lines (found in "
                             f"{nexp} exposure{'s' if nexp > 1 else ''})"
@@ -2837,7 +2924,7 @@ class Inspector(QtWidgets.QMainWindow):
     def _dc_home(self):
         """Direct-image view for the selected source: centred on it, sized
         to its footprint (at least 40 px, at most 400 px across)."""
-        t, k = self.S.t[0], self.k
+        t, k = self.S.cat, self.k
         x, y = float(self.S.xr[k]), float(self.S.yr[k])
         try:
             w = max(float(t["bbox_xmax"][k] - t["bbox_xmin"][k]),
@@ -2849,7 +2936,7 @@ class Inspector(QtWidgets.QMainWindow):
 
     def _draw_direct(self):
         T = self.T
-        t = self.S.t[0]
+        t = self.S.cat
         k = self.k
         x, y = float(self.S.xr[k]), float(self.S.yr[k])
         ny, nx = self.S.direct.shape
@@ -2879,7 +2966,7 @@ class Inspector(QtWidgets.QMainWindow):
         self.ov_sel.setData([x], [y])
 
     def _cut_for(self, e):
-        k = self.S.row(e, int(self.S.spec[0]["ID"][self.k]))
+        k = self.S.row(e, int(self.S.ids[self.k]))
         if k is None:
             return None, None
         if self.S._fm[e] is None:
@@ -2897,6 +2984,23 @@ class Inspector(QtWidgets.QMainWindow):
 
         from romangrism.extract import extraction_window
         win_on = self.win_btn.isChecked()
+        # only the exposures that hold this source (with several rolls a
+        # source may fall outside some exposures, or exist in one roll)
+        sid = int(self.S.ids[self.k])
+        on = [self.S.row(e, sid) is not None for _, _, e, _, _ in self.p2d]
+        for row, vis in zip(self.p2d_rows, on):
+            row.setVisible(vis)
+        nv = int(sum(on))
+        if nv:
+            self.p2d_split.setMinimumHeight(
+                nv * int((self.P2D_MIN_H + 4) * self.fscale))
+        ne = len({e for (_, _, e, _, _), v in zip(self.p2d, on) if v})
+        self.p2d_note.setText(
+            f"{ne} of {self.S.n_exp} exposure(s) hold this source · "
+            f"{nv} panels" + (" · scroll for more" if nv > 6 else "")
+            if ne < self.S.n_exp else
+            (f"{ne} exposure(s) × {len(self.p2d_kinds)} = {nv} panels · "
+             "scroll for more" if nv > 6 else ""))
         for p, im, e, j, lines in self.p2d:
             if e not in self._cuts:
                 self._cuts[e] = self._cut_for(e)
@@ -3001,7 +3105,7 @@ class Inspector(QtWidgets.QMainWindow):
             ti.setFont(pick_font(self.fs(8), QtGui.QFont.Weight.DemiBold))
             p.addItem(ti, ignoreBounds=True)
             self._labels.append((ti, xpos))
-        sid = int(S.spec[0]["ID"][k])
+        sid = int(S.ids[k])
         ks = [(e, S.row(e, sid)) for e in range(S.n_exp)]
         # inverse-variance stack of all exposures (bold), and the 1-sigma
         # noise of what is shown as the reference spectrum, in red
