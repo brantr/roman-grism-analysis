@@ -40,6 +40,8 @@ def main():
     ap.add_argument("-d", "--dest", default="docs/images")
     ap.add_argument("--source", type=int, default=None,
                     help="source ID for the extraction example")
+    ap.add_argument("--page-id", type=int, default=1752,
+                    help="source ID for the example report page")
     a = ap.parse_args()
     import matplotlib
     matplotlib.use("Agg")
@@ -222,6 +224,20 @@ def main():
                         os.path.join(a.dest, "10_photoz_specz.png")],
                        check=False, capture_output=True)
 
+    # 12. one page of the line-candidate PDF report, rasterised
+    tmp = os.path.join(a.outdir, "_readme_page")
+    subprocess.run([sys.executable, "scripts/plot_line_candidates.py", "-i",
+                    a.datadir, "-o", a.outdir, "--ids", str(a.page_id),
+                    "--per-page", "1", "--landscape", "--out", tmp],
+                   check=False, capture_output=True,
+                   env=dict(os.environ, QT_QPA_PLATFORM="offscreen"))
+    if os.path.exists(tmp + ".pdf"):
+        subprocess.run(["pdftoppm", "-r", "110", "-png", "-singlefile",
+                        tmp + ".pdf", os.path.join(a.dest,
+                                                   "12_line_report_page")],
+                       check=False, capture_output=True)
+        os.remove(tmp + ".pdf")
+
     # 11. line-flux sensitivity (if `limits` has been run)
     if os.path.exists(os.path.join(a.outdir, f"line_limits_{group}.fits")):
         subprocess.run([sys.executable, "scripts/plot_line_limits.py", "-o",
@@ -245,7 +261,7 @@ def main():
                     h = int(im.height * 1200 / im.width)
                     im = im.resize((1200, h), Image.LANCZOS)
                 im = im.convert("RGB")
-                if fn.startswith("09"):
+                if fn.startswith(("09", "12")):
                     im = im.quantize(256, method=Image.Quantize.MEDIANCUT,
                                      dither=Image.Dither.NONE)
                 im.save(os.path.join(a.dest, fn))

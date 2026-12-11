@@ -30,7 +30,11 @@ python grism_extract.py limits    -i data/L2 -o outputs   # optional: line-flux 
 python grism_extract.py photoz    -i data/L2 -o outputs   # optional: EAZY photo-z
 
 python grism_gui.py -i data/L2 -o outputs                    # inspect and vet
-python scripts/plot_line_candidates.py -i data/L2 -o outputs --per-page 1 --landscape  # PDF, one source per page
+
+# reports (see "Reports" below)
+python scripts/plot_line_candidates.py -i data/L2 -o outputs -n 0 --per-page 1 --landscape  # PDF, one source per page
+python scripts/plot_line_limits.py -o outputs                # line-flux sensitivity figure
+python scripts/plot_photoz_specz.py -o outputs               # photo-z vs grism redshift figure
 ```
 
 `-i` is a directory of L2 `*_cal.asdf` files, searched recursively. `-o` is
@@ -75,7 +79,17 @@ flowchart LR
   B[L2 grism images] --> T[trace]
   D --> T --> C[calibrate] --> M[model] --> E[extract] --> L[lines] --> G[GUI]
   D --> M
+  E --> LIM[limits]
+  L --> LIM
+  D --> P[photoz]
+  L --> P
+  L --> R[line-candidate PDF]
+  P -.-> R
+  P -.-> G
 ```
+
+`limits` and `photoz` are optional. They feed the reports and the GUI when
+they have been run.
 
 ### 0. The data
 
@@ -282,32 +296,9 @@ marked `is_star`.
 
 ![Rest-frame line candidates](docs/images/08_line_candidates.png)
 
-`scripts/plot_line_candidates.py` makes the figure above. Each source gets
-a block with:
-
-- a header: redshift, line ID, flags, position, fluxes and photo-z;
-- the direct-image stamp with the segment outlined, and a colour (RGB)
-  stamp. The RGB uses the reddest, a middle and the bluest band
-  (F213/F158/F106 here) in the same flux units, with a Lupton asinh
-  stretch and each band's black point set at its own noise level;
-- the photo-z p(z) with the line hypotheses marked;
-- each exposure's extracted 2D spectrum: data − background, contamination
-  model and cleaned, on the same stretch;
-- the 1D spectra, on the same rest-wavelength axis as the 2D panels.
-
-The fonts are sans-serif (Inter if installed). Options:
-
-| option | effect |
-|---|---|
-| `--per-page N` | pages of N sources in one multi-page PDF (`line_candidates_<group>.pdf`); without it, one tall PNG |
-| `--landscape` | landscape pages |
-| `--paper letter\|a4` | paper size |
-| `--format png` | numbered PNG pages instead of a PDF |
-| `--dpi` | PNG resolution (default 200) |
-| `--font-size` | base font size in pt |
-| `-n` / `--ids` | how many sources (0 = all), or which ones |
-| `--panels` | which 2D panels to show |
-| `--observed` | observed instead of rest wavelength |
+The figure above is one form of the **line-candidate report**. The other
+form is a multi-page PDF; both are described under
+[Reports](#reports).
 
 The test data set yields 52 non-stellar sources with confirmed lines. Most
 are single lines, read by default as Hα at 0.5 < z < 1.9. With one line,
@@ -374,13 +365,100 @@ where the throughput is lower.
   design reaches 1×10⁻¹⁶ at 6.5σ, which is 1.5×10⁻¹⁷ per σ. The combined
   spectrum here gives 1.9–2.3×10⁻¹⁷ per σ for compact to median galaxies.
 
-Outputs:
-- `line_limits_<group>.fits`: σ_F per source and exposure on a wavelength
-  grid, with the 5σ limits.
-- `line_completeness_<group>.fits`: the completeness curves.
-- `line_fluxes_<group>.fits` and `.csv`: measured fluxes and errors of the
-  confirmed lines.
-- The plot is made by `scripts/plot_line_limits.py`.
+#### Running it
+
+```bash
+python grism_extract.py limits -i data/L2 -o outputs     # about 1 minute
+python scripts/plot_line_limits.py -o outputs            # outputs/line_limits_<group>.png
+```
+
+It needs `extract`, and `lines` for the noise check and the measured line
+fluxes. With a single grism exposure, the completeness test uses the
+single-exposure criterion (S/N ≥ 7) instead.
+
+#### Products
+
+**`line_limits_<group>.fits`** has one row per source:
+
+| column | meaning |
+|---|---|
+| `id` | catalog ID |
+| `sigma_rows` | Gaussian width (rows along the dispersion) of the line profile used for this source; it follows the source's size |
+| `size_class` | `compact` (σ ≤ 1.31 rows, the PSF floor), `small` (< 2), `medium` (< 3), `extended` (≥ 3) |
+| `is_star`, `n_exp` | point-like source; number of exposures covering it |
+| `sig1_F` | 1σ line flux [erg s⁻¹ cm⁻²] per exposure (rows) on the wavelength grid (columns); NaN where an exposure does not cover that wavelength |
+| `lim5_catalog` | 5σ limit of the confirmed catalog: 5 × the worse exposure's σ_F |
+| `lim5_combined` | 5σ limit of the combined spectrum: 5 / √(Σ 1/σ_F²) |
+
+The header holds:
+- `WAVEGRID`: the wavelength grid in Å, 10500–19000 in 500 Å steps;
+- `SNRWIDTH` and `SNRMED`: the width and median of the line-free S/N;
+- `TAIL5`: the fraction of line-free elements with |S/N| > 5.
+
+**`line_completeness_<group>.fits`** has one row per injected flux, with
+the columns:
+- `flux`: the injected line flux;
+- `complete_all`: the fraction recovered, over all galaxies;
+- `complete_compact` … `complete_extended`: the same, by size class.
+
+The header holds:
+- `F50`, `F80`, `F90`: the fluxes at 50, 80 and 90 % completeness;
+- `PLATEAU`: the recovery fraction for bright lines;
+- `XBINS` and `XREC`: recovery as a function of the line's predicted S/N
+  in the worse exposure.
+
+**`line_fluxes_<group>.fits` / `.csv`** has one row per confirmed line:
+
+| column | meaning |
+|---|---|
+| `id`, `wave` | source ID and line wavelength [Å] |
+| `flux`, `flux_err` | line flux and error [erg s⁻¹ cm⁻²]: matched filter with the source's profile, inverse-variance mean of the exposures |
+| `snr_combined` | `flux / flux_err` |
+| `flux_exp` | flux in each exposure (comma-separated) |
+| `snr_min`, `is_star`, `pair_id` | from the line catalog |
+
+**Example: the limit for one source at one wavelength.**
+
+```python
+import numpy as np
+from astropy.table import Table
+T = Table.read("outputs/line_limits_wfi01_pa164p9.fits")
+grid = np.array(T.meta["WAVEGRID"].split(","), float)
+r = T[T["id"] == 4419][0]
+print("5-sigma catalog limit at 1.4 um:",
+      np.interp(14000, grid, r["lim5_catalog"]), "erg/s/cm2")
+```
+
+#### Reading the figure
+
+- **Top left: the depth of the confirmed catalog against wavelength.** The
+  lines are medians and the bands 16–84 % ranges, by source size. The
+  dashed line is the median galaxy in the combined spectrum. Points are
+  the measured fluxes of the confirmed lines; they should lie above the
+  curve for their size. The dotted line marks the Roman HLSS reference
+  depth.
+- **Top right: completeness against injected flux,** for all galaxies and
+  by size, with the 50 % and 90 % points marked.
+- **Bottom left: recovery against the line's predicted S/N in the worse
+  exposure.** The dotted curve is the ideal for two equally deep
+  exposures with S/N ≥ 5 each. Real exposures differ in depth, and the
+  cleanliness tests remove some lines, so recovery lags it.
+- **Bottom right: the S/N distribution of line-free stretches** against a
+  unit Gaussian. The core width shows how well the errors are calibrated;
+  the wings are the artefacts the search has to reject.
+
+#### Caveats
+
+- **The 5σ limits are slightly optimistic.** They come from the error
+  arrays, which are about 6 % too small; scale them by `SNRWIDTH`. The
+  completeness measurements already include the real noise.
+- **Not every test applies to injected lines.** The structure-map and
+  shared-feature tests depend on detector position, so they cannot be
+  applied to 1D injections. They remove a few per cent more real lines,
+  mostly near bright stars.
+- **Every line is assumed as wide as its source.** Lines from compact
+  star-forming regions in large galaxies can be narrower, and easier to
+  detect, than this.
 
 ### 8. `photoz` – photometric redshifts and the grism comparison
 
@@ -459,6 +537,129 @@ Verdicts, visual redshifts and comments are saved to
 
 ---
 
+## Reports
+
+### Line-candidate report
+
+`scripts/plot_line_candidates.py` puts everything about each emission-line
+source on one page (or part of one), ready to print, share or go through
+in a meeting. It reads the pipeline products and the GUI's saved
+verdicts.
+
+![Example report page](docs/images/12_line_report_page.png)
+
+**One page, top to bottom:**
+
+1. **Header**
+   - The ID, the adopted redshift, and the line identification with how
+     it was found (single line or line pair). It is coloured by line
+     family.
+   - An **AMBIGUOUS ID** badge when another identification scores almost
+     as well. It also shows "single exposure" and your GUI verdict when
+     those apply.
+   - RA/Dec, the reference-frame position, the flux in each band, the
+     detected lines (wavelength, S/N) and the photo-z with its 68 % range.
+2. **Direct image and colour image** (left)
+   - The reference-band stamp, with the detection segment outlined.
+   - An RGB stamp from three bands: the reddest, a middle and the bluest
+     available (here F213/F158/F106). The bands are converted to the same
+     flux units, so the colours are physical. They are combined with a
+     Lupton asinh stretch scaled to the source, and each band's black
+     point is set at its own noise level, so noisy bands don't speckle
+     the background.
+   - Both stamps cover the same area, sized to the source, with a 1″ scale
+     bar.
+3. **Photo-z p(z)** (left, below)
+   - The EAZY p(z), with every line hypothesis marked at its redshift and
+     the adopted z dashed. This shows whether the photometry supports the
+     identification. It needs `grism_extract.py photoz`; otherwise a note
+     says so.
+4. **Extracted 2D grism spectra** (right)
+   - For each exposure: the data minus background, the contamination
+     model, and the cleaned spectrum (data − background −
+     contamination).
+   - The three panels of an exposure share one stretch, so you can see how
+     much was removed. The panel labels are colour-coded by exposure.
+   - Masked pixels and the part of the trace that falls off the detector
+     are grey.
+5. **1D spectra** (right, below)
+   - Every exposure, with the 1σ band, the continuum model and the
+     emission and absorption lines expected at the adopted redshift.
+   - The x-axis is rest wavelength, aligned with the 2D panels above, so a
+     feature can be followed from the 2D images to the 1D spectrum.
+6. **Footer:** the group, page number and calibration version.
+
+**Which sources, and in what order.** By default it takes the strongest
+sources, line pairs first, then by line S/N. `-n 0` takes all of them, and
+`--ids` picks sources in a given order. Sources vetted in the GUI use your
+visual redshift and line ID.
+
+**Recipes:**
+
+```bash
+# every line source, one per landscape page -> outputs/line_candidates_<group>.pdf
+python scripts/plot_line_candidates.py -i data/L2 -o outputs -n 0 --per-page 1 --landscape
+
+# three per portrait A4 page, chosen sources
+python scripts/plot_line_candidates.py -i data/L2 -o outputs --ids 4419 1879 1752 --per-page 3 --paper a4
+
+# PNG pages for slides (one file per page, 300 dpi)
+python scripts/plot_line_candidates.py -i data/L2 -o outputs -n 10 --per-page 1 --landscape --format png --dpi 300
+
+# one tall PNG of the 12 strongest (the default)
+python scripts/plot_line_candidates.py -i data/L2 -o outputs
+```
+
+**Options:**
+
+| option | default | effect |
+|---|---|---|
+| `-i`, `-o` | `data/L2`, `outputs` | input and output directories, as for the pipeline |
+| `-n N` | 12 | number of sources, strongest first; `0` = all |
+| `--ids ID …` | – | plot these sources, in this order (instead of `-n`) |
+| `--per-page N` | 0 | sources per page. `0` makes one tall figure; `N ≥ 1` makes pages |
+| `--landscape` | portrait | landscape pages |
+| `--paper` | `letter` | `letter` or `a4` |
+| `--format` | `pdf` for pages, `png` for one figure | `pdf` gives one multi-page file; `png` gives one file per page (`…_p001.png`, …) |
+| `--dpi` | 200 | resolution of PNG output (PDFs are vector) |
+| `--font-size` | from the layout | base font size in pt: 11 for one per page, 9.5 for two, 8 for three or more, 10.5 for the tall figure |
+| `--panels` | `all` | 2D panels per exposure: `all`, `data+cleaned` or `cleaned`. With more than two exposures, `all` becomes `data+cleaned` |
+| `--observed` | rest frame | observed instead of rest wavelength |
+| `--smooth N` | 1 | boxcar smoothing of the 1D spectra (pixels) |
+| `--no-smooth2d` | smoothed | turn off the light (σ = 0.8 px) smoothing of the 2D cutouts |
+| `--group` | first group | detector/roll group, when there are several |
+| `--out` | see below | output file or stem |
+
+**Output names:**
+- Pages: `outputs/line_candidates_<group>.pdf`, or
+  `…_<group>_p001.png`, … with `--format png`.
+- One tall figure: `outputs/line_candidates_rest_<group>.png`.
+- `--out` overrides either name.
+
+**Notes:**
+- **Fonts.** It uses Inter if installed (https://rsms.me/inter/), then
+  Helvetica, Arial and DejaVu Sans. Fonts are embedded in the PDF, which
+  stays editable.
+- **Speed.** The forward model is rebuilt once per exposure, about 15 s.
+  After that each source takes well under a second, so all 52 sources
+  took 45 s.
+
+### Line-flux sensitivity figure
+
+`scripts/plot_line_limits.py -o outputs` writes
+`outputs/line_limits_<group>.png` from the products of
+`grism_extract.py limits`. What it shows and how to read it are under
+[`limits`](#7-limits--emission-line-flux-sensitivity).
+
+### Photo-z vs grism redshift figure
+
+`scripts/plot_photoz_specz.py -o outputs` writes
+`outputs/photoz_specz_<group>.png` from the products of
+`grism_extract.py photoz`. It is described under
+[`photoz`](#8-photoz--photometric-redshifts-and-the-grism-comparison).
+
+---
+
 ## Output files
 
 | file | step | contents |
@@ -474,6 +675,9 @@ Verdicts, visual redshifts and comments are saved to
 | `unmodelled_<grism>.fits` | model | residual features not on any trace |
 | `spec1d_<grism>.fits` | extract | 1D spectra of every source |
 | `line_candidates_<group>.fits`, `.csv` | lines | confirmed lines, identifications, redshifts |
+| `line_candidates_<group>.pdf` (or `_pNNN.png`) | report | line-candidate report pages |
+| `line_candidates_rest_<group>.png` | report | line-candidate report, one tall figure |
+| `line_limits_<group>.png` | report | line-flux sensitivity figure |
 | `line_limits_<group>.fits` | limits | 1σ line flux per source, exposure and wavelength; 5σ limits; noise calibration |
 | `line_completeness_<group>.fits` | limits | completeness of injected lines vs flux, by source size |
 | `line_fluxes_<group>.fits`, `.csv` | limits | measured fluxes of the confirmed lines |
