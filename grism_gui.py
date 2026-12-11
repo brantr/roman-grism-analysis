@@ -451,6 +451,13 @@ class Inspector(QtWidgets.QMainWindow):
             QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.table.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
         self.table.cellClicked.connect(lambda r, c: self.goto(r))
+        # issue #4: click a column header to sort (again to reverse)
+        hh = self.table.horizontalHeader()
+        hh.setSectionsClickable(True)
+        hh.setSortIndicatorShown(False)
+        hh.sectionClicked.connect(self.sort_by_column)
+        hh.setToolTip("click a column to sort; click again to reverse")
+        self.sort_col, self.sort_desc = None, False
         lw.addWidget(self.table)
         left = card(lw, "Sources")
         left.setMinimumWidth(220)
@@ -1027,12 +1034,73 @@ class Inspector(QtWidgets.QMainWindow):
         else:
             order = list(np.argsort(-np.asarray(t["flux_" + S.refband])))
         self.order = [int(k) for k in order] or list(range(n))
+        self.order = self._apply_sort(self.order)
         self._fill_table()
         if hasattr(self, "cur"):
             self.goto(0)
 
     def _verdict_color(self, v):
         return QtGui.QColor(self.T.get(v, self.T["muted"]))
+
+    # ------------------------------------------------------- sorting
+    SORT_COLS = ("ID", "flux", "z", "line", "S/N", "verdict")
+
+    def _sort_key(self, k, col):
+        """(missing?, value) so that empty cells always sort last."""
+        S = self.S
+        A, t = S.spec[0], S.t[0]
+        ida = int(A["ID"][k])
+        zi = S.zinfo.get(ida)
+        v = S.verdicts.get(ida, {})
+        if col == 0:
+            return (0, ida)
+        if col == 1:
+            f = float(t["flux_" + S.refband][k])
+            return (0, f) if np.isfinite(f) else (1, 0.0)
+        if col == 2:
+            z = v.get("z_visual", zi["z"] if zi else None)
+            return (0, float(z)) if z is not None else (1, 0.0)
+        if col == 3:
+            line = v.get("line_id", zi["line"] if zi else "")
+            return (0, pretty(str(line))) if line else (1, "")
+        if col == 4:
+            return (0, zi["snr_primary"]) if zi else (1, 0.0)
+        verdict = str(v.get("verdict", ""))
+        rank = {"good": 0, "maybe": 1, "bad": 2}
+        return (0, rank[verdict]) if verdict in rank else (1, 0)
+
+    def _apply_sort(self, order):
+        if self.sort_col is None:
+            return order
+        col, desc = self.sort_col, self.sort_desc
+        have = [k for k in order if self._sort_key(k, col)[0] == 0]
+        missing = [k for k in order if self._sort_key(k, col)[0] == 1]
+        have.sort(key=lambda k: self._sort_key(k, col)[1], reverse=desc)
+        return have + missing
+
+    def sort_by_column(self, col):
+        """Sort the source list by a column: ascending on the first click,
+        descending on the next (and so on); the current source stays
+        selected and navigation follows the new order."""
+        if self.sort_col == col:
+            self.sort_desc = not self.sort_desc
+        else:
+            self.sort_col, self.sort_desc = col, False
+        cur_k = getattr(self, "k", None)
+        self.order = self._apply_sort(self.order)
+        self._fill_table()
+        hh = self.table.horizontalHeader()
+        hh.setSortIndicatorShown(True)
+        hh.setSortIndicator(col, QtCore.Qt.SortOrder.DescendingOrder
+                            if self.sort_desc
+                            else QtCore.Qt.SortOrder.AscendingOrder)
+        if cur_k is not None and cur_k in self.order:
+            self.cur = self.order.index(cur_k)
+            self.table.selectRow(self.cur)
+            self.table.scrollToItem(self.table.item(self.cur, 0))
+        name = self.table.horizontalHeaderItem(col).text()
+        self.status.showMessage(f"Sorted by {name} "
+                                f"({'descending' if self.sort_desc else 'ascending'})")
 
     def _row_items(self, r, k):
         S, T = self.S, self.T

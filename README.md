@@ -37,7 +37,8 @@ Uses the first available of Inter, Helvetica Neue, Segoe UI, Roboto, Fira
 Sans, DejaVu Sans (Inter recommended: https://rsms.me/inter/).
 
 - **Left:** source list. Subsets: `lines` (sorted by line S/N), `unvetted lines`,
-  `galaxies`, `stars`, `all`.
+  `galaxies`, `stars`, `all`. Click a column header to sort by it (again to
+  reverse); next/previous follow the sorted order.
 - **Top:** detector overview in F106 (click to select the nearest source;
   line sources are marked green); F106 cutout with the segmentation outline;
   source info (four-band DN/s, contamination ratio, lines, line redshift).
