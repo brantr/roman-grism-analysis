@@ -279,6 +279,22 @@ def photoz_specz_figure(outdir, group, fig=None):
             x.annotate(f"z={r['z_grism']:.1f}", (zs, r["z_phot"]),
                        xytext=(-4, 6), textcoords="offset points",
                        ha="right", fontsize=7, color=c)
+    # sources where the photo-z changes the identification adopted in the
+    # GUI and report: grey link from the lines-only z to the adopted z
+    nch = 0
+    if "line_adopted" in T.colnames:
+        for r in T:
+            if str(r["line_adopted"]) != str(r["line"]):
+                nch += 1
+                za_ = min(float(r["z_adopted"]), lim - 0.06)
+                zs_ = min(r["z_grism"], lim - 0.06)
+                x.plot([zs_, za_], [r["z_phot"]] * 2, color="0.55", lw=0.8,
+                       zorder=1)
+                x.plot([za_], [r["z_phot"]], "s", ms=4, mfc="white",
+                       mec="0.4", mew=0.8, zorder=2)
+                x.annotate(f"{r['id']}", (za_, r["z_phot"]), xytext=(3, -9),
+                           textcoords="offset points", fontsize=6.5,
+                           color="0.35")
     zz = np.linspace(0, lim, 10)
     x.plot(zz, zz, "k-", lw=0.8)
     for s in (0.15,):
@@ -286,12 +302,15 @@ def photoz_specz_figure(outdir, group, fig=None):
         x.plot(zz, zz - s * (1 + zz), "k:", lw=0.7)
     x.set_xlim(0, lim)
     x.set_ylim(0, 6)
-    x.set_xlabel("grism redshift (emission lines)")
+    x.set_xlabel("grism redshift (line ID from the lines alone)")
     x.set_ylabel("photometric redshift (EAZY, 4 bands)")
     for k, c in ZCOL.items():
         if np.any([ln.split("+")[0] == k for ln in T["line"]]):
             x.plot([], [], "o", color=c, label=k)
     x.plot([], [], "o", mfc="none", color="0.4", label="ambiguous ID")
+    if nch:
+        x.plot([], [], "s-", color="0.55", mfc="white", mec="0.4", ms=4,
+               lw=0.8, label=f"ID adopted with the photo-z ({nch})")
     x.legend(fontsize=7.5, loc="upper left")
     dz = np.asarray(T["dz"])
     nmad = 1.48 * np.median(np.abs(dz - np.median(dz)))

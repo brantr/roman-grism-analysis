@@ -1033,8 +1033,12 @@ class Inspector(QtWidgets.QMainWindow):
         self.p1.getAxis("left").setWidth(int(self.AXW * self.fscale))
         self.p1.showGrid(x=True, y=True, alpha=0.12)
         self.spec_split.addWidget(self._panel_row(
-            self.p1_widget, "1D\nf\u03bb\n[10\u207b\u00b9\u2079\ncgs]",
+            self.p1_widget, "f\u03bb\n10\u207b\u00b9\u2079",
             key="p1", default=50))
+        for lab in self.p1_widget.parentWidget().findChildren(
+                QtWidgets.QLabel):
+            lab.setToolTip("1D spectrum: f\u03bb in 10\u207b\u00b9\u2079 "
+                           "erg s\u207b\u00b9 cm\u207b\u00b2 \u00c5\u207b\u00b9")
         self.sliders["p1"].setToolTip("vertical scale of the 1D spectrum: "
                                       "up zooms in on faint features; "
                                       "double-click resets")
@@ -1424,19 +1428,62 @@ class Inspector(QtWidgets.QMainWindow):
         dpi = 100.0 * self.fscale
         fig = Figure(figsize=(13, 9), dpi=dpi)
         make(fig)
-        if width_in:
-            # always laid out as a figure `width_in` inches wide (as in the
-            # PDF), scaled to the canvas: the dpi follows the canvas width,
-            # so text grows with the window and never crowds the layout
-            class Canvas(FigureCanvasQTAgg):
-                def resizeEvent(self_, ev):
+        def zoom(ax, xd, yd, f):
+            """Zoom axes `ax` by factor f about data point (xd, yd), in
+            log space on log axes."""
+            for get, set_, scale, c in ((ax.get_xlim, ax.set_xlim,
+                                         ax.get_xscale(), xd),
+                                        (ax.get_ylim, ax.set_ylim,
+                                         ax.get_yscale(), yd)):
+                lo, hi = get()
+                if scale == "log":
+                    if lo <= 0 or hi <= 0 or c is None or c <= 0:
+                        continue
+                    lo, hi, c = np.log10(lo), np.log10(hi), np.log10(c)
+                    set_(10 ** (c + (lo - c) / f), 10 ** (c + (hi - c) / f))
+                else:
+                    set_(c + (lo - c) / f, c + (hi - c) / f)
+
+        class Canvas(FigureCanvasQTAgg):
+            def resizeEvent(self_, ev):
+                if width_in:
+                    # laid out as a figure `width_in` inches wide (as in
+                    # the PDF), scaled to the canvas: the dpi follows the
+                    # canvas width, so text grows with the window and never
+                    # crowds the layout
                     d = max(ev.size().width() / width_in, 30.0)
                     self_.figure._original_dpi = d
                     self_.figure.dpi = d * self_.device_pixel_ratio
-                    super().resizeEvent(ev)
-            canvas = Canvas(fig)
-        else:
-            canvas = FigureCanvasQTAgg(fig)
+                super().resizeEvent(ev)
+
+            def event(self_, ev):
+                # macOS trackpad pinch: zoom the panel under the fingers
+                if ev.type() == QtCore.QEvent.Type.NativeGesture and \
+                        ev.gestureType() == \
+                        QtCore.Qt.NativeGestureType.ZoomNativeGesture:
+                    pos = ev.position()
+                    r = self_.device_pixel_ratio
+                    xy = (pos.x() * r, (self_.height() - pos.y()) * r)
+                    for ax in self_.figure.axes:
+                        if ax.get_navigate() and \
+                                ax.bbox.contains(*xy):
+                            xd, yd = ax.transData.inverted().transform(xy)
+                            zoom(ax, xd, yd, 1.0 + ev.value())
+                            self_.draw_idle()
+                            break
+                    return True
+                return super().event(ev)
+
+        canvas = Canvas(fig)
+
+        # two-finger scroll / wheel: zoom about the cursor; double-click:
+        # back to the full view
+        def on_scroll(ev):
+            if ev.inaxes is None or not ev.inaxes.get_navigate():
+                return
+            zoom(ev.inaxes, ev.xdata, ev.ydata, 1.15 ** float(ev.step))
+            canvas.draw_idle()
+        canvas.mpl_connect("scroll_event", on_scroll)
         canvas.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding,
                              QtWidgets.QSizePolicy.Policy.Expanding)
         paper = QtWidgets.QFrame()
@@ -1451,9 +1498,12 @@ class Inspector(QtWidgets.QMainWindow):
         bar = QtWidgets.QHBoxLayout()
         tb = NavigationToolbar2QT(canvas, None)
         tb.setIconSize(QtCore.QSize(18, 18))
+        canvas.mpl_connect("button_press_event",
+                           lambda ev: tb.home() if ev.dblclick else None)
         bar.addWidget(tb)
         bar.addStretch(1)
-        cap = QtWidgets.QLabel(caption)
+        cap = QtWidgets.QLabel(caption + " · scroll or pinch to zoom, "
+                               "double-click to reset")
         cap.setObjectName("subtitle")
         bar.addWidget(cap)
         box.addLayout(bar)
@@ -1499,6 +1549,10 @@ class Inspector(QtWidgets.QMainWindow):
         self.cal_exp.addItems([f"exposure {e + 1}  ({n})"
                                for e, n in enumerate(self.S.names)])
         top.addWidget(self.cal_exp)
+        sv = QtWidgets.QPushButton("Save figure…")
+        sv.setToolTip("save this exposure's calibration figure (PNG)")
+        sv.clicked.connect(self._cal_save)
+        top.addWidget(sv)
         self.cal_info = QtWidgets.QLabel()
         self.cal_info.setObjectName("subtitle")
         self.cal_info.setTextFormat(QtCore.Qt.TextFormat.RichText)
@@ -1527,6 +1581,21 @@ class Inspector(QtWidgets.QMainWindow):
         self.cal_exp.currentIndexChanged.connect(self._cal_show)
         self._cal_show(0)
         return card(box)
+
+    def _cal_save(self):
+        import shutil
+        name = self.S.names[self.cal_exp.currentIndex()]
+        src = os.path.join(self.S.outdir, f"calib_{name}.png")
+        if not os.path.exists(src):
+            self.status.showMessage(f"no calib_{name}.png to save")
+            return
+        dst, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save calibration figure", os.path.join(
+                os.path.expanduser("~"), f"calib_{name}.png"),
+            "PNG image (*.png)")
+        if dst:
+            shutil.copyfile(src, dst)
+            self.status.showMessage(f"saved {dst}")
 
     def _cal_show(self, e):
         import json
@@ -1858,7 +1927,6 @@ class Inspector(QtWidgets.QMainWindow):
         for e, name in enumerate(self.S.names):
             roll, pa_d = self.S.exposure_pa(e)
             for j in self.p2d_kinds:
-                short = self.P2D_KINDS[j][1]
                 pw = pg.PlotWidget()
                 pw.setBackground(T["panel"])
                 pw.setMinimumHeight(int(self.P2D_MIN_H * self.fscale))
@@ -1886,13 +1954,13 @@ class Inspector(QtWidgets.QMainWindow):
                 default = self._p2d_slider_vals.get(
                     key, self._slider_from_pct(99.5 if j == 1 else 99.7))
                 row = self._panel_row(
-                    pw, f"exp {e + 1}\n{short}\nPA {roll:.1f}°",
+                    pw, f"{e + 1} · {self.P2D_TAG[j]}\n{roll:.1f}°",
                     key=key, default=default)
                 lab = row.findChild(QtWidgets.QLabel)
                 if lab is not None:
                     lab.is_p2d = True
                     lab.setToolTip(
-                        f"exposure {e + 1}: {name}\n"
+                        f"exposure {e + 1}: {name}\n{self.P2D_KINDS[j][0]}\n"
                         f"telescope position angle (roll_ref) {roll:.2f}°\n"
                         f"dispersion direction on the sky: PA {pa_d:.1f}° "
                         f"E of N\n(observation angles, not the source's "
@@ -1942,7 +2010,8 @@ class Inspector(QtWidgets.QMainWindow):
             row.addLayout(col)
             gw.setToolTip(f"{b}: click to show this band above" if b != "RGB"
                           else "colour composite (red/green/blue = "
-                          + "/".join(self._rgb_bands or ()) + ")")
+                          + "/".join(self._rgb_bands or ()) + "): click to "
+                          "show it above")
             # a press anywhere on the thumbnail switches the band (the plot
             # scene's click signal does not reach a locked view box)
             gw.mousePressEvent = (lambda ev, b=b: self._show_band(b))
@@ -2000,10 +2069,38 @@ class Inspector(QtWidgets.QMainWindow):
                                   if drop else ""))
             vb.autoRange(padding=0)
 
+    def _show_rgb(self):
+        """The colour composite of the RGB thumbnail's three bands, over the
+        whole frame (built on first use), in the main direct-image panel.
+        Its stretch is fixed (the slider does not change it)."""
+        if not self._rgb_bands:
+            return
+        if getattr(self, "_rgb_full", None) is None:
+            from romangrism import plotting as pl_
+            self.status.showMessage("Building the colour image (first time "
+                                    "only)…")
+            QtWidgets.QApplication.processEvents()
+            ims = [self.S.band_image(b) for b in self._rgb_bands]
+            if any(im is None for im in ims):
+                return
+            self._rgb_full = pl_.rgb_full(ims)
+            self.status.showMessage(self.HELP)
+        self._dc_band = "RGB"
+        self.dc_img.setImage(self._rgb_full, autoLevels=False,
+                             levels=(0, 255))
+        if self._dc_title is not None:
+            self._dc_title.setText("DIRECT IMAGE · RGB ("
+                                   + "/".join(self._rgb_bands) + ")")
+        for bb, vb, im, lab in self.band_thumbs:
+            f = lab.font()
+            f.setBold(bb == "RGB")
+            lab.setFont(f)
+
     def _show_band(self, b):
         """Show filter `b` (or the RGB composite's red band) in the main
         direct-image panel."""
         if b == "RGB":
+            self._show_rgb()
             return
         img = self.S.band_image(b)
         if img is None:
@@ -2567,6 +2664,8 @@ class Inspector(QtWidgets.QMainWindow):
         self._apply_stretch(key)
 
     def _apply_stretch(self, key):
+        if key == "dc" and getattr(self, "_dc_band", None) == "RGB":
+            return                         # the colour image: fixed stretch
         if key == "p1":
             self._apply_y_stretch()
             return
@@ -2604,8 +2703,9 @@ class Inspector(QtWidgets.QMainWindow):
         lo, hi = yr
         self.p1.setYRange(lo * f, hi * f, padding=0)
 
-    AXW = 44          # left-axis width of the spectrum panels (x scale)
-    LABW = 84         # width of the label column beside them (x scale)
+    AXW = 38          # left-axis width of the spectrum panels (x scale)
+    LABW = 54         # width of the label column beside them (x scale)
+    P2D_TAG = {3: "raw", 0: "data", 1: "contam", 2: "clean"}
 
     def _panel_row(self, widget, label=None, key=None, default=50):
         """Container for a plot panel: a fixed-width label column (keeps
@@ -2690,6 +2790,25 @@ class Inspector(QtWidgets.QMainWindow):
     # ------------------------------------------------------------ menus
     def _build_menu(self):
         mb = self.menuBar()
+        fm = mb.addMenu("&File")
+        act = QtGui.QAction("Save verdicts", self)
+        act.triggered.connect(self.S.save_verdicts)
+        fm.addAction(act)
+        fm.addSeparator()
+        act = QtGui.QAction("Close window", self)
+        # ⌘W on a Mac (Qt maps Ctrl to ⌘), Ctrl+W elsewhere
+        act.setShortcuts([QtGui.QKeySequence("Ctrl+W"),
+                          QtGui.QKeySequence(QtGui.QKeySequence.StandardKey.
+                                             Close)])
+        act.triggered.connect(self.close)
+        fm.addAction(act)
+        act = QtGui.QAction("Quit", self)
+        act.setShortcuts([QtGui.QKeySequence("Ctrl+Q"),
+                          QtGui.QKeySequence(QtGui.QKeySequence.StandardKey.
+                                             Quit)])
+        act.setMenuRole(QtGui.QAction.MenuRole.QuitRole)
+        act.triggered.connect(self.close)      # saves the layout first
+        fm.addAction(act)
         view = mb.addMenu("&View")
         act = QtGui.QAction("Reset layout", self)
         act.setShortcut(QtGui.QKeySequence("Ctrl+Shift+R"))
@@ -2881,10 +3000,14 @@ class Inspector(QtWidgets.QMainWindow):
         z = v.get("z_visual", zi["z"] if zi else None)
         line = v.get("line_id", zi["line"] if zi else "")
         pzi = S.photoz_of(ida)
+        # the photo-z changed the identification (the lines alone prefer
+        # another line): marked with *, the alternative in the tooltip
+        alt = (zi.get("line_lines_only") if zi and not v and
+               zi.get("line_lines_only") not in (None, zi["line"]) else None)
         vals = [str(ida), f"{t['flux_' + S.refband][k]:.1f}",
                 f"{float(z):.3f}" if z is not None else "",
                 f"{pzi[0]:.2f}" if pzi is not None else "",
-                pretty(str(line)) if line else "",
+                (pretty(str(line)) + ("*" if alt else "")) if line else "",
                 f"{zi['snr_primary']:.0f}" if zi else "",
                 str(v.get("verdict", ""))]
         odds = S.photoz_odds(ida, str(line), zi) if line else None
@@ -2909,6 +3032,12 @@ class Inspector(QtWidgets.QMainWindow):
                 first = str(line).split("+")[0]
                 it.setForeground(QtGui.QColor(LINE_FAMILY.get(first,
                                                               T["text"])))
+                if alt:
+                    it.setToolTip(
+                        f"adopted with the photo-z; the lines alone prefer "
+                        f"{pretty(str(alt))} at z = "
+                        f"{zi.get('z_lines_only', float('nan')):.3f} (see the "
+                        f"hypothesis menu)")
             if c == 6 and s:
                 col = self._verdict_color(s)
                 it.setForeground(col)
@@ -3413,10 +3542,13 @@ class Inspector(QtWidgets.QMainWindow):
         ix, iy = int(round(x)), int(round(y))
         y0, y1 = int(np.clip(iy - h, 0, ny)), int(np.clip(iy + h + 1, 0, ny))
         x0, x1 = int(np.clip(ix - h, 0, nx)), int(np.clip(ix + h + 1, 0, nx))
-        vals = self.S.direct_disp[y0:y1, x0:x1]
-        if not np.isfinite(vals).any():
-            vals = self.S.direct_disp[::16, ::16]
-        self._register_levels("dc", self.dc_img, vals, 8)
+        band = getattr(self, "_dc_band", self.S.refband)
+        disp = getattr(self, "_disp_cache", {}).get(band, self.S.direct_disp)
+        if band != "RGB":                  # RGB: fixed stretch
+            vals = disp[y0:y1, x0:x1]
+            if not np.isfinite(vals).any():
+                vals = disp[::16, ::16]
+            self._register_levels("dc", self.dc_img, vals, 8)
         # segmentation outline of the selected source
         if y1 > y0 and x1 > x0:
             seg = self.S.segm[y0:y1, x0:x1] == int(t["id"][k])

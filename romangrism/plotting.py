@@ -240,6 +240,28 @@ def pick_rgb_bands(available):
     return r, g, bl
 
 
+def rgb_full(images, Q=6.0, smooth=0.9, stretch_sig=4.0):
+    """8-bit colour image of whole frames (red = longest wavelength), as
+    rgb_cutout but with a stretch set by the noise (stretch_sig x the mean
+    background sigma), the same for every source."""
+    from astropy.stats import sigma_clipped_stats
+    from astropy.visualization import make_lupton_rgb
+    from scipy.ndimage import gaussian_filter
+    chans, sig = [], []
+    for im in images:
+        c = np.nan_to_num(np.asarray(im, np.float32))
+        if smooth:
+            c = gaussian_filter(c, smooth)
+        _, med, sd = sigma_clipped_stats(c[::7, ::7], sigma=2.5)
+        chans.append(c - med)
+        sig.append(sd)
+    chans = [np.clip(c - 1.0 * s_, 0, None) for c, s_ in zip(chans, sig)]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return make_lupton_rgb(chans[0], chans[1], chans[2], minimum=0.0,
+                               stretch=max(stretch_sig * float(np.mean(sig)),
+                                           1e-6), Q=Q)
+
+
 def rgb_cutout(images, x, y, half=24, Q=6.0, smooth=0.9):
     """8-bit colour cutout centred on (x, y) from three images in the same
     flux units (red = longest wavelength), Lupton et al. (2004) asinh

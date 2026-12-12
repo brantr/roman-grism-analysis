@@ -1113,27 +1113,33 @@ another tab never records a verdict.
 | tab | what it shows | needs |
 |---|---|---|
 | **Inspector** | the source-by-source view described above | the pipeline up to `lines` |
-| **Images** | the inspector's detector coadd and direct image (with the band cutouts), large, for a closer look. They are the same panels, moved into this tab while it is open: zoom, pan, stretch, band switching and clicking work as in the inspector. A bar at the top shows the source, with Prev/Next | the pipeline up to `lines` |
+| **Images** | the inspector's detector coadd (with each grism exposure's footprint dashed) and direct image (with the band cutouts: click one, or RGB, to show it large), large, for a closer look. They are the same panels, moved into this tab while it is open: zoom, pan, stretch, band switching and clicking work as in the inspector. A bar at the top shows the source, with Prev/Next | the pipeline up to `lines` |
 | **Spectra** | the inspector's Spectra panel (2D and 1D), large, in the same way | the pipeline up to `lines` |
 | **Forward model** | data − background, forward model and residual of a whole grism exposure (detector orientation). See below | `model` |
 | **Rolls** | every grism exposure of every roll angle around the selected source: one row per roll, each panel in its own detector frame with the telescope PA and the dispersion direction on the sky in its title. The selected trace is outlined, overlapping traces are dashed and the zeroth order is circled. Click a trace to select its source. **Lock views** zooms and pans every panel together, keeping the same scale and the same offset from the selected trace in each panel's own frame. The slider at the right stretches all panels at once, with **same levels for all** or **levels per panel**; **Rescale to view** sets the levels from the pixels in view (done automatically for each source) | `model` (and `combine` for several rolls) |
 | **Line limits** | the line-flux sensitivity figure: limits vs wavelength by source size (confirmed lines with ±1σ error bars), completeness, recovery vs predicted S/N, noise calibration. The title gives the grism files (compressed: `r…_{0003–0011}_wfi01_grism_cal.asdf`) and exposure times. The figure keeps its shape and scales with the window | `limits` |
 | **Calibration** | the `calibrate` figure of the chosen exposure: wavelength zero point from stellar features, measured/official response, one star's fit. A summary line gives the number of stars, band edges, dispersion, trace length, response ratio and gain | `calibrate` |
-| **Photo-z vs grism** | photo-z against grism redshift, the p(z) calibration curve, and p(z) of the ambiguous single-line sources with their line hypotheses | `photoz` |
+| **Photo-z vs grism** | photo-z against grism redshift, the p(z) calibration curve, and p(z) of the ambiguous single-line sources with their line hypotheses. The grism redshifts use the line identification from the lines alone (the photo-z would make the comparison circular); where the photo-z changes the identification the GUI and report adopt, a grey link joins the two redshifts. Those sources are marked `*` in the Sources list's line column, with the lines-only identification in its tooltip | `photoz` |
 
 When a tab's products are missing, it says which step to run.
 
 **Figure tabs** (Line limits and Photo-z vs grism) are drawn live from the
 products, with matplotlib's toolbar: home, back/forward, pan, zoom to
-rectangle, subplot spacing and **save** (PNG, PDF, SVG and so on). The
+rectangle, subplot spacing and **save** (PNG, PDF, SVG and so on). Scroll
+(two fingers on a trackpad) or pinch to zoom about the cursor;
+double-click to return to the full view. The
 figures re-lay themselves out when the window is resized.
 
-**Calibration tab.** Choose the exposure at the top. Use the wheel to
+**Calibration tab.** Choose the exposure at the top; **Save figure…** saves
+its PNG. Use the wheel to
 zoom and drag to pan; double-click to fit the figure. The summary line also
 gives the units of the L2 data (DN/s, or MJy/sr when the pipeline's flux
 step has been applied). A response ratio outside 0.7–1.3 is shown in red:
 it usually means a units or gain mismatch rather than a real throughput
 difference, and the notes list what to check.
+
+**File menu:** Save verdicts, Close window (⌘W / Ctrl+W), Quit (⌘Q /
+Ctrl+Q). Closing saves the layout.
 
 ### Hiding panels and window size
 

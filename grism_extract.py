@@ -1245,6 +1245,15 @@ def run_photoz(args):
                                      f"sources_{names[0]}.fits"))
         zi = zg.source_redshifts(C, specs, st)
         row = {int(v): k for k, v in enumerate(res["id"])}
+        # the identification the GUI and report adopt (lines + prior +
+        # photo-z): kept beside the lines-only one, which the comparison
+        # plots (using the photo-z there would make it circular)
+        import copy
+        za = copy.deepcopy(zi)
+        zg.apply_photoz(za, lambda sid: (
+            (float(res["z_phot"][row[sid]]), float(res["z16"][row[sid]]),
+             float(res["z84"][row[sid]]), zgrid, pz[row[sid]])
+            if sid in row else None))
         rows = []
         for sid, info in sorted(zi.items()):
             k = row[sid]
@@ -1256,6 +1265,7 @@ def run_photoz(args):
             zs = float(info["z"])
             rows.append(dict(
                 id=sid, z_grism=zs, line=info["line"],
+                line_adopted=za[sid]["line"], z_adopted=float(za[sid]["z"]),
                 method=info["method"], ambiguous=info["ambiguous"],
                 n_lines=info["n_lines"], snr=info["snr_primary"],
                 lam_primary=info["lam_primary"],
