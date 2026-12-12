@@ -70,6 +70,25 @@ def star_spectra(t, g, bad, models, grid, tmpl, offsets=None,
     return stars, offsets
 
 
+def scan_minimum(stars, thr, Lg, disp, length, step=4):
+    """Wavelength of the zero-point scan's minimum, from a coarse scan
+    (every `step`-th grid point) refined around its best point: about a
+    third of the fits of the full scan (used for the jackknife, which only
+    needs the minimum's position)."""
+    idx = np.unique(np.r_[np.arange(0, len(Lg), step), len(Lg) - 1])
+    c = np.array([sv._fit_fixed(stars, thr, Lg[i], disp, 2, 60, length)
+                  for i in idx])
+    i0 = int(idx[np.nanargmin(c)])
+    fine = [i for i in range(max(i0 - step + 1, 0),
+                             min(i0 + step, len(Lg))) if i not in idx]
+    best_i, best_c = i0, float(np.nanmin(c))
+    for i in fine:
+        ci = sv._fit_fixed(stars, thr, Lg[i], disp, 2, 60, length)
+        if ci < best_c:
+            best_i, best_c = i, ci
+    return float(Lg[best_i])
+
+
 def run(p, name, outdir="outputs", length=None, make_plots=True):
     det = p["detector"]
     tres = load_json(os.path.join(outdir, f"trace_{name}.json"))
@@ -164,9 +183,8 @@ def run(p, name, outdir="outputs", length=None, make_plots=True):
         # contaminated or mis-fitted star can move the minimum)
         loo = []
         for j in range(len(sub)):
-            cj = sv.zero_point_scan(sub[:j] + sub[j + 1:], thr, Lg, disp_mean,
-                                    length=length)
-            loo.append(float(Lg[np.argmin(cj)]))
+            loo.append(scan_minimum(sub[:j] + sub[j + 1:], thr, Lg,
+                                    disp_mean, length))
         loo = np.array(loo)
         n = len(loo)
         d["jackknife_median_A"] = float(np.median(loo))

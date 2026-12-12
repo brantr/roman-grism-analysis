@@ -46,6 +46,21 @@ python scripts/plot_photoz_specz.py -o outputs               # photo-z vs grism 
 where products go. Run the steps in order: each step reads the previous
 step's products.
 
+**Parallel processing.** `trace`, `calibrate`, `model` and `extract` work
+on the grism exposures in parallel processes. `-j N` / `--jobs N` sets how
+many; by default half the CPUs (at most 8), limited to what the memory
+allows (about 3 GB per process in `model` and `extract`, 2.9 GB measured).
+Each exposure's messages are printed together when it finishes.
+
+**When an exposure fails or lacks inputs.** These steps carry on with the
+other exposures and end with a summary of what failed (with the error) or
+was skipped (with the step to rerun); the command then exits with status 1.
+
+**Exposure names.** Products are named after the detector and exposure
+number, e.g. `wfi01_g0007`. When exposure numbers repeat (several visits or
+passes), the name adds as many trailing digits of the visit ID as it takes
+to make every name unique, e.g. `wfi01_v001001002001_g0001`.
+
 Neither the data (`data/`) nor the products (`outputs/`) are tracked in git.
 
 ### What the input can contain

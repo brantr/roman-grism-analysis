@@ -70,14 +70,31 @@ def plan(datadir, ref_filter="F106"):
             out.append(dict(grism=gm, group=g["name"], groupobj=g,
                             direct=direct, ref=g["ref_filter"],
                             roll=g["roll"], detector=g["detector"]))
-    # unique short names (add the visit if exposure numbers repeat)
+    # unique short names: add the visit if exposure numbers repeat, with as
+    # many of its trailing digits as it takes to tell the exposures apart
+    # (9 digits are not always enough: visits of different passes share
+    # them, e.g. 0106101001001002001 and 0106102002001002001)
     keys = [(p["detector"], p["grism"]["exposure"]) for p in out]
+    vlen = max((len(p["grism"]["visit_id"]) for p in out), default=9)
+    for n in (9, 12, 15, vlen):
+        names = [(p["detector"], p["grism"]["visit_id"][-n:],
+                  p["grism"]["exposure"]) for p in out]
+        if len(set(names)) == len(names):
+            break
     for p in out:
         gm = p["grism"]
         dup = keys.count((p["detector"], gm["exposure"])) > 1
         p["name"] = (f"{p['detector'].lower()}_g{gm['exposure']:04d}" if not dup
-                     else f"{p['detector'].lower()}_v{gm['visit_id'][-9:]}"
+                     else f"{p['detector'].lower()}_v{gm['visit_id'][-n:]}"
                           f"_g{gm['exposure']:04d}")
+    # never two exposures with one name (their products would overwrite
+    # each other): number any that still collide
+    seen = {}
+    for p in out:
+        k = p["name"]
+        seen[k] = seen.get(k, 0) + 1
+        if seen[k] > 1:
+            p["name"] = f"{k}_{seen[k]}"
     return out
 
 
@@ -321,95 +338,232 @@ def each_exposure_guard(name, step):
     return g()
 
 
+# --------------------------------------------- per-exposure work, parallel
+def _w_trace(p, name, outdir, prior=None, prior_from=None):
+    from romangrism import trace as tr
+    res = tr.fit_from_files(p, os.path.join(outdir, f"sources_{name}.fits"),
+                            outdir=outdir, name=name, prior=prior,
+                            prior_from=prior_from)
+    with open(os.path.join(outdir, f"trace_{name}.json"), "w") as fh:
+        json.dump(res, fh, indent=1)
+    print(f"{name}: trace model written"
+          + (" (median model of other exposures)" if prior else ""))
+    return res
+
+
+def _w_calibrate(p, name, outdir):
+    from romangrism import calibrate as cal
+    r = cal.run(p, name, outdir=outdir)
+    zs = r["zero_point_scans"]
+    print(f"{name}: {r['n_stars']} stars; "
+          + "; ".join(f"{k}: {v['best_A']:.0f} A" for k, v in zs.items())
+          + f"; throughput ratio "
+          f"{r['median_throughput_ratio_1p2_1p8um']:.3f}")
+    for n_ in r.get("notes", []):
+        print(f"  note: {n_}")
+
+
+def _w_model(p, name, outdir, refit_zeroth=False):
+    from romangrism import forward as fw
+    from romangrism import trace as tr
+    zfile = os.path.join(outdir, f"zeroth_{name}.json")
+    if refit_zeroth or not os.path.exists(zfile):
+        print(f"{name}: first pass (first order only)")
+        fm, data, bkg, resid, mask, refine = fw.run(
+            p, name, outdir=outdir, use_zeroth=False)
+        z, ztab = tr.fit_zeroth_order(resid, fm.t,
+                                      fm.counts.sum(1) * fm.scale)
+        z["calib_version"] = CALIB_VERSION
+        with open(zfile, "w") as fh:
+            json.dump(z, fh, indent=1)
+        ztab.write(os.path.join(outdir, f"zeroth_{name}.fits"),
+                   overwrite=True)
+        print(f"  zeroth order: n={z['n']} frac={z['frac']:.4f} "
+              f"dx0={z['dx']['coef'][0]:.1f} dy0={z['dy']['coef'][0]:.1f}"
+              f" (rms {z['dx']['rms']:.2f}, {z['dy']['rms']:.2f} px)")
+    print(f"{name}: full model")
+    fw.run(p, name, outdir=outdir, use_zeroth=True)
+
+
+def _w_extract(p, name, outdir, bkg="model"):
+    from romangrism import extract as ex
+    t0 = time.time()
+    fm, out, idx = ex.run(p, name, outdir=outdir, bkg_mode=bkg)
+    ok = np.isfinite(out["COUNTS"]).sum(1) > 100
+    print(f"{name}: extracted {ok.sum()} / {len(idx)} sources "
+          f"({time.time() - t0:.0f}s)")
+
+
+_WORKERS = {"trace": _w_trace, "calibrate": _w_calibrate,
+            "model": _w_model, "extract": _w_extract}
+
+
+def _run_job(step, p, name, kw):
+    """One exposure in a worker process: its output is captured and
+    returned, so that the logs of parallel exposures do not interleave."""
+    import contextlib
+    import io
+    import traceback
+    import warnings
+    buf = io.StringIO()
+    ok, res, err = True, None, ""
+    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            try:
+                res = _WORKERS[step](p, name, **kw)
+            except Exception as e:                      # noqa: BLE001
+                ok = False
+                tb = traceback.format_exc().strip().splitlines()
+                err = f"{type(e).__name__}: {e}"
+                print(f"{name}: FAILED in {step}: {err}")
+                print("    " + "\n    ".join(tb[-6:]))
+    return name, ok, buf.getvalue(), res, err
+
+
+# memory one worker needs at its peak [GB] (measured: model 2.9 GB)
+STEP_GB = {"trace": 1.0, "calibrate": 1.5, "model": 3.2, "extract": 3.2}
+
+
+def _mem_gb():
+    try:
+        return (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+                / 1e9)
+    except (ValueError, OSError, AttributeError):
+        return None
+
+
+def n_jobs(args, n, step=None):
+    """Worker processes for n exposures: --jobs, else half the CPUs (at
+    most 8) and no more than 60 % of the memory allows; never more than
+    n."""
+    j = getattr(args, "jobs", None)
+    if not j or j < 1:
+        j = max(1, min(8, (os.cpu_count() or 2) // 2))
+        mem = _mem_gb()
+        if mem and step in STEP_GB:
+            j = max(1, min(j, int(0.6 * mem / STEP_GB[step])))
+    return max(1, min(j, n))
+
+
+def for_each_exposure(args, step, items=None, **kw):
+    """Run one step's work on every grism exposure, in parallel processes
+    (--jobs). Exposures whose inputs from earlier steps are missing are
+    skipped; a failure in one exposure does not stop the others. Prints a
+    summary and sets exit status 1 if anything was skipped or failed.
+    Returns {name: (plan entry, result)} for the exposures that worked."""
+    skipped, failed, done = [], [], {}
+    if items is None:
+        items = []
+        for p in plan(args.datadir, args.ref):
+            name = tag(p["grism"], p)
+            miss = [f.format(n=name) for f in NEEDS.get(step, [])
+                    if not os.path.exists(os.path.join(args.outdir,
+                                                       f.format(n=name)))]
+            if miss:
+                by = sorted({MADE_BY[m.split("_")[0]] for m in miss})
+                print(f"{name}: skipped - missing {', '.join(miss)} "
+                      f"(from {', '.join(by)}; rerun that step and check "
+                      f"its output for this exposure)")
+                skipped.append(name)
+                continue
+            items.append((p, name, {}))
+    if not items:
+        return done
+    kw = dict(outdir=args.outdir, **kw)
+    jobs = n_jobs(args, len(items), step)
+    pend = {name: p for p, name, _ in items}
+    t0 = time.time()
+
+    def collect(name, ok, log, res, err):
+        sys.stdout.write(log)
+        sys.stdout.flush()
+        if ok:
+            done[name] = (pend[name], res)
+        else:
+            failed.append((name, err))
+
+    if jobs == 1:
+        for p, name, extra in items:
+            collect(*_run_job(step, p, name, {**kw, **extra}))
+    else:
+        import multiprocessing as mp
+        from concurrent.futures import ProcessPoolExecutor, as_completed
+        print(f"{step}: {len(items)} exposure(s) on {jobs} processes")
+        # one numerical thread per worker (the workers are the parallelism)
+        for v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+                  "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+            os.environ.setdefault(v, "1")
+        with ProcessPoolExecutor(max_workers=jobs,
+                                 mp_context=mp.get_context("spawn")) as ex:
+            futs = [ex.submit(_run_job, step, p, name, {**kw, **extra})
+                    for p, name, extra in items]
+            for f in as_completed(futs):
+                try:
+                    collect(*f.result())
+                except Exception as e:                  # noqa: BLE001
+                    failed.append(("?", f"worker died: {e}"))
+    print(f"{step}: {len(done)} of {len(items) + len(skipped)} exposure(s) "
+          f"done in {time.time() - t0:.0f}s")
+    if skipped or failed:
+        print(f"\n{step}: {len(skipped)} exposure(s) skipped, "
+              f"{len(failed)} failed")
+        for n, e in failed:
+            print(f"  FAILED {n}: {e}")
+        if skipped:
+            print("  skipped (missing inputs): " + ", ".join(skipped))
+        each_exposure.status = 1
+    return done
+
+
 def run_trace(args):
     from romangrism import trace as tr
     os.makedirs(args.outdir, exist_ok=True)
-    done, poor = {}, []
-    for p, name, guard in each_exposure(args, "trace"):
-        poor.append((p, name))          # until it succeeds with enough stars
-        with guard(name):
-            res = tr.fit_from_files(p, os.path.join(args.outdir,
-                                                    f"sources_{name}.fits"),
-                                    outdir=args.outdir, name=name)
-            with open(os.path.join(args.outdir, f"trace_{name}.json"),
-                      "w") as fh:
-                json.dump(res, fh, indent=1)
-            print(f"{name}: trace model written")
-            if res["n_used"] >= tr.MIN_GEO:
-                done.setdefault(p["detector"], []).append((name, res))
-                poor.pop()
-    # exposures with too few stars: the trace geometry depends on the
-    # position on the detector, not on the pointing or roll, so use the
-    # median model of this detector's well-measured exposures
+    done = for_each_exposure(args, "trace")
+    good, poor = {}, []
+    for name, (p, res) in done.items():
+        if res["n_used"] >= tr.MIN_GEO:
+            good.setdefault(p["detector"], []).append((name, res))
+        else:
+            poor.append((p, name))
+    # exposures that failed outright get the retry too
+    names = set(done)
+    for p in plan(args.datadir, args.ref):
+        name = tag(p["grism"], p)
+        if name not in names and os.path.exists(os.path.join(
+                args.outdir, f"sources_{name}.fits")):
+            poor.append((p, name))
+    # too few stars: the trace geometry depends on the position on the
+    # detector, not on the pointing or roll, so use the median model of the
+    # detector's well-measured exposures
+    retry = []
     for p, name in poor:
-        good = done.get(p["detector"], [])
-        if not good:
+        g = good.get(p["detector"], [])
+        if not g:
             print(f"{name}: too few stars for the trace geometry and no "
                   f"other {p['detector']} exposure with enough; its trace "
                   "model is unreliable")
+            each_exposure.status = 1
             continue
-        prior = tr.median_models([r for _, r in good])
-        src = f"{len(good)} {p['detector']} exposure(s)"
-        print(f"{name}: refitting with the median trace model of {src}")
-        with each_exposure_guard(name, "trace"):
-            res = tr.fit_from_files(p, os.path.join(args.outdir,
-                                                    f"sources_{name}.fits"),
-                                    outdir=args.outdir, name=name,
-                                    prior=prior, prior_from=src)
-            res["prior_exposures"] = [n for n, _ in good]
-            with open(os.path.join(args.outdir, f"trace_{name}.json"),
-                      "w") as fh:
-                json.dump(res, fh, indent=1)
-            print(f"{name}: trace model written (prior)")
+        src = f"{len(g)} {p['detector']} exposure(s)"
+        print(f"{name}: too few stars; refitting with the median trace "
+              f"model of {src}")
+        retry.append((p, name, dict(prior=tr.median_models(
+            [r for _, r in g]), prior_from=src)))
+    if retry:
+        for_each_exposure(args, "trace", items=retry)
 
 
 def run_calibrate(args):
-    from romangrism import calibrate as cal
-    for p, name, guard in each_exposure(args, "calibrate"):
-        with guard(name):
-            r = cal.run(p, name, outdir=args.outdir)
-            zs = r["zero_point_scans"]
-            print(f"{name}: {r['n_stars']} stars; "
-                  + "; ".join(f"{k}: {v['best_A']:.0f} A"
-                              for k, v in zs.items())
-                  + f"; throughput ratio "
-                  f"{r['median_throughput_ratio_1p2_1p8um']:.3f}")
+    for_each_exposure(args, "calibrate")
 
 
 def run_model(args):
-    from romangrism import forward as fw
-    from romangrism import trace as tr
-    for p, name, guard in each_exposure(args, "model"):
-        with guard(name):
-            zfile = os.path.join(args.outdir, f"zeroth_{name}.json")
-            if args.refit_zeroth or not os.path.exists(zfile):
-                print(f"{name}: first pass (first order only)")
-                fm, data, bkg, resid, mask, refine = fw.run(
-                    p, name, outdir=args.outdir, use_zeroth=False)
-                z, ztab = tr.fit_zeroth_order(resid, fm.t,
-                                              fm.counts.sum(1) * fm.scale)
-                z["calib_version"] = CALIB_VERSION
-                with open(zfile, "w") as fh:
-                    json.dump(z, fh, indent=1)
-                ztab.write(os.path.join(args.outdir, f"zeroth_{name}.fits"),
-                           overwrite=True)
-                print(f"  zeroth order: n={z['n']} frac={z['frac']:.4f} "
-                      f"dx0={z['dx']['coef'][0]:.1f} dy0={z['dy']['coef'][0]:.1f}"
-                      f" (rms {z['dx']['rms']:.2f}, {z['dy']['rms']:.2f} px)")
-            print(f"{name}: full model")
-            fw.run(p, name, outdir=args.outdir, use_zeroth=True)
+    for_each_exposure(args, "model", refit_zeroth=args.refit_zeroth)
 
 
 def run_extract(args):
-    from romangrism import extract as ex
-    for p, name, guard in each_exposure(args, "extract"):
-        with guard(name):
-            t0 = time.time()
-            fm, out, idx = ex.run(p, name, outdir=args.outdir,
-                                  bkg_mode=args.bkg)
-            ok = np.isfinite(out["COUNTS"]).sum(1) > 100
-            print(f"{name}: extracted {ok.sum()} / {len(idx)} sources "
-                  f"({time.time() - t0:.0f}s)")
+    for_each_exposure(args, "extract", bkg=args.bkg)
 
 
 def run_lines(args):
@@ -1049,6 +1203,11 @@ def main():
                     help="combine: the primary exposure group (whose "
                          "catalog defines the field's source IDs); default "
                          "the first")
+    ap.add_argument("-j", "--jobs", type=int, default=None,
+                    help="worker processes for the per-exposure steps "
+                         "(trace, calibrate, model, extract); default: half "
+                         "the CPUs (at most 8), limited by memory (about "
+                         "3 GB per process in model/extract)")
     ap.add_argument("--bkg", choices=["model", "median"], default="model",
                     help="extract/lines: 'model' (default) subtracts the "
                          "forward-model background and neighbours; "

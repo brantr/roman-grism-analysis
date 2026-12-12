@@ -502,6 +502,20 @@ def fit_from_files(p, catfile, outdir="outputs", name="trace",
                                f"star(s); fewer than {MIN_GEO}")
         if verbose:
             print(f"  WARNING: trace geometry {geometry_source}")
+        if prior is None:
+            # nothing reliable to build on: return what was measured; the
+            # trace step retries with the median model of the detector's
+            # other exposures
+            if verbose:
+                print("  (too few stars here: retried below with the median "
+                      "trace model of the detector's other exposures)")
+            return dict(calib_version=CALIB_VERSION,
+                        grism=os.path.basename(p["grism"]["path"]),
+                        ref_image=t.meta.get("REFIMG", ""),
+                        n_candidates=int(len(idx)), n_measured=int(len(R)),
+                        n_good=int(len(G)), n_used=int(use.sum()),
+                        geometry_source=geometry_source, models=models,
+                        poor=True)
     # wavelength sample: unsaturated stars (may be somewhat contaminated),
     # re-measured in a narrow window around the geometry-model prediction
     wrec = []
