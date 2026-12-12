@@ -232,7 +232,25 @@ class Session:
         from romangrism.extract import SUFFIX
         self.bkg_mode = bkg_mode
         self.sfx = sfx = SUFFIX[bkg_mode]
-        self.group = group if group in self.groups else self.groups[0]
+        def has_spec(p):
+            return os.path.exists(os.path.join(
+                outdir, f"spec1d_{ge.tag(p['grism'], p)}{sfx}.fits"))
+        with_spec = [g for g in self.groups
+                     if any(has_spec(p) for p in allp if p["group"] == g)]
+        if group is not None and group not in self.groups:
+            print(f"group {group} not found; groups in {datadir}: "
+                  f"{', '.join(self.groups)}")
+        if group in self.groups:
+            self.group = group
+        else:
+            # default: the field-mode primary if combine ran, else the first
+            # group with spectra
+            prim = None
+            ap_ = os.path.join(outdir, "field_assoc.fits")
+            if os.path.exists(ap_):
+                prim = Table.read(ap_).meta.get("PRIMARY")
+            self.group = (prim if prim in with_spec else
+                          (with_spec[0] if with_spec else self.groups[0]))
         # field mode: every roll, IDs of the primary group
         apath = os.path.join(outdir, "field_assoc.fits")
         self.assoc = None
@@ -248,15 +266,22 @@ class Session:
                       f"{A.meta.get('PRIMARY')}; showing {self.group} alone "
                       f"(rerun combine with --group {self.group})")
 
-        def has_spec(p):
-            return os.path.exists(os.path.join(
-                outdir, f"spec1d_{ge.tag(p['grism'], p)}{sfx}.fits"))
         have = [p for g in order for p in allp
                 if p["group"] == g and has_spec(p)]
         if not [p for p in have if p["group"] == self.group]:
-            raise SystemExit(f"no extracted spectra ({bkg_mode}) for group "
-                             f"{self.group} in {outdir}; run the pipeline "
-                             "first")
+            lines_ = []
+            for g in self.groups:
+                ps = [p for p in allp if p["group"] == g]
+                miss = [ge.tag(p["grism"], p) for p in ps if not has_spec(p)]
+                lines_.append(f"  {g}: {len(ps) - len(miss)} of {len(ps)} "
+                              f"grism exposure(s) extracted"
+                              + (f"; missing spec1d_<name>{sfx}.fits for "
+                                 + ", ".join(miss) if miss else ""))
+            raise SystemExit(
+                f"no extracted spectra ({bkg_mode}) for group {self.group} "
+                f"in {outdir}.\nGroups in {datadir}:\n" + "\n".join(lines_)
+                + "\nRun detect … extract for the missing exposures (check "
+                "their output for errors), or choose a group with --group.")
         self.plans = have
         self.expgroup = [p["group"] for p in have]
         self.field_groups = list(dict.fromkeys(self.expgroup))
