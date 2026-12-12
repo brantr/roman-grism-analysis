@@ -864,8 +864,10 @@ def run_combine(args):
     F.meta["GROUPS"] = ",".join(have)
     F.meta["BKGMODE"] = args.bkg
     F.meta["IDBASE"] = cb.FIELD_ID_BASE
-    for g, o in off.items():
-        F.meta[f"DLAM_{g}"] = round(float(o["dlam"]), 2)
+    # wavelength offset of each group (also in field_offsets*.json); one
+    # keyword, as group names are too long for FITS keywords
+    F.meta["DLAM"] = ",".join(f"{g}:{float(o['dlam']):+.2f}"
+                              for g, o in off.items())
     F.meta["NOTE"] = ("one row per line per field source (id: primary ID, "
                       "or n*IDBASE + own ID for a source seen only in the "
                       "n-th group); wavelengths on the primary roll's scale; "
@@ -892,6 +894,8 @@ def run_combine(args):
         stk = cb.stack_spectra([(specs[e]["WAVE"][k], specs[e]["FLAM"][k],
                                  specs[e]["FLAM_ERR"][k]) for e, k in rr],
                                grid=grid)
+        if stk is None:                 # no usable pixel in any exposure
+            continue
         SF[i], SE[i], SN[i] = stk["flam"], stk["err"], stk["n"]
     cols = [fits.Column("ID", "K", array=ids),
             fits.Column("N_EXP", "J", array=nexp),

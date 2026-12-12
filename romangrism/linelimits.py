@@ -168,7 +168,7 @@ def inject_recover(specs, cand, lam_range, fluxes, n_per=3, seed=2,
             A = specs[e]
             wv = np.asarray(A["WAVE"][k], float)
             good = np.isfinite(wv)
-            if not (np.nanmin(wv) < lam < np.nanmax(wv)):
+            if good.sum() < 2 or not (wv[good].min() < lam < wv[good].max()):
                 ok = False
                 break
             r0 = float(np.interp(lam, wv[good], np.arange(len(wv))[good]))
