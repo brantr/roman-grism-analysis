@@ -42,6 +42,7 @@ Example:
 import argparse
 import json
 import os
+import sys
 import time
 
 import numpy as np
@@ -246,65 +247,124 @@ def run_detect(args):
                   f"sources inside the grism detector")
 
 
+# products each per-exposure step needs from the earlier steps
+NEEDS = {
+    "trace": ["sources_{n}.fits"],
+    "calibrate": ["sources_{n}.fits", "trace_{n}.json"],
+    "model": ["sources_{n}.fits", "trace_{n}.json", "calib_{n}.json"],
+    "extract": ["sources_{n}.fits", "trace_{n}.json", "calib_{n}.json",
+                "zeroth_{n}.json", "fmodel_{n}.fits"],
+}
+MADE_BY = {"sources": "detect", "trace": "trace", "calib": "calibrate",
+           "zeroth": "model", "fmodel": "model"}
+
+
+def each_exposure(args, step):
+    """Yield (plan entry, name) for every grism exposure, skipping those
+    whose inputs from earlier steps are missing, and continuing past an
+    exposure that fails (the caller runs its work inside `with guard`).
+    A summary of skipped and failed exposures is printed at the end, and
+    the step exits with status 1 if any."""
+    import traceback
+    from contextlib import contextmanager
+    skipped, failed = [], []
+
+    @contextmanager
+    def guard(name):
+        try:
+            yield
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:                       # noqa: BLE001
+            tb = traceback.format_exc().strip().splitlines()
+            print(f"{name}: FAILED in {step}: {type(e).__name__}: {e}")
+            print("    " + "\n    ".join(tb[-6:]))
+            failed.append((name, f"{type(e).__name__}: {e}"))
+
+    for p in plan(args.datadir, args.ref):
+        name = tag(p["grism"], p)
+        miss = [f.format(n=name) for f in NEEDS.get(step, [])
+                if not os.path.exists(os.path.join(args.outdir,
+                                                   f.format(n=name)))]
+        if miss:
+            by = sorted({MADE_BY[m.split("_")[0]] for m in miss})
+            print(f"{name}: skipped - missing {', '.join(miss)} "
+                  f"(from {', '.join(by)}; rerun that step and check its "
+                  f"output for this exposure)")
+            skipped.append(name)
+            continue
+        yield p, name, guard
+    if skipped or failed:
+        print(f"\n{step}: {len(skipped)} exposure(s) skipped, "
+              f"{len(failed)} failed")
+        for n, e in failed:
+            print(f"  FAILED {n}: {e}")
+        if skipped:
+            print("  skipped (missing inputs): " + ", ".join(skipped))
+        each_exposure.status = 1
+
+
 def run_trace(args):
     from romangrism import trace as tr
     os.makedirs(args.outdir, exist_ok=True)
-    for p in plan(args.datadir, args.ref):
-        name = tag(p["grism"], p)
-        res = tr.fit_from_files(p, os.path.join(args.outdir,
-                                                f"sources_{name}.fits"),
-                                outdir=args.outdir, name=name)
-        with open(os.path.join(args.outdir, f"trace_{name}.json"),
-                  "w") as fh:
-            json.dump(res, fh, indent=1)
-        print(f"{name}: trace model written")
+    for p, name, guard in each_exposure(args, "trace"):
+        with guard(name):
+            res = tr.fit_from_files(p, os.path.join(args.outdir,
+                                                    f"sources_{name}.fits"),
+                                    outdir=args.outdir, name=name)
+            with open(os.path.join(args.outdir, f"trace_{name}.json"),
+                      "w") as fh:
+                json.dump(res, fh, indent=1)
+            print(f"{name}: trace model written")
 
 
 def run_calibrate(args):
     from romangrism import calibrate as cal
-    for p in plan(args.datadir, args.ref):
-        name = tag(p["grism"], p)
-        r = cal.run(p, name, outdir=args.outdir)
-        zs = r["zero_point_scans"]
-        print(f"{name}: {r['n_stars']} stars; "
-              + "; ".join(f"{k}: {v['best_A']:.0f} A" for k, v in zs.items())
-              + f"; throughput ratio {r['median_throughput_ratio_1p2_1p8um']:.3f}")
+    for p, name, guard in each_exposure(args, "calibrate"):
+        with guard(name):
+            r = cal.run(p, name, outdir=args.outdir)
+            zs = r["zero_point_scans"]
+            print(f"{name}: {r['n_stars']} stars; "
+                  + "; ".join(f"{k}: {v['best_A']:.0f} A"
+                              for k, v in zs.items())
+                  + f"; throughput ratio "
+                  f"{r['median_throughput_ratio_1p2_1p8um']:.3f}")
 
 
 def run_model(args):
     from romangrism import forward as fw
     from romangrism import trace as tr
-    for p in plan(args.datadir, args.ref):
-        name = tag(p["grism"], p)
-        zfile = os.path.join(args.outdir, f"zeroth_{name}.json")
-        if args.refit_zeroth or not os.path.exists(zfile):
-            print(f"{name}: first pass (first order only)")
-            fm, data, bkg, resid, mask, refine = fw.run(
-                p, name, outdir=args.outdir, use_zeroth=False)
-            z, ztab = tr.fit_zeroth_order(resid, fm.t,
-                                          fm.counts.sum(1) * fm.scale)
-            z["calib_version"] = CALIB_VERSION
-            with open(zfile, "w") as fh:
-                json.dump(z, fh, indent=1)
-            ztab.write(os.path.join(args.outdir, f"zeroth_{name}.fits"),
-                       overwrite=True)
-            print(f"  zeroth order: n={z['n']} frac={z['frac']:.4f} "
-                  f"dx0={z['dx']['coef'][0]:.1f} dy0={z['dy']['coef'][0]:.1f}"
-                  f" (rms {z['dx']['rms']:.2f}, {z['dy']['rms']:.2f} px)")
-        print(f"{name}: full model")
-        fw.run(p, name, outdir=args.outdir, use_zeroth=True)
+    for p, name, guard in each_exposure(args, "model"):
+        with guard(name):
+            zfile = os.path.join(args.outdir, f"zeroth_{name}.json")
+            if args.refit_zeroth or not os.path.exists(zfile):
+                print(f"{name}: first pass (first order only)")
+                fm, data, bkg, resid, mask, refine = fw.run(
+                    p, name, outdir=args.outdir, use_zeroth=False)
+                z, ztab = tr.fit_zeroth_order(resid, fm.t,
+                                              fm.counts.sum(1) * fm.scale)
+                z["calib_version"] = CALIB_VERSION
+                with open(zfile, "w") as fh:
+                    json.dump(z, fh, indent=1)
+                ztab.write(os.path.join(args.outdir, f"zeroth_{name}.fits"),
+                           overwrite=True)
+                print(f"  zeroth order: n={z['n']} frac={z['frac']:.4f} "
+                      f"dx0={z['dx']['coef'][0]:.1f} dy0={z['dy']['coef'][0]:.1f}"
+                      f" (rms {z['dx']['rms']:.2f}, {z['dy']['rms']:.2f} px)")
+            print(f"{name}: full model")
+            fw.run(p, name, outdir=args.outdir, use_zeroth=True)
 
 
 def run_extract(args):
     from romangrism import extract as ex
-    for p in plan(args.datadir, args.ref):
-        name = tag(p["grism"], p)
-        t0 = time.time()
-        fm, out, idx = ex.run(p, name, outdir=args.outdir,
-                              bkg_mode=args.bkg)
-        ok = np.isfinite(out["COUNTS"]).sum(1) > 100
-        print(f"{name}: extracted {ok.sum()} / {len(idx)} sources "
-              f"({time.time() - t0:.0f}s)")
+    for p, name, guard in each_exposure(args, "extract"):
+        with guard(name):
+            t0 = time.time()
+            fm, out, idx = ex.run(p, name, outdir=args.outdir,
+                                  bkg_mode=args.bkg)
+            ok = np.isfinite(out["COUNTS"]).sum(1) > 100
+            print(f"{name}: extracted {ok.sum()} / {len(idx)} sources "
+                  f"({time.time() - t0:.0f}s)")
 
 
 def run_lines(args):
@@ -952,6 +1012,8 @@ def main():
      "extract": run_extract, "lines": run_lines,
      "limits": run_limits, "combine": run_combine,
      "photoz": run_photoz}[args.step](args)
+    if getattr(each_exposure, "status", 0):
+        sys.exit(1)
 
 
 if __name__ == "__main__":
