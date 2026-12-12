@@ -1072,17 +1072,19 @@ Next/previous follow the sorted order.
 
 ### Tabs
 
-The tab bar under the title switches views. `Ctrl+1` … `Ctrl+6` (⌘ on a
+The tab bar under the title switches views. `Ctrl+1` … `Ctrl+8` (⌘ on a
 Mac) select the tabs in order. Each report tab is built the first time it is opened.
 The inspector's single-key shortcuts (verdicts, line keys, navigation)
-work only on the Inspector tab, so a key pressed on another tab never
-records a verdict.
+work only on the Inspector, Images and Spectra tabs, so a key pressed on
+another tab never records a verdict.
 
 | tab | what it shows | needs |
 |---|---|---|
 | **Inspector** | the source-by-source view described above | the pipeline up to `lines` |
+| **Images** | the inspector's detector coadd and direct image (with the band cutouts), large, for a closer look. They are the same panels, moved into this tab while it is open: zoom, pan, stretch, band switching and clicking work as in the inspector. A bar at the top shows the source, with Prev/Next | the pipeline up to `lines` |
+| **Spectra** | the inspector's Spectra panel (2D and 1D), large, in the same way | the pipeline up to `lines` |
 | **Forward model** | data − background, forward model and residual of a whole grism exposure (detector orientation). See below | `model` |
-| **Rolls** | every grism exposure of every roll angle around the selected source: one row per roll, each panel in its own detector frame with the telescope PA and the dispersion direction on the sky in its title. The selected trace is outlined, overlapping traces are dashed and the zeroth order is circled. Click a trace to select its source; one slider sets the stretch of all panels | `model` (and `combine` for several rolls) |
+| **Rolls** | every grism exposure of every roll angle around the selected source: one row per roll, each panel in its own detector frame with the telescope PA and the dispersion direction on the sky in its title. The selected trace is outlined, overlapping traces are dashed and the zeroth order is circled. Click a trace to select its source. **Lock views** zooms and pans every panel together, keeping the same scale and the same offset from the selected trace in each panel's own frame. The slider at the right stretches all panels at once, with **same levels for all** or **levels per panel**; **Rescale to view** sets the levels from the pixels in view (done automatically for each source) | `model` (and `combine` for several rolls) |
 | **Line limits** | the line-flux sensitivity figure: limits vs wavelength by source size, completeness, recovery vs predicted S/N, noise calibration. The title gives the grism files and exposure times | `limits` |
 | **Calibration** | the `calibrate` figure of the chosen exposure: wavelength zero point from stellar features, measured/official response, one star's fit. A summary line gives the number of stars, band edges, dispersion, trace length, response ratio and gain | `calibrate` |
 | **Photo-z vs grism** | photo-z against grism redshift, the p(z) calibration curve, and p(z) of the ambiguous single-line sources with their line hypotheses | `photoz` |
@@ -1095,7 +1097,23 @@ rectangle, subplot spacing and **save** (PNG, PDF, SVG and so on). The
 figures re-lay themselves out when the window is resized.
 
 **Calibration tab.** Choose the exposure at the top. Use the wheel to
-zoom and drag to pan; double-click to fit the figure.
+zoom and drag to pan; double-click to fit the figure. The summary line also
+gives the units of the L2 data (DN/s, or MJy/sr when the pipeline's flux
+step has been applied). A response ratio outside 0.7–1.3 is shown in red:
+it usually means a units or gain mismatch rather than a real throughput
+difference, and the notes list what to check.
+
+### Hiding panels and window size
+
+Every inspector panel has a **–** button beside its title that hides it.
+**View → Panels** shows or hides each one, and **Show all panels** brings
+them all back; the choice is remembered. The rotated **Grism image** panel
+is hidden by default, since the **Grism exposure** panel carries its
+controls.
+
+The panels shrink as far as the window does: the Source box and the rows
+of controls scroll when there is not room for them, so the window fits a
+laptop screen even maximized.
 
 **Forward model tab:**
 - **Choose the exposure** at the top. The model is built on first use,
@@ -1115,8 +1133,8 @@ zoom and drag to pan; double-click to fit the figure.
 
 ### Linked image panels
 
-The direct image, the same-frame grism panel and the rotated grism panel
-can move together:
+The direct image, the Grism exposure panel and the rotated Grism image
+panel can move together:
 
 - **Link** (or `Ctrl+L`, or **View → Link image panels**) switches the
   linking on and off; the choice is remembered.
@@ -1130,13 +1148,18 @@ Selecting a source always re-centres all panels. The detector overview
 outlines the area shown in the direct image. Zooming is limited to between
 a few pixels and the whole detector.
 
-### Grism image
+### Grism exposure
 
-Choose the exposure and what to show: data − background, data, the forward
+The panel beside the direct image, in the same orientation. Choose the
+exposure and what to show at its top: data − background, data, the forward
 model or the residual. The selected trace is outlined, and its zeroth order
-is circled when it lands on the detector. Traces that overlap it are dashed
-and labelled; the "Overlapping traces" button switches them on and off.
-Drag to pan and use the wheel to zoom.
+is circled when it lands on the detector. Traces that overlap it are dashed;
+the "Overlapping traces" button switches them on and off. Drag to pan and
+use the wheel to zoom.
+
+The optional **Grism image** panel (View → Panels) shows the same exposure
+turned so that the dispersion runs left to right, with the overlapping
+traces labelled by ID.
 
 ### 1D spectrum
 

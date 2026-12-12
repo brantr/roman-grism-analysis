@@ -75,6 +75,9 @@ def line_limits_figure(outdir, group, fig=None):
         x.fill_between(grid / 1e4, lo, hi, color=c, alpha=0.12, lw=0)
         x.plot(grid / 1e4, med, color=c, lw=2,
                label=f"{name} ({m.sum()})")
+    # the shaded bands: what they mean, in the legend
+    x.fill_between([], [], color="0.55", alpha=0.25, lw=0,
+                   label="shaded: 16–84 % of each size class")
     Lc = np.asarray(T["lim5_combined"])[gal] / 1e-17
     x.plot(grid / 1e4, np.nanmedian(Lc, 0), "k--", lw=1.3,
            label="all galaxies, 5σ of the\ncombined spectrum")

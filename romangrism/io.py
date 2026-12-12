@@ -69,6 +69,18 @@ def load(path):
         )
 
 
+def data_units(path):
+    """Units of an L2 file's data: "MJy/sr" when the pipeline's flux step
+    has been applied (newer romancal), else "DN/s"."""
+    with asdf.open(path, lazy_load=True) as af:
+        cs = af.tree["roman"]["meta"].get("cal_step", {}) or {}
+        try:
+            flux = str(cs.get("flux", "")).upper()
+        except AttributeError:
+            flux = ""
+    return "MJy/sr" if flux == "COMPLETE" else "DN/s"
+
+
 def find_cal_files(datadir):
     files = sorted(glob.glob(os.path.join(datadir, "**", "*_cal.asdf"),
                              recursive=True))

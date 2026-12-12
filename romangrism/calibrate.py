@@ -91,6 +91,29 @@ def run(p, name, outdir="outputs", length=None, make_plots=True):
     tmpl = refdata.stellar_templates()
     bands = [b for b in sv.TEMPLATE_BANDS if f"flux_{b}" in t.colnames]
     notes = []
+    # units: the stellar templates are fitted in DN/s. Imaging that the
+    # pipeline has already flux-calibrated (MJy/sr) is converted back with
+    # its conversion factor.
+    import asdf
+    units = {"grism": rio.data_units(p["grism"]["path"])}
+    for el, d in p["direct"].items():
+        units[el] = rio.data_units(d["path"])
+        if units[el] == "MJy/sr" and f"flux_{el}" in t.colnames:
+            with asdf.open(d["path"], lazy_load=True) as af:
+                c = af.tree["roman"]["meta"]["photometry"][
+                    "conversion_megajanskys"]
+            if c:
+                for col in (f"flux_{el}", f"fluxerr_{el}"):
+                    if col in t.colnames:
+                        t[col] = np.asarray(t[col], float) / float(c)
+                notes.append(f"{el} imaging in MJy/sr (flux step applied): "
+                             f"converted to DN/s with {float(c):.4g}")
+            else:
+                notes.append(f"{el} imaging in MJy/sr without a conversion "
+                             "factor: its photometry cannot be compared")
+    if units["grism"] != "DN/s":
+        notes.append(f"grism data in {units['grism']}: the response ratio "
+                     "assumes DN/s and will be off by the conversion")
     if len(bands) >= 2:
         grid = sv.synth_grid(thr, tmpl, bands)
         stars, offsets = star_spectra(t, g.data, bad, models, grid, tmpl,
@@ -103,7 +126,6 @@ def run(p, name, outdir="outputs", length=None, make_plots=True):
                      "throughput ratio adopted")
 
     # 1) consistency of L2 imaging conversions with official areas -> gain
-    import asdf
     convs, pix_sr = {}, None
     for el, d in p["direct"].items():
         if el not in thr.area:
@@ -176,6 +198,17 @@ def run(p, name, outdir="outputs", length=None, make_plots=True):
     for n_ in notes:
         print("  NOTE:", n_)
 
+    rmed = float(np.nanmedian(sens["ratio"][(sens["wave_A"] > 12000)
+                                            & (sens["wave_A"] < 18000)]))
+    if np.isfinite(rmed) and not 0.7 < rmed < 1.3:
+        notes.append(
+            f"measured/official response {rmed:.2f} is far from 1: likely "
+            f"a units or gain mismatch rather than the throughput (data "
+            f"units {units}; gain assumed {thr.gain:.2f} e/DN, implied by "
+            f"the imaging conversions "
+            + (", ".join(f"{k} {v:.2f}" for k, v in gains.items())
+               if gains else "n/a")
+            + "), or a wavelength solution off by many pixels")
     res = dict(
         calib_version=CALIB_VERSION, grism=os.path.basename(
             p["grism"]["path"]),
@@ -199,6 +232,7 @@ def run(p, name, outdir="outputs", length=None, make_plots=True):
                     "from the blue edge; r' = y - ys - LO(xs, ys)",
             sensitivity="official Grism_1stOrder effective area x ratio "
                         "(see sensitivity_*.fits); gain 1.72 e/DN"),
+        data_units=units,
         median_throughput_ratio_1p2_1p8um=float(np.nanmedian(
             sens["ratio"][(sens["wave_A"] > 12000)
                           & (sens["wave_A"] < 18000)])),

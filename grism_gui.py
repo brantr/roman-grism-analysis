@@ -185,7 +185,13 @@ def stylesheet(T, family, sc=1.0):
     QScrollBar:vertical {{ background: {T['panel']}; width: 10px; }}
     QScrollBar::handle:vertical {{ background: {T['border']};
         border-radius: 5px; min-height: 30px; }}
-    QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
+    QScrollBar:horizontal {{ background: {T['panel']}; height: 8px; }}
+    QScrollBar::handle:horizontal {{ background: {T['border']};
+        border-radius: 4px; min-width: 30px; }}
+    QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; width: 0; }}
+    QToolButton#hidebtn {{ color: {T['muted']}; border: none;
+        background: transparent; font-weight: 700; padding: 0 4px; }}
+    QToolButton#hidebtn:hover {{ color: {T['text']}; }}
     QToolTip {{ background: {T['panel2']}; color: {T['text']};
         border: 1px solid {T['border']}; }}
     QMenuBar {{ background: {T['bg']}; color: {T['text']}; }}
@@ -597,22 +603,62 @@ class ResetSlider(QtWidgets.QSlider):
         ev.accept()
 
 
-def card(widget_or_layout, title=None):
-    """Wrap a widget/layout in a rounded panel with an optional caption."""
+def card(widget_or_layout, title=None, on_hide=None):
+    """Wrap a widget/layout in a rounded panel with an optional caption.
+    `on_hide`: if given, a small button beside the caption hides the panel
+    (View > Panels shows it again)."""
     fr = QtWidgets.QFrame()
     fr.setObjectName("card")
+    fr.setMinimumSize(40, 30)
     v = QtWidgets.QVBoxLayout(fr)
     v.setContentsMargins(10, 8, 10, 10)
     v.setSpacing(6)
     if title:
         lab = QtWidgets.QLabel(title.upper())
         lab.setObjectName("section")
-        v.addWidget(lab)
+        lab.setMinimumWidth(10)
+        if on_hide is None:
+            v.addWidget(lab)
+        else:
+            row = QtWidgets.QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.addWidget(lab, 1)
+            btn = QtWidgets.QToolButton()
+            btn.setText("–")
+            btn.setObjectName("hidebtn")
+            btn.setAutoRaise(True)
+            btn.setToolTip("hide this panel (View ▸ Panels shows it again)")
+            btn.clicked.connect(on_hide)
+            row.addWidget(btn)
+            v.addLayout(row)
     if isinstance(widget_or_layout, QtWidgets.QLayout):
         v.addLayout(widget_or_layout)
     else:
         v.addWidget(widget_or_layout)
     return fr
+
+
+def hscroll(layout):
+    """A row of controls that scrolls sideways when its panel is narrower
+    than the controls (so the controls never set a minimum window width)."""
+    inner = QtWidgets.QWidget()
+    inner.setLayout(layout)
+    layout.setContentsMargins(0, 0, 0, 0)
+    sa = QtWidgets.QScrollArea()
+    sa.setWidget(inner)
+    sa.setWidgetResizable(True)
+    sa.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+    sa.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    sa.setHorizontalScrollBarPolicy(
+        QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    sa.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding,
+                     QtWidgets.QSizePolicy.Policy.Fixed)
+    sa.setFixedHeight(inner.sizeHint().height()
+                      + sa.horizontalScrollBar().sizeHint().height() // 2 + 2)
+    sa.setMinimumWidth(40)
+    sa.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget "
+                     "{ background: transparent; }")
+    return sa
 
 
 class Inspector(QtWidgets.QMainWindow):
@@ -720,8 +766,12 @@ class Inspector(QtWidgets.QMainWindow):
             f"{self.S.calver}")
         sub.setObjectName("subtitle")
         sub.setTextFormat(QtCore.Qt.TextFormat.RichText)
-        hdr.addWidget(sub)
-        hdr.addStretch(1)
+        # long with many exposures: clipped, never widening the window
+        sub.setMinimumWidth(10)
+        sub.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
+                          QtWidgets.QSizePolicy.Policy.Preferred)
+        sub.setToolTip(sub.text().replace("&nbsp;", " "))
+        hdr.addWidget(sub, 1)
         self.prog_lab = QtWidgets.QLabel()
         self.prog_lab.setObjectName("subtitle")
         hdr.addWidget(self.prog_lab)
@@ -737,6 +787,16 @@ class Inspector(QtWidgets.QMainWindow):
         self.tabs.setDocumentMode(True)
         self.tabs.addTab(split, "Inspector")
         self._tab_builders = {}
+        # Images / Spectra: the inspector's own panels, moved into a tab of
+        # their own while it is open (same functions, more room)
+        self._popout_tabs = {}
+        for name in ("Images", "Spectra"):
+            holder = QtWidgets.QWidget()
+            QtWidgets.QVBoxLayout(holder).setContentsMargins(0, 6, 0, 0)
+            idx = self.tabs.addTab(holder, name)
+            self._popout_tabs[idx] = (name, holder)
+        self._cur_tab = 0
+        self._popped = []
         for name, fn in (("Forward model", self._tab_forward_model),
                          ("Rolls", self._tab_rolls),
                          ("Line limits", self._tab_line_limits),
@@ -783,8 +843,10 @@ class Inspector(QtWidgets.QMainWindow):
         hh.setToolTip("click a column to sort; click again to reverse")
         self.sort_col, self.sort_desc = None, False
         lw.addWidget(self.table)
-        left = card(lw, "Sources")
-        left.setMinimumWidth(220)
+        left = card(lw, "Sources",
+                    on_hide=lambda: self.set_panel("sources", False))
+        left.setMinimumWidth(120)
+        self.sources_card = left
         split.addWidget(left)
 
         # issue #2: every region is in a splitter, so any panel can be
@@ -800,18 +862,20 @@ class Inspector(QtWidgets.QMainWindow):
 
         self.ov = pg.PlotWidget()
         self.ov.setAspectLocked(True)
-        self.ov.setMinimumSize(160, 160)
+        self.ov.setMinimumSize(60, 60)
         self.ov.hideAxis("left")
         self.ov.hideAxis("bottom")
         self.ov.setMenuEnabled(False)
-        b = 4
+        # full resolution (downsampled for display when zoomed out), so
+        # the Images tab can zoom in on it
         img = self.S.direct
-        n = img.shape[0] // b * b
-        small = img[:n, :n].reshape(n // b, b, n // b, b).mean((1, 3))
-        self.ov_img = pg.ImageItem(np.arcsinh(np.clip(small, 0, None) / 0.05))
-        self.ov_img.setRect(QtCore.QRectF(0, 0, n, n))
+        ny0, nx0 = img.shape
+        self.ov_img = pg.ImageItem(np.arcsinh(np.clip(
+            np.nan_to_num(img), 0, None) / 0.05).astype(np.float32),
+            autoDownsample=True)
+        self.ov_img.setRect(QtCore.QRectF(-0.5, -0.5, nx0, ny0))
         self.ov_img.setColorMap(self._cmap(T["cmap_img"]))
-        self._ov_vals = self.ov_img.image
+        self._ov_vals = self.ov_img.image[::4, ::4]
         self.ov.addItem(self.ov_img)
         self.ov_marks = pg.ScatterPlotItem(size=7)
         self.ov.addItem(self.ov_marks)
@@ -821,7 +885,8 @@ class Inspector(QtWidgets.QMainWindow):
         self.ov.scene().sigMouseClicked.connect(self._ov_click)
         self.ov_card = card(self._with_slider(
             self.ov, "ov", self._slider_from_pct(99.8)),
-            f"Detector · {self.S.refband} coadd")
+            f"Detector · {self.S.refband} coadd",
+            on_hide=lambda: self.set_panel("overview", False))
         self._register_levels("ov", self.ov_img, self._ov_vals, 35)
         self.top_split.addWidget(self.ov_card)
 
@@ -833,7 +898,7 @@ class Inspector(QtWidgets.QMainWindow):
         # data; each selection sets an explicit view (no auto-range)
         self.dc = pg.PlotWidget()
         self.dc.setAspectLocked(True)
-        self.dc.setMinimumSize(160, 160)
+        self.dc.setMinimumSize(60, 60)
         self._style_plot(self.dc.getPlotItem())
         self.dc.setMenuEnabled(False)
         self.dc_img = pg.ImageItem(autoDownsample=True)
@@ -853,8 +918,9 @@ class Inspector(QtWidgets.QMainWindow):
         dbox.setSpacing(3)
         dbox.addWidget(self._with_slider(
             self.dc, "dc", self._slider_from_pct(99.8)), 1)
-        dbox.addLayout(self._build_band_strip())
-        self.dc_cap = card(dbox, f"Direct image · {self.S.refband}")
+        dbox.addWidget(hscroll(self._build_band_strip()))
+        self.dc_cap = card(dbox, f"Direct image · {self.S.refband}",
+                           on_hide=lambda: self.set_panel("direct", False))
         self._dc_title = next((lab for lab in self.dc_cap.findChildren(
             QtWidgets.QLabel) if lab.objectName() == "section"), None)
         self._dc_band = self.S.refband
@@ -876,12 +942,12 @@ class Inspector(QtWidgets.QMainWindow):
         # photometric-redshift p(z) (EAZY, direct images) with the line
         # hypotheses and the current z marked
         self.pzw = pg.PlotWidget()
-        self.pzw.setFixedHeight(int(64 * self.fscale))
+        self.pzw.setFixedHeight(int(104 * self.fscale))
         self.pzw.setMenuEnabled(False)
         self.pzw.setMouseEnabled(x=False, y=False)
         pzp = self.pzw.getPlotItem()
-        self._style_plot(pzp)
-        pzp.hideAxis("left")
+        self._style_plot(pzp, left="p(z)", bottom="redshift z")
+        pzp.getAxis("left").setTicks([[]])      # normalised: no values
         pzp.setXRange(0, 6, padding=0)
         self.pzw.setToolTip("photometric-redshift p(z) from the direct "
                             "images (EAZY); coloured ticks: line "
@@ -938,7 +1004,17 @@ class Inspector(QtWidgets.QMainWindow):
             btn.clicked.connect(fn)
             crow.addWidget(btn)
         info.addLayout(crow)
-        self.info_card = card(info, "Source")
+        inner = QtWidgets.QWidget()
+        inner.setObjectName("cardinner")
+        inner.setLayout(info)
+        info.setContentsMargins(0, 0, 4, 0)
+        sa = QtWidgets.QScrollArea()
+        sa.setWidget(inner)
+        sa.setWidgetResizable(True)
+        sa.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        sa.setMinimumSize(60, 40)
+        self.info_card = card(sa, "Source",
+                              on_hide=lambda: self.set_panel("source", False))
         self.top_split.addWidget(self.info_card)
         self.top_split.setStretchFactor(3, 1)
 
@@ -947,7 +1023,7 @@ class Inspector(QtWidgets.QMainWindow):
         self._build_2d_area()
         self.p1_widget = pg.PlotWidget()
         self.p1_widget.setBackground(T["panel"])
-        self.p1_widget.setMinimumHeight(120)
+        self.p1_widget.setMinimumHeight(60)
         self.p1 = self.p1_widget.getPlotItem()
         self._style_plot(self.p1)
         self.p1.getAxis("left").setWidth(int(self.AXW * self.fscale))
@@ -967,9 +1043,10 @@ class Inspector(QtWidgets.QMainWindow):
         self._labels = []
         spec_box = QtWidgets.QVBoxLayout()
         spec_box.setSpacing(4)
-        spec_box.addLayout(self._p2d_controls)
+        spec_box.addWidget(hscroll(self._p2d_controls))
         spec_box.addWidget(self.spec_split, 1)
-        self.spec_card = card(spec_box, "Spectra")
+        self.spec_card = card(spec_box, "Spectra",
+                              on_hide=lambda: self.set_panel("spectra", False))
         self._build_grism_panel()
         self.vsplit.addWidget(self.gr_card)
         self.vsplit.addWidget(self.spec_card)
@@ -980,6 +1057,24 @@ class Inspector(QtWidgets.QMainWindow):
         for sp in self._splitters.values():
             sp.setChildrenCollapsible(False)
             sp.setHandleWidth(7)
+        # panels that can be hidden (View > Panels, or the – on each panel)
+        self._panels = {
+            "sources": (self.sources_card, "Sources list"),
+            "overview": (self.ov_card, "Detector coadd"),
+            "direct": (self.dc_cap, "Direct image"),
+            "grism_exposure": (self.gd_card, "Grism exposure"),
+            "source": (self.info_card, "Source"),
+            "grism_image": (self.gr_card, "Grism image (dispersion "
+                                          "horizontal)"),
+            "spectra": (self.spec_card, "Spectra"),
+        }
+        saved = self.settings.value("panels/hidden")
+        # default: the rotated grism image hidden (the Grism exposure panel
+        # carries its controls); shown again from View > Panels
+        self._hidden = (set(str(saved).split(",")) - {""} if saved is not None
+                        else {"grism_image"})
+        for key in self._panels:
+            self._apply_panel(key)
 
         self.status = QtWidgets.QStatusBar()
         self.setStatusBar(self.status)
@@ -999,11 +1094,12 @@ class Inspector(QtWidgets.QMainWindow):
             sc[k] = (lambda k=k: self._line_key(k))
         for key, fn in sc.items():
             s = QtGui.QShortcut(QtGui.QKeySequence(key), self)
-            # inspector keys act only on the inspector tab (so that typing
-            # "g" on another tab never records a verdict)
+            # inspector keys act only on the inspector tab and the tabs
+            # showing its panels (typing "g" elsewhere records nothing)
             s.activated.connect(lambda fn=fn: fn() if
-                                self.tabs.currentIndex() == 0 else None)
-        for i in range(6):
+                                self.tabs.currentIndex() in
+                                (0, *self._popout_tabs) else None)
+        for i in range(min(self.tabs.count(), 9)):
             s = QtGui.QShortcut(QtGui.QKeySequence(f"Ctrl+{i + 1}"), self)
             s.activated.connect(lambda i=i: self.tabs.setCurrentIndex(i))
 
@@ -1015,31 +1111,16 @@ class Inspector(QtWidgets.QMainWindow):
         horizontally (x axis = detector y, y axis = detector x)."""
         T = self.T
         box = QtWidgets.QVBoxLayout()
-        ctl = QtWidgets.QHBoxLayout()
-        self.gr_exp = QtWidgets.QComboBox()
-        self.gr_exp.addItems([f"exposure {e + 1}  ({n})"
-                              for e, n in enumerate(self.S.names)])
-        self.gr_exp.currentIndexChanged.connect(lambda _: (self._draw_grism(
-            reload=True), self._range_moved("dc")))
-        ctl.addWidget(self.gr_exp)
-        self.gr_type = QtWidgets.QComboBox()
-        self.gr_type.addItems(self.GR_TYPES)
-        self.gr_type.currentIndexChanged.connect(lambda _: self._draw_grism(
-            reload=True))
-        ctl.addWidget(self.gr_type)
-        self.gr_nb_btn = QtWidgets.QPushButton("Overlapping traces")
-        self.gr_nb_btn.setCheckable(True)
-        self.gr_nb_btn.setChecked(True)
-        self.gr_nb_btn.toggled.connect(lambda _: self._draw_grism())
-        ctl.addWidget(self.gr_nb_btn)
-        hint = QtWidgets.QLabel("click a trace to select its source · "
-                                "drag to pan · wheel to zoom")
+        hint = QtWidgets.QLabel("the exposure shown in the Grism exposure "
+                                "panel, turned so that the dispersion runs "
+                                "left to right · click a trace to select its "
+                                "source · drag to pan · wheel to zoom")
         hint.setObjectName("subtitle")
-        ctl.addWidget(hint, 1)
-        box.addLayout(ctl)
+        hint.setMinimumWidth(10)
+        box.addWidget(hint)
         self.gr = pg.PlotWidget()
         self.gr.setBackground(T["panel"])
-        self.gr.setMinimumHeight(80)
+        self.gr.setMinimumHeight(50)
         self._style_plot(self.gr.getPlotItem(), left="detector x",
                          bottom="detector y (dispersion →)")
         self.gr.setMenuEnabled(False)
@@ -1068,7 +1149,9 @@ class Inspector(QtWidgets.QMainWindow):
         self._gr_loaded = None
         box.addWidget(self._with_slider(self.gr, "gr",
                                         self._slider_from_pct(99.5)), 1)
-        self.gr_card = card(box, "Grism image")
+        self.gr_card = card(box, "Grism image · dispersion horizontal",
+                            on_hide=lambda: self.set_panel("grism_image",
+                                                           False))
 
     def _trace_geometry(self, e):
         """Per-source trace boxes in exposure e's grism frame:
@@ -1281,9 +1364,14 @@ class Inspector(QtWidgets.QMainWindow):
 
     # ------------------------------------------------------- report tabs
     def _tab_changed(self, idx):
+        self._restore_popped()
+        if idx in self._popout_tabs:
+            self._pop_out(idx)
+        self._cur_tab = idx
         b = self._tab_builders.pop(idx, None)
         if b is None:
-            if idx == 1 and hasattr(self, "fm_view"):
+            if (self.tabs.tabText(idx) == "Forward model"
+                    and hasattr(self, "fm_view")):
                 self._fm_draw()
             return
         fn, holder = b
@@ -1311,9 +1399,11 @@ class Inspector(QtWidgets.QMainWindow):
         from matplotlib.backends.backend_qtagg import (FigureCanvasQTAgg,
                                                        NavigationToolbar2QT)
         from matplotlib.figure import Figure
-        # screen resolution: the canvas sets the figure size from its pixel
-        # size, so fonts keep their point sizes (matplotlibrc may say 200)
-        dpi = QtWidgets.QApplication.primaryScreen().logicalDotsPerInch()
+        # the canvas sets the figure size from its pixel size, so text
+        # keeps its point size at this dpi: 100 (not the screen's logical
+        # dpi, 72 on macOS, which made the text tiny), times the Format font
+        # scale
+        dpi = 100.0 * self.fscale
         fig = Figure(figsize=(13, 9), dpi=dpi)
         make(fig)
         canvas = FigureCanvasQTAgg(fig)
@@ -1440,13 +1530,23 @@ class Inspector(QtWidgets.QMainWindow):
                     (c.get("implied_gain_e_per_DN"), "gain",
                      "{:.2f} e/DN")):
                 if isinstance(v, (int, float)):
-                    parts.append(f"{lab} <b>{fmt.format(v)}</b>")
+                    off = (lab == "response / official"
+                           and not 0.7 < v < 1.3)
+                    parts.append(
+                        f"{lab} <b>{fmt.format(v)}</b>" if not off else
+                        f"<span style='color:{self.T['bad']}'>{lab} <b>"
+                        f"{fmt.format(v)}</b> (far from 1: see notes)"
+                        "</span>")
                 elif isinstance(v, dict) and v:
                     vals = [x for x in v.values()
                             if isinstance(x, (int, float))]
                     if vals:
                         parts.append(f"{lab} <b>{fmt.format(np.median(vals))}"
                                      f"</b>")
+            du = c.get("data_units")
+            if isinstance(du, dict):
+                parts.append("units " + ", ".join(f"{k} {v}"
+                                                  for k, v in du.items()))
             notes = c.get("notes")
             if notes:
                 parts.append("notes: " + (notes if isinstance(notes, str)
@@ -1912,6 +2012,34 @@ class Inspector(QtWidgets.QMainWindow):
         b = QtWidgets.QPushButton("Re-centre")
         b.clicked.connect(lambda: self._rolls_draw(home=True))
         top.addWidget(b)
+        self.roll_lock = QtWidgets.QPushButton("Lock views")
+        self.roll_lock.setCheckable(True)
+        self.roll_lock.setChecked(str(self.settings.value(
+            "rolls/lock", "true")).lower() == "true")
+        self.roll_lock.setToolTip(
+            "zoom and pan all panels together: each keeps the same scale "
+            "and the same offset from the selected source's trace, in its "
+            "own detector frame")
+        self.roll_lock.toggled.connect(lambda on: self.settings.setValue(
+            "rolls/lock", "true" if on else "false"))
+        top.addWidget(self.roll_lock)
+        self.roll_levels = QtWidgets.QComboBox()
+        self.roll_levels.addItems(["same levels for all", "levels per panel"])
+        self.roll_levels.setCurrentIndex(int(str(self.settings.value(
+            "rolls/levels", "0")) == "1"))
+        self.roll_levels.setToolTip(
+            "the slider at the right stretches every panel at once; "
+            "'same levels' gives all panels identical display levels, "
+            "'per panel' scales each to its own pixels")
+        self.roll_levels.currentIndexChanged.connect(lambda i: (
+            self.settings.setValue("rolls/levels", str(i)),
+            self._apply_stretch("rolls")))
+        top.addWidget(self.roll_levels)
+        b = QtWidgets.QPushButton("Rescale to view")
+        b.setToolTip("set the display levels from the pixels now in view "
+                     "(done automatically for each source)")
+        b.clicked.connect(self._rolls_rescale)
+        top.addWidget(b)
         self.roll_info = QtWidgets.QLabel()
         self.roll_info.setObjectName("subtitle")
         top.addWidget(self.roll_info, 1)
@@ -1948,8 +2076,11 @@ class Inspector(QtWidgets.QMainWindow):
                 pw.scene().sigMouseClicked.connect(
                     lambda ev, pw=pw, e=e: self._roll_click(ev, pw, e))
                 grid.addWidget(pw, gi, j)
-                self.roll_views.append(dict(e=e, pw=pw, im=im, nb=nb, sel=sel,
-                                            zero=zero, loaded=None))
+                view = dict(e=e, pw=pw, im=im, nb=nb, sel=sel, zero=zero,
+                            loaded=None, anchor=None)
+                pw.getPlotItem().vb.sigRangeChanged.connect(
+                    lambda *_, v=view: self._roll_range_moved(v))
+                self.roll_views.append(view)
         holder = QtWidgets.QWidget()
         holder.setLayout(grid)
         row = QtWidgets.QHBoxLayout()
@@ -1967,8 +2098,47 @@ class Inspector(QtWidgets.QMainWindow):
         self.roll_kind.currentIndexChanged.connect(
             lambda _: self._rolls_draw(reload=True))
         self._roll_geom = {}
+        self._roll_sync = False
         self._rolls_draw(home=True)
         return card(box)
+
+    def _roll_range_moved(self, v):
+        """Locked: move every other roll panel to the same scale and the
+        same offset from its own selected trace."""
+        if (self._roll_sync or not self.roll_lock.isChecked()
+                or v["anchor"] is None):
+            return
+        (x0, x1), (y0, y1) = v["pw"].getPlotItem().vb.viewRange()
+        ax, ay = v["anchor"]
+        dx, dy = 0.5 * (x0 + x1) - ax, 0.5 * (y0 + y1) - ay
+        hx, hy = 0.5 * (x1 - x0), 0.5 * (y1 - y0)
+        self._roll_sync = True
+        try:
+            for u in self.roll_views:
+                if u is v or u["anchor"] is None:
+                    continue
+                bx, by = u["anchor"]
+                u["pw"].setRange(xRange=(bx + dx - hx, bx + dx + hx),
+                                 yRange=(by + dy - hy, by + dy + hy),
+                                 padding=0)
+        finally:
+            self._roll_sync = False
+
+    def _rolls_rescale(self):
+        """Display levels from the pixels now in view of each panel."""
+        for v in getattr(self, "roll_views", []):
+            img = v.get("img")
+            if img is None:
+                continue
+            (x0, x1), (y0, y1) = v["pw"].getPlotItem().vb.viewRange()
+            ny, nx = img.shape
+            xa, xb = int(np.clip(x0, 0, nx)), int(np.clip(x1 + 1, 0, nx))
+            ya, yb = int(np.clip(y0, 0, ny)), int(np.clip(y1 + 1, 0, ny))
+            cut = img[ya:yb, xa:xb]
+            cut = cut[np.isfinite(cut)]
+            v["vals"] = (cut[:: max(1, cut.size // 100000)] if cut.size > 50
+                         else v["vals_all"])
+        self._apply_stretch("rolls")
 
     def _rolls_draw(self, reload=False, home=True):
         if not hasattr(self, "roll_views") or not hasattr(self, "k"):
@@ -1992,7 +2162,8 @@ class Inspector(QtWidgets.QMainWindow):
                                  autoLevels=False)
                 v["im"].setRect(QtCore.QRectF(-0.5, -0.5, nx, ny))
                 v["loaded"] = kind
-                v["vals"] = img[np.isfinite(img)][::131]
+                v["img"] = img
+                v["vals_all"] = v["vals"] = img[np.isfinite(img)][::131]
                 self._roll_geom[e] = self._trace_geometry(e)
             vals.append(v["vals"])
             G = self._roll_geom[e]
@@ -2001,6 +2172,7 @@ class Inspector(QtWidgets.QMainWindow):
                 for it in ("sel", "nb"):
                     v[it].setData([], [])
                 v["zero"].setData([], [])
+                v["anchor"] = None
                 continue
             seen += 1
             xa = G["xc"][k] + G["tilt"][k] * (G["y0"][k] - G["ys"][k])
@@ -2027,14 +2199,22 @@ class Inspector(QtWidgets.QMainWindow):
                 yy += [G["y0"][i], G["y1"][i], G["y1"][i], G["y0"][i],
                        G["y0"][i], np.nan]
             v["nb"].setData(xx, yy, connect="finite")
+            v["anchor"] = (xc0, 0.5 * (G["y0"][k] + G["y1"][k]))
             if home:
                 pad = 0.08 * (G["y1"][k] - G["y0"][k])
-                v["pw"].setRange(xRange=(xc0 - 90, xc0 + 90),
-                                 yRange=(G["y0"][k] - pad, G["y1"][k] + pad),
-                                 padding=0)
+                self._roll_sync = True
+                try:
+                    v["pw"].setRange(xRange=(xc0 - 90, xc0 + 90),
+                                     yRange=(G["y0"][k] - pad,
+                                             G["y1"][k] + pad), padding=0)
+                finally:
+                    self._roll_sync = False
         v_all = np.concatenate(vals) if vals else np.array([0.0, 1.0])
         self._level_src["rolls"] = (None, v_all, 1, None)
-        self._apply_stretch("rolls")
+        if home:
+            self._rolls_rescale()       # levels from the traces in view
+        else:
+            self._apply_stretch("rolls")
         self.roll_info.setText(
             f"ID {sid}: on {seen} of {len(self.roll_views)} exposure(s) in "
             f"{nrolls} roll(s)" + ("" if nrolls > 1 else
@@ -2080,7 +2260,32 @@ class Inspector(QtWidgets.QMainWindow):
         T = self.T
         box = QtWidgets.QVBoxLayout()
         box.setSpacing(4)
+        # which exposure and image, and the trace outlines (they drive the
+        # rotated Grism image panel too)
+        ctl1 = QtWidgets.QHBoxLayout()
+        self.gr_exp = QtWidgets.QComboBox()
+        self.gr_exp.addItems([f"exposure {e + 1}  ({n})"
+                              for e, n in enumerate(self.S.names)])
+        self.gr_exp.setToolTip("grism exposure shown here and in the Grism "
+                               "image panel")
+        self.gr_exp.currentIndexChanged.connect(lambda _: (self._draw_grism(
+            reload=True), self._range_moved("dc")))
+        ctl1.addWidget(self.gr_exp)
+        self.gr_type = QtWidgets.QComboBox()
+        self.gr_type.addItems(self.GR_TYPES)
+        self.gr_type.currentIndexChanged.connect(lambda _: self._draw_grism(
+            reload=True))
+        ctl1.addWidget(self.gr_type)
+        ctl1.addStretch(1)
+        box.addWidget(hscroll(ctl1))
         ctl = QtWidgets.QHBoxLayout()
+        self.gr_nb_btn = QtWidgets.QPushButton("Overlapping traces")
+        self.gr_nb_btn.setCheckable(True)
+        self.gr_nb_btn.setChecked(True)
+        self.gr_nb_btn.setToolTip("outline the traces that overlap the "
+                                  "selected source's (dashed)")
+        self.gr_nb_btn.toggled.connect(lambda _: self._draw_grism())
+        ctl.addWidget(self.gr_nb_btn)
         self.link_btn = QtWidgets.QPushButton("Link")
         self.link_btn.setCheckable(True)
         self.link_btn.setChecked(str(self.settings.value(
@@ -2095,9 +2300,9 @@ class Inspector(QtWidgets.QMainWindow):
         rb.clicked.connect(self.reset_image_views)
         ctl.addWidget(rb)
         ctl.addStretch(1)
-        box.addLayout(ctl)
+        box.addWidget(hscroll(ctl))
         self.gd = pg.PlotWidget()
-        self.gd.setMinimumSize(120, 160)
+        self.gd.setMinimumSize(60, 60)
         self._style_plot(self.gd.getPlotItem())
         self.gd.setMenuEnabled(False)
         self.gd_img = pg.ImageItem(autoDownsample=True)
@@ -2117,7 +2322,9 @@ class Inspector(QtWidgets.QMainWindow):
         self.gd.scene().sigMouseClicked.connect(self._gd_click)
         box.addWidget(self._with_slider(self.gd, "gd",
                                         self._slider_from_pct(99.5)), 1)
-        self.gd_card = card(box, "Grism · same frame")
+        self.gd_card = card(box, "Grism exposure",
+                            on_hide=lambda: self.set_panel("grism_exposure",
+                                                           False))
         self._gd_title = next((lab for lab in self.gd_card.findChildren(
             QtWidgets.QLabel) if lab.objectName() == "section"), None)
         self._syncing = False
@@ -2128,8 +2335,9 @@ class Inspector(QtWidgets.QMainWindow):
 
     def gd_card_title(self, e):
         if self._gd_title is not None:
-            self._gd_title.setText(f"Grism · exposure {e + 1} · same "
-                                   f"frame".upper())
+            self._gd_title.setText(
+                f"Grism exposure {e + 1} · {self.gr_type.currentText()}"
+                .upper())
 
     def set_linked(self, on):
         self.settings.setValue("link_views", "true" if on else "false")
@@ -2310,9 +2518,21 @@ class Inspector(QtWidgets.QMainWindow):
         if src is None:
             return
         item, v, lo_pct, abs_lo = src
+        pct = self._pct_from_slider(self.sliders[key].value())
+        if key == "rolls":
+            views = [u for u in self.roll_views if u.get("vals") is not None
+                     and u["vals"].size]
+            if not views:
+                return
+            if self.roll_levels.currentIndex() == 1:     # per panel
+                for u in views:
+                    lo_, hi_ = np.percentile(u["vals"], [lo_pct, pct])
+                    u["im"].setLevels([lo_, max(hi_, lo_ + 1e-6)])
+                return
+            v = np.concatenate([u["vals"] for u in views])
         if v.size == 0:
             return
-        hi = np.percentile(v, self._pct_from_slider(self.sliders[key].value()))
+        hi = np.percentile(v, pct)
         lo = abs_lo if abs_lo is not None else np.percentile(v, lo_pct)
         items = ([im for _, im, *_ in self.fm_view] if key == "fm"
                  else [v["im"] for v in self.roll_views] if key == "rolls"
@@ -2368,6 +2588,7 @@ class Inspector(QtWidgets.QMainWindow):
         geo = st.value("geometry")
         if geometry and geo is not None:
             self.restoreGeometry(geo)
+        self._fit_to_screen()
         ok = True
         for name, sp in self._splitters.items():
             v = st.value(f"splitter/v3/{name}/{len(self.p2d)}")
@@ -2376,6 +2597,23 @@ class Inspector(QtWidgets.QMainWindow):
         if not ok:
             # apply once the window has its real size
             QtCore.QTimer.singleShot(0, self.default_layout)
+
+    def _fit_to_screen(self):
+        """Keep the window inside the screen's available area (a size saved
+        on a larger display, or the default, may not fit)."""
+        scr = self.screen() or QtWidgets.QApplication.primaryScreen()
+        if scr is None or self.isMaximized() or self.isFullScreen():
+            return
+        a = scr.availableGeometry()
+        w, h = min(self.width(), a.width()), min(self.height(),
+                                                   a.height() - 30)
+        if (w, h) != (self.width(), self.height()):
+            self.resize(w, h)
+        g = self.frameGeometry()
+        x = min(max(g.x(), a.x()), a.right() - g.width() + 1)
+        y = min(max(g.y(), a.y()), a.bottom() - g.height() + 1)
+        if (x, y) != (g.x(), g.y()):
+            self.move(x, y)
 
     def save_layout(self):
         st = self.settings
@@ -2416,6 +2654,21 @@ class Inspector(QtWidgets.QMainWindow):
         act.setShortcut(QtGui.QKeySequence("V"))
         act.triggered.connect(self.reset_image_views)
         view.addAction(act)
+        view.addSeparator()
+        pm = view.addMenu("Panels")
+        self._panel_acts = {}
+        for key, (_, label) in self._panels.items():
+            a = QtGui.QAction(label, self)
+            a.setCheckable(True)
+            a.setChecked(key not in self._hidden)
+            a.toggled.connect(lambda on, key=key: self.set_panel(key, on))
+            pm.addAction(a)
+            self._panel_acts[key] = a
+        pm.addSeparator()
+        a = QtGui.QAction("Show all panels", self)
+        a.triggered.connect(lambda: [self.set_panel(k, True)
+                                     for k in self._panels])
+        pm.addAction(a)
         fmt = mb.addMenu("&Format")
         for text, keys, fn in (
                 ("Larger font", ["Ctrl+=", "Ctrl++"],
@@ -2795,7 +3048,106 @@ class Inspector(QtWidgets.QMainWindow):
         if self._yrange_base is not None:
             self._apply_y_stretch()
 
+    # ------------------------------------------------ hiding panels
+    def set_panel(self, key, on):
+        """Show or hide one of the inspector's panels (remembered)."""
+        (self._hidden.discard if on else self._hidden.add)(key)
+        self.settings.setValue("panels/hidden", ",".join(sorted(
+            self._hidden)))
+        self._apply_panel(key)
+        act = getattr(self, "_panel_acts", {}).get(key)
+        if act is not None and act.isChecked() != bool(on):
+            act.blockSignals(True)
+            act.setChecked(bool(on))
+            act.blockSignals(False)
+
+    def _apply_panel(self, key):
+        w = self._panels[key][0]
+        if w in [x[0] for x in self._popped]:
+            return                   # shown in a tab of its own just now
+        w.setVisible(key not in self._hidden)
+        # a row with every panel hidden takes no room
+        self.top_split.setVisible(any(
+            k not in self._hidden
+            for k in ("overview", "direct", "grism_exposure", "source")))
+
+    # ------------------------------------------- Images / Spectra tabs
+    POPOUT = {"Images": ("overview", "direct"), "Spectra": ("spectra",)}
+
+    def _popout_header(self, name):
+        """Source and navigation bar of the Images / Spectra tabs."""
+        row = QtWidgets.QHBoxLayout()
+        lab = QtWidgets.QLabel()
+        lab.setObjectName("subtitle")
+        lab.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        row.addWidget(lab, 1)
+        for text, fn in (("‹ Prev", self.prev), ("Next ›", self.next)):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        self._popout_labels = getattr(self, "_popout_labels", []) + [lab]
+        return row
+
+    def _update_popout_labels(self):
+        if not hasattr(self, "k"):
+            return
+        sid = int(self.S.ids[self.k])
+        zi = self.S.zinfo.get(sid)
+        txt = (f"<b>ID {sid}</b> &nbsp;·&nbsp; {self.cur + 1} of "
+               f"{len(self.order)} &nbsp;·&nbsp; z = {self.z:.4f}"
+               + (f" &nbsp;·&nbsp; {pretty(zi['line'])}" if zi else "")
+               + " &nbsp;·&nbsp; ←/→ next source, g/m/b verdict")
+        for lab in getattr(self, "_popout_labels", []):
+            lab.setText(txt)
+
+    def _pop_out(self, idx):
+        """Move the panels of the Images or Spectra tab into it."""
+        name, holder = self._popout_tabs[idx]
+        lay = holder.layout()
+        if lay.count() == 0:
+            lay.addLayout(self._popout_header(name))
+            sp = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+            sp.setChildrenCollapsible(False)
+            sp.setHandleWidth(7)
+            lay.addWidget(sp, 1)
+            holder._split = sp
+        sp = holder._split
+        states = {}
+        # where each panel sits, recorded before any is moved
+        for key in self.POPOUT[name]:
+            w = self._panels[key][0]
+            home = w.parentWidget()
+            if not isinstance(home, QtWidgets.QSplitter):
+                continue
+            if home not in states:
+                states[home] = home.saveState()
+            self._popped.append((w, home, home.indexOf(w), states[home]))
+        for w, *_ in self._popped:
+            sp.addWidget(w)
+            w.setVisible(True)
+        if name == "Images" and len(self._popped) == 2:
+            W = max(sp.width(), 900)
+            sp.setSizes([int(0.42 * W), int(0.58 * W)])
+        self._update_popout_labels()
+        QtCore.QTimer.singleShot(0, self.reset_image_views)
+
+    def _restore_popped(self):
+        """Put the panels of the Images / Spectra tab back in the
+        inspector, where they were."""
+        if not self._popped:
+            return
+        for w, home, i, _ in sorted(self._popped, key=lambda x: x[2]):
+            home.insertWidget(i, w)
+        for home in {x[1] for x in self._popped}:
+            home.restoreState(next(x[3] for x in self._popped
+                                   if x[1] is home))
+        keys = {id(v[0]): k for k, v in self._panels.items()}
+        popped, self._popped = self._popped, []
+        for w, *_ in popped:
+            self._apply_panel(keys[id(w)])
+
     def _draw_all(self):
+        self._update_popout_labels()
         self._draw_info()
         self._draw_direct()
         self._draw_band_strip()

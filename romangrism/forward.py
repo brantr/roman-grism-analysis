@@ -30,15 +30,22 @@ RPAD = 20           # rows before the blue edge included in the kernel
 
 # ------------------------------------------------------------ photometry
 def band_conversions(paths):
-    """Jy per DN/s for each band, from the L2 photometry metadata."""
+    """Jy per data unit (per DN/s, or per MJy/sr when the L2 data have
+    been flux-calibrated by the pipeline) for each band, from the L2
+    photometry metadata."""
+    from . import io as rio_
     out = {}
     for el, path in paths.items():
         with asdf.open(path, lazy_load=True) as af:
             ph = af.tree["roman"]["meta"]["photometry"]
             c = ph["conversion_megajanskys"]
-            if c is None:
-                continue
-            out[el] = float(c) * float(ph["pixel_area"]) * 1e6
+            pa = ph["pixel_area"]
+        if pa is None:
+            continue
+        if rio_.data_units(path) == "MJy/sr":
+            out[el] = float(pa) * 1e6
+        elif c is not None:
+            out[el] = float(c) * float(pa) * 1e6
     return out
 
 
