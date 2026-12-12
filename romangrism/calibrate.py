@@ -77,6 +77,12 @@ def run(p, name, outdir="outputs", length=None, make_plots=True):
     if length is None:
         # field-centre value of the fitted trace-length model
         length = float(models["length"]["coef"][0])
+    if not (np.isfinite(length) and 400 < length < 1500):
+        raise ValueError(
+            f"trace length {length:.1f} px is not usable: the trace step "
+            f"found too few stars in this exposure "
+            f"({tres.get('n_used', '?')} geometry star(s)) and had no other "
+            f"exposure of the detector to borrow a model from")
     t = Table.read(os.path.join(outdir, f"sources_{name}.fits"))
     g = rio.load(p["grism"]["path"])
     bad = g.bad | ~np.isfinite(g.data)
@@ -124,10 +130,13 @@ def run(p, name, outdir="outputs", length=None, make_plots=True):
         if len(sub) < 5:
             continue
         c = sv.zero_point_scan(sub, thr, Lg, disp_mean, length=length)
-        ok = Lg[(c - c.min()) < 1.0]
-        d = dict(n=len(sub), best_A=float(Lg[np.argmin(c)]),
+        if not np.isfinite(c).any():
+            notes.append(f"zero-point scan ({lab}) gave no finite chi2")
+            continue
+        ok = Lg[(c - np.nanmin(c)) < 1.0]
+        d = dict(n=len(sub), best_A=float(Lg[np.nanargmin(c)]),
                  lo_1sig_A=float(ok.min()), hi_1sig_A=float(ok.max()),
-                 at_grid_edge=bool(np.argmin(c) in (0, len(Lg) - 1)),
+                 at_grid_edge=bool(np.nanargmin(c) in (0, len(Lg) - 1)),
                  chi2=c.tolist())
         # jackknife: robust against single bad stars (with ~10-20 stars one
         # contaminated or mis-fitted star can move the minimum)

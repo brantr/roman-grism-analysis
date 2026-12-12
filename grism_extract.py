@@ -304,10 +304,29 @@ def each_exposure(args, step):
         each_exposure.status = 1
 
 
+def each_exposure_guard(name, step):
+    """Report a failure of one exposure outside each_exposure's loop."""
+    import traceback
+    from contextlib import contextmanager
+
+    @contextmanager
+    def g():
+        try:
+            yield
+        except Exception as e:                       # noqa: BLE001
+            tb = traceback.format_exc().strip().splitlines()
+            print(f"{name}: FAILED in {step}: {type(e).__name__}: {e}")
+            print("    " + "\n    ".join(tb[-6:]))
+            each_exposure.status = 1
+    return g()
+
+
 def run_trace(args):
     from romangrism import trace as tr
     os.makedirs(args.outdir, exist_ok=True)
+    done, poor = {}, []
     for p, name, guard in each_exposure(args, "trace"):
+        poor.append((p, name))          # until it succeeds with enough stars
         with guard(name):
             res = tr.fit_from_files(p, os.path.join(args.outdir,
                                                     f"sources_{name}.fits"),
@@ -316,6 +335,32 @@ def run_trace(args):
                       "w") as fh:
                 json.dump(res, fh, indent=1)
             print(f"{name}: trace model written")
+            if res["n_used"] >= tr.MIN_GEO:
+                done.setdefault(p["detector"], []).append((name, res))
+                poor.pop()
+    # exposures with too few stars: the trace geometry depends on the
+    # position on the detector, not on the pointing or roll, so use the
+    # median model of this detector's well-measured exposures
+    for p, name in poor:
+        good = done.get(p["detector"], [])
+        if not good:
+            print(f"{name}: too few stars for the trace geometry and no "
+                  f"other {p['detector']} exposure with enough; its trace "
+                  "model is unreliable")
+            continue
+        prior = tr.median_models([r for _, r in good])
+        src = f"{len(good)} {p['detector']} exposure(s)"
+        print(f"{name}: refitting with the median trace model of {src}")
+        with each_exposure_guard(name, "trace"):
+            res = tr.fit_from_files(p, os.path.join(args.outdir,
+                                                    f"sources_{name}.fits"),
+                                    outdir=args.outdir, name=name,
+                                    prior=prior, prior_from=src)
+            res["prior_exposures"] = [n for n, _ in good]
+            with open(os.path.join(args.outdir, f"trace_{name}.json"),
+                      "w") as fh:
+                json.dump(res, fh, indent=1)
+            print(f"{name}: trace model written (prior)")
 
 
 def run_calibrate(args):

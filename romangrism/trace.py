@@ -358,9 +358,65 @@ def colour_wavelength(prof_rows, profs, f106, f158, rows_fit,
 SCATTER_EXCLUDE = [(2850, 3600, 3300, 4088)]
 
 
+# fewest geometry stars for an exposure's own trace model (the dx model has
+# 6 terms); with fewer, a prior model from other exposures of the detector
+# is used, shifted to the stars that were measured
+MIN_GEO = 6
+GEO_KEYS = ("dx", "tilt", "lo", "hi", "length")
+
+
+def adapt_prior(prior, G):
+    """Prior trace models (same detector, other exposures) with their
+    constant terms shifted by the median residual of this exposure's
+    geometry stars G (if any; with fewer than three only dx is shifted).
+    Returns (models, number of stars used)."""
+    import copy
+    models = copy.deepcopy(prior)
+    n = len(G)
+    for key in GEO_KEYS:
+        if key not in models:
+            continue
+        # one or two stars locate the trace well (dx) but its ends poorly:
+        # shift the edges and length only with three or more
+        if n >= 3 or (n and key == "dx"):
+            r = (np.asarray(G[key], float)
+                 - eval_poly(models[key], G["x"], G["y"]))
+            r = r[np.isfinite(r)]
+            if len(r):
+                models[key]["coef"][0] = float(models[key]["coef"][0]
+                                               + np.median(r))
+        models[key]["n"] = int(n)
+        models[key]["prior"] = True
+    return models, n
+
+
+def median_models(results):
+    """Median coefficients of several exposures' trace models (same
+    polynomial orders), as a prior for exposures with too few stars."""
+    out = {}
+    for key in GEO_KEYS:
+        ms = [r["models"][key] for r in results if key in r["models"]]
+        if not ms:
+            continue
+        orders = {m["order"] for m in ms}
+        if len(orders) != 1:
+            continue
+        coef = np.median(np.array([m["coef"] for m in ms], float), axis=0)
+        out[key] = dict(coef=coef.tolist(), names=ms[0]["names"],
+                        order=ms[0]["order"],
+                        rms=float(np.median([m["rms"] for m in ms])),
+                        n=0, nall=0)
+    return out
+
+
 def fit_from_files(p, catfile, outdir="outputs", name="trace",
                    max_contam=0.3, max_contam_wl=2.0, min_flux_wl=5.0,
-                   rowbin=10, make_plots=True, verbose=True):
+                   rowbin=10, make_plots=True, verbose=True, prior=None,
+                   prior_from=None):
+    """Fit the trace geometry and a quick wavelength solution of one grism
+    exposure from its stars. `prior`: trace models (median_models of other
+    exposures of the detector) used when fewer than MIN_GEO geometry stars
+    are found."""
     t = Table.read(catfile)
     rb = ref_band(t)
     cb = colour_bands(t)
@@ -409,7 +465,13 @@ def fit_from_files(p, catfile, outdir="outputs", name="trace",
                          fb=float(t[f"apflux4_{cb[1]}"][i]) if cb else np.nan,
                          gflux=float(np.nansum(m["flux"][
                              (m["rows"] > lo) & (m["rows"] < hi)]))))
-    R = Table(rows=recs)
+    if recs:
+        R = Table(rows=recs)
+    else:
+        R = Table(names=("i", "id", "x", "y", "dx", "tilt", "lo", "hi",
+                         "length", "xrms", "snr", "second", "contam", "sat",
+                         "fref", "fa", "fb", "gflux"),
+                  dtype=(int, int) + (float,) * 11 + (bool,) + (float,) * 4)
     # reject ambiguous / poor detections
     found = ((R["snr"] > 5) & (R["xrms"] < 1.5)
              & (R["dx"] > -68) & (R["dx"] < 23))
@@ -426,6 +488,20 @@ def fit_from_files(p, catfile, outdir="outputs", name="trace",
                                                               float), order)
         models[key], keeps[key] = mdl, keep
     use = keeps["dx"] & keeps["lo"] & keeps["hi"]
+    geometry_source = "this exposure"
+    if int(use.sum()) < MIN_GEO:
+        if prior is not None and all(k in prior for k in GEO_KEYS):
+            models, nshift = adapt_prior(prior, G)
+            use = np.ones(len(G), bool)
+            geometry_source = (
+                f"PRIOR: median model of {prior_from or 'other exposures'}"
+                f" (only {len(G)} geometry star(s) here, used to shift its "
+                "constant terms)")
+        else:
+            geometry_source = (f"POOR: only {int(use.sum())} geometry "
+                               f"star(s); fewer than {MIN_GEO}")
+        if verbose:
+            print(f"  WARNING: trace geometry {geometry_source}")
     # wavelength sample: unsaturated stars (may be somewhat contaminated),
     # re-measured in a narrow window around the geometry-model prediction
     wrec = []
@@ -446,7 +522,9 @@ def fit_from_files(p, catfile, outdir="outputs", name="trace",
                          fa=float(t[f"apflux4_{cb[0]}"][i]) if cb else np.nan,
                          fb=float(t[f"apflux4_{cb[1]}"][i]) if cb else np.nan))
         meas_wl[int(i)] = m
-    W = Table(rows=wrec)
+    W = (Table(rows=wrec) if wrec else
+         Table(names=("i", "id", "x", "y", "dx", "contam", "snr", "fref",
+                      "fa", "fb"), dtype=(int, int) + (float,) * 8))
     rdx = np.asarray(W["dx"]) - eval_poly(models["dx"], W["x"], W["y"])
     use_wl = np.abs(rdx) < max(3 * models["dx"]["rms"], 2.0)
     if verbose:
@@ -472,8 +550,9 @@ def fit_from_files(p, catfile, outdir="outputs", name="trace",
         gap = np.interp(grid, m["rows"], (~fin).astype(float))
         v[gap > 0.5] = np.nan
         profs[k] = v
-    lo_med = float(np.median(eval_poly(models["lo"], G["x"], G["y"])))
-    hi_med = float(np.median(eval_poly(models["hi"], G["x"], G["y"])))
+    gx_, gy_ = ((G["x"], G["y"]) if len(G) else ([2043.5], [2043.5]))
+    lo_med = float(np.median(eval_poly(models["lo"], gx_, gy_)))
+    hi_med = float(np.median(eval_poly(models["hi"], gx_, gy_)))
     rows_fit = grid[(grid > lo_med + 40) & (grid < hi_med - 40)]
     # bin rows to raise S/N per regression
     nb = len(grid) // rowbin
@@ -533,6 +612,7 @@ def fit_from_files(p, catfile, outdir="outputs", name="trace",
                ref_image=t.meta.get("REFIMG", ""),
                n_candidates=int(len(idx)), n_measured=int(len(R)),
                n_good=int(len(G)), n_used=int(use.sum()),
+               geometry_source=geometry_source,
                n_wavelength_sample=int(len(W)),
                n_used_wavelength=int(use_wl.sum()),
                models=models,
