@@ -52,6 +52,20 @@ many; by default half the CPUs (at most 8), limited to what the memory
 allows (about 3 GB per process in `model` and `extract`, 2.9 GB measured).
 Each exposure's messages are printed together when it finishes.
 
+**Terminal output.** Each stage shows a progress bar with the elapsed time
+and an estimate of the time left, then a few summary lines, for example:
+
+```
+calibrate: 18 exposure(s) on 7 processes
+calibrate [████████████░░░░░░░░░░░░░░░░] 8/18 · 51s · ~1m04s left
+calibrate: 18 of 18 exposure(s) done in 113s
+calibrate: finished in 1m54s · details in outputs/logs/calibrate.log
+```
+
+Everything else (per-exposure messages, warnings) goes to
+`<outdir>/logs/<step>.log` (`<step>_mf.log` with `--bkg median`). `-v` /
+`--verbose` prints it all on the terminal instead.
+
 **When an exposure fails or lacks inputs.** These steps carry on with the
 other exposures and end with a summary of what failed (with the error) or
 was skipped (with the step to rerun); the command then exits with status 1.

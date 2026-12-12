@@ -52,6 +52,78 @@ from romangrism import CALIB_VERSION
 from romangrism import io as rio
 
 
+
+# ------------------------------------------------------- terminal output
+# Without --verbose, each stage shows a progress bar and a few summary lines
+# on the terminal; everything else goes to <outdir>/logs/<step>.log.
+VERBOSE = True
+_TERM = sys.stdout
+
+
+def say(*parts):
+    """A summary line: always on the terminal (and in the log)."""
+    msg = " ".join(str(x) for x in parts)
+    if not VERBOSE:
+        _TERM.write(msg + "\n")
+        _TERM.flush()
+    print(msg)
+
+
+def _hms(sec):
+    sec = int(round(sec))
+    return (f"{sec // 3600}h{sec % 3600 // 60:02d}m" if sec >= 3600 else
+            f"{sec // 60}m{sec % 60:02d}s" if sec >= 60 else f"{sec}s")
+
+
+class Progress:
+    """A progress bar with elapsed time and an estimate of the time left
+    (terminal only, and only without --verbose)."""
+
+    def __init__(self, label, total):
+        self.label, self.total, self.n = label, max(int(total), 1), 0
+        self.t0 = time.time()
+        self.on = not VERBOSE
+        self.tty = self.on and hasattr(_TERM, "isatty") and _TERM.isatty()
+        self._last = -1
+        self.draw()
+
+    def update(self, k=1):
+        self.n = min(self.n + k, self.total)
+        self.draw()
+
+    def draw(self):
+        if not self.on:
+            return
+        el = time.time() - self.t0
+        left = (f" · ~{_hms(el / self.n * (self.total - self.n))} left"
+                if 0 < self.n < self.total else "")
+        w = 28
+        fill = int(round(w * self.n / self.total))
+        line = (f"{self.label} [{'█' * fill}{'░' * (w - fill)}] "
+                f"{self.n}/{self.total} · {_hms(el)}{left}")
+        if self.tty:
+            _TERM.write("\r" + line + "\033[K")
+            _TERM.flush()
+        elif self.n == self.total or self.n * 10 // self.total != self._last:
+            self._last = self.n * 10 // self.total    # every 10 % in a log
+            _TERM.write(line + "\n")
+            _TERM.flush()
+
+    def iter(self, items, close=True):
+        """Iterate, advancing the bar as each item is finished (also when
+        the loop body ends with `continue`)."""
+        for it in items:
+            yield it
+            self.update()
+        if close:
+            self.close()
+
+    def close(self):
+        if self.on and self.tty:
+            _TERM.write("\r\033[K")
+            _TERM.flush()
+
+
 def plan(datadir, ref_filter="F106"):
     """One entry per grism exposure, grouped by detector and roll.
 
@@ -194,13 +266,14 @@ def run_detect(args):
     from romangrism import detect as det
     from romangrism import frames as fr
     os.makedirs(args.outdir, exist_ok=True)
-    for gname, ps in groups_of(plan(args.datadir, args.ref)).items():
+    groups = list(groups_of(plan(args.datadir, args.ref)).items())
+    for gname, ps in Progress("detect", len(groups)).iter(groups):
         g = ps[0]["groupobj"]
         t0 = time.time()
         if g["ref_filter"] is None:
-            print(f"{gname}: no direct images in this group, and no other "
-                  f"group's direct images cover it - cannot build a source "
-                  f"catalog; skipping {len(ps)} grism exposure(s)")
+            say(f"detect: {gname}: no direct images in this group, and no "
+                f"other group's direct images cover it - cannot build a "
+                f"source catalog; skipping {len(ps)} grism exposure(s)")
             continue
         if g.get("donor"):
             cat, segm_data, ref = borrow_catalog(g, args.outdir)
@@ -238,7 +311,10 @@ def run_detect(args):
             hdr["DONOR"] = g["donor"]
         fits.writeto(os.path.join(args.outdir, f"segm_{gname}.fits"),
                      np.asarray(segm_data, np.int32), hdr, overwrite=True)
-        print(f"{gname}: {len(cat)} sources ({time.time() - t0:.0f}s)")
+        say(f"detect: {gname}: {len(cat)} sources"
+            + (f" (catalog borrowed from {g['donor']})" if g.get("donor")
+               else "") + f", {len(ps)} grism exposure(s) "
+            f"({time.time() - t0:.0f}s)")
         # per grism exposure: positions in its own pixel frame
         import asdf
         for p in ps:
@@ -469,11 +545,21 @@ def for_each_exposure(args, step, items=None, **kw):
                 continue
             items.append((p, name, {}))
     if not items:
+        if skipped:
+            say(f"{step}: all {len(skipped)} exposure(s) skipped: their "
+                "inputs from an earlier step are missing (see the log for "
+                "which files and steps)")
+            each_exposure.status = 1
+        else:
+            say(f"{step}: no grism exposures found")
         return done
     kw = dict(outdir=args.outdir, **kw)
     jobs = n_jobs(args, len(items), step)
     pend = {name: p for p, name, _ in items}
     t0 = time.time()
+    say(f"{step}: {len(items)} exposure(s) on {jobs} process"
+        f"{'es' if jobs > 1 else ''}")
+    bar = Progress(step, len(items))
 
     def collect(name, ok, log, res, err):
         sys.stdout.write(log)
@@ -482,6 +568,7 @@ def for_each_exposure(args, step, items=None, **kw):
             done[name] = (pend[name], res)
         else:
             failed.append((name, err))
+        bar.update()
 
     if jobs == 1:
         for p, name, extra in items:
@@ -489,7 +576,6 @@ def for_each_exposure(args, step, items=None, **kw):
     else:
         import multiprocessing as mp
         from concurrent.futures import ProcessPoolExecutor, as_completed
-        print(f"{step}: {len(items)} exposure(s) on {jobs} processes")
         # one numerical thread per worker (the workers are the parallelism)
         for v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS",
                   "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
@@ -503,15 +589,17 @@ def for_each_exposure(args, step, items=None, **kw):
                     collect(*f.result())
                 except Exception as e:                  # noqa: BLE001
                     failed.append(("?", f"worker died: {e}"))
-    print(f"{step}: {len(done)} of {len(items) + len(skipped)} exposure(s) "
-          f"done in {time.time() - t0:.0f}s")
+    bar.close()
+    say(f"{step}: {len(done)} of {len(items) + len(skipped)} exposure(s) "
+        f"done in {time.time() - t0:.0f}s")
     if skipped or failed:
-        print(f"\n{step}: {len(skipped)} exposure(s) skipped, "
-              f"{len(failed)} failed")
+        say(f"{step}: {len(skipped)} exposure(s) skipped, {len(failed)} "
+            "failed")
         for n, e in failed:
-            print(f"  FAILED {n}: {e}")
+            say(f"  FAILED {n}: {e}")
         if skipped:
-            print("  skipped (missing inputs): " + ", ".join(skipped))
+            say("  skipped (missing inputs from an earlier step): "
+                + ", ".join(skipped))
         each_exposure.status = 1
     return done
 
@@ -540,14 +628,14 @@ def run_trace(args):
     for p, name in poor:
         g = good.get(p["detector"], [])
         if not g:
-            print(f"{name}: too few stars for the trace geometry and no "
-                  f"other {p['detector']} exposure with enough; its trace "
-                  "model is unreliable")
+            say(f"trace: {name}: too few stars for the trace geometry and "
+                f"no other {p['detector']} exposure with enough; its trace "
+                "model is unreliable")
             each_exposure.status = 1
             continue
         src = f"{len(g)} {p['detector']} exposure(s)"
-        print(f"{name}: too few stars; refitting with the median trace "
-              f"model of {src}")
+        say(f"trace: {name}: too few stars; using the median trace model "
+            f"of {src}")
         retry.append((p, name, dict(prior=tr.median_models(
             [r for _, r in g]), prior_from=src)))
     if retry:
@@ -574,9 +662,10 @@ def run_lines(args):
     from romangrism.extract import SUFFIX
     sfx = SUFFIX[args.bkg]
     groups = groups_of(plan(args.datadir, args.ref))
+    bar = Progress("lines", sum(len(ps) for ps in groups.values()))
     for gname, ps in groups.items():
         found, names = [], []
-        for p in ps:
+        for p in bar.iter(ps, close=False):
             name = tag(p["grism"], p)
             if not os.path.exists(os.path.join(args.outdir,
                                                f"spec1d_{name}{sfx}.fits")):
@@ -608,11 +697,12 @@ def run_lines(args):
             C.write(os.path.join(args.outdir, o + ".fits"), overwrite=True)
             C.write(os.path.join(args.outdir, o + ".csv"), overwrite=True)
         gal = C[~C["is_star"]] if len(C) else C
-        print(f"{gname} ({len(found)} exposure(s)): {len(C)} lines; "
-              f"non-stellar {len(gal)} lines in "
-              f"{len(set(gal['id'])) if len(gal) else 0} sources; "
-              f"{sum(1 for v in set(gal['pair_id']) if v) if len(gal) else 0}"
-              f" with a line-pair identification")
+        bar.close()
+        say(f"lines: {gname} ({len(found)} exposure(s)): "
+            f"{len(gal)} lines in "
+            f"{len(set(gal['id'])) if len(gal) else 0} galaxies, "
+            f"{sum(1 for v in set(gal['pair_id']) if v) if len(gal) else 0}"
+            f" with a line pair; {len(C) - len(gal)} in stars")
 
 
 SIZE_CLASSES = (("compact", 0.0, 1.31), ("small", 1.31, 2.0),
@@ -628,6 +718,8 @@ def run_limits(args):
     from romangrism import trace as tr
     from romangrism.util import load_json, nan_ok
     groups = groups_of(plan(args.datadir, args.ref))
+    # three stages per group: limits, noise calibration, completeness
+    bar = Progress("limits", 3 * len(groups))
     for gname, ps in groups.items():
         t0 = time.time()
         names = [tag(p["grism"], p) for p in ps]
@@ -636,7 +728,8 @@ def run_limits(args):
                 for n in names]
         names = [n for n, h in zip(names, have) if h]
         if not names:
-            print(f"{gname}: no spectra (run extract first)")
+            say(f"limits: {gname}: no spectra (run extract first)")
+            bar.update(3)
             continue
         specs = [Table(fits.getdata(os.path.join(args.outdir,
                                                  f"spec1d_{n}.fits")))
@@ -695,6 +788,7 @@ def run_limits(args):
         if os.path.exists(Cpath):
             for r in Table.read(Cpath):
                 excl.setdefault(int(r["id"]), []).append(float(r["wave"]))
+        bar.update()
         width, med, v = LL.snr_noise_width(specs, t, rows_all, lam,
                                            exclude=excl)
         T.meta["SNRWIDTH"] = round(width, 4)
@@ -759,6 +853,7 @@ def run_limits(args):
             for r in recs if not r["is_star"]]
         cand = [cand[i] for i in rng.permutation(len(cand))[:1200]]
         fl = np.geomspace(3e-17, 3e-15, 21)
+        bar.update()
         R = LL.inject_recover(specs, cand, lam, fl, n_per=2,
                               nsig=5.0 if nexp >= 2 else 7.0)
         size_of = {r["id"]: r["size_class"] for r in recs}
@@ -787,7 +882,8 @@ def run_limits(args):
         out.write(os.path.join(args.outdir,
                                f"line_completeness_{gname}.fits"),
                   overwrite=True)
-        gal = ~T["is_star"] & (T["n_exp"] == nexp)
+        bar.update()
+        gal = ~T["is_star"] & (T["n_exp"] >= min(2, nexp))
         j15 = int(np.argmin(np.abs(grid - 15000)))
         print(f"{gname}: grism exposure(s):")
         for j in range(len(t_act)):
@@ -814,6 +910,11 @@ def run_limits(args):
               f"50 % at {out.meta['F50']:.2e}, 80 % at {out.meta['F80']:.2e},"
               f" 90 % at {out.meta['F90']:.2e}; plateau "
               f"{100 * out.meta['PLATEAU']:.0f} % ({time.time() - t0:.0f}s)")
+        say(f"limits: {gname} ({nexp} exposure(s)): 5σ line flux at "
+            f"1.5 µm {np.nanmedian(T['lim5_catalog'][gal][:, j15]):.2e} "
+            f"erg/s/cm2 (median galaxy); 50 % complete at "
+            f"{out.meta['F50']:.2e} ({time.time() - t0:.0f}s)")
+    bar.close()
 
 
 # a line rejected in one roll only by contamination tests is rescued when
@@ -847,7 +948,7 @@ def run_combine(args):
         if os.path.exists(catp) and names:
             have[g] = (Table.read(catp), names)
     if len(have) < 2:
-        print(f"combine: {len(have)} exposure group(s) with spectra; nothing "
+        say(f"combine: {len(have)} exposure group(s) with spectra; nothing "
               "to combine (needs two or more roll angles / detectors)")
         return
     primary = args.group if args.group in have else next(iter(have))
@@ -902,9 +1003,9 @@ def run_combine(args):
     off = cb.roll_offsets(specs, rows_g, lines_g, primary)
     for g, o in off.items():
         if g != primary:
-            print(f"  {g}: wavelength offset {o['dlam']:+.1f} "
-                  f"+- {o['err']:.1f} A from {o['n']} line(s)"
-                  + ("" if o["n"] >= 3 else " (too few lines: not applied)"))
+            say(f"combine: {g}: wavelength offset {o['dlam']:+.1f} "
+                f"± {o['err']:.1f} Å from {o['n']} line(s)"
+                + ("" if o["n"] >= 3 else " (too few lines: not applied)"))
     dl = {g: o["dlam"] for g, o in off.items()}
     for e, (g, n) in enumerate(exp_names):
         if dl.get(g, 0.0):
@@ -1080,7 +1181,7 @@ def run_combine(args):
     cnt = {k: sum(1 for r in nl if r["status"] == k)
            for k in ("multi-roll", "confirmed", "single-roll", "conflict",
                      "rescued")}
-    print(f"combine ({', '.join(have)}; primary {primary}): "
+    say(f"combine ({', '.join(have)}; primary {primary}): "
           f"{len(nl)} non-stellar lines in {len({r['id'] for r in nl})} "
           f"sources: " + ", ".join(f"{v} {k}" for k, v in cnt.items())
           + f"; stacked spectra for {int(np.sum(nexp > 0))} sources "
@@ -1094,8 +1195,8 @@ def run_photoz(args):
     from romangrism import forward as fw
     from romangrism import photoz as pzm
     from romangrism import zguess as zg
-    groups = groups_of(plan(args.datadir, args.ref))
-    for gname, ps in groups.items():
+    groups = list(groups_of(plan(args.datadir, args.ref)).items())
+    for gname, ps in Progress("photoz", len(groups)).iter(groups):
         t0 = time.time()
         p0 = ps[0]
         catp = os.path.join(args.outdir, f"catalog_{gname}.fits")
@@ -1126,7 +1227,7 @@ def run_photoz(args):
         hl[1].name = "PHOTOZ"
         hl.writeto(out, overwrite=True)
         ok = res["nusefilt"] >= 2
-        print(f"{gname}: photo-z for {ok.sum()} of {len(res)} sources "
+        say(f"photoz: {gname}: photo-z for {ok.sum()} of {len(res)} sources "
               f"({','.join(bands)}; {time.time() - t0:.0f}s) -> {out}")
         # comparison with the grism redshifts
         lc = os.path.join(args.outdir, f"line_candidates_{gname}.fits")
@@ -1182,7 +1283,7 @@ def run_photoz(args):
                     overwrite=True)
         dz = np.asarray(T["dz"])
         nmad = 1.48 * np.median(np.abs(dz - np.median(dz)))
-        print(f"  vs grism: {len(T)} line galaxies; NMAD dz/(1+z) = "
+        say(f"photoz: vs grism: {len(T)} line galaxies; NMAD dz/(1+z) = "
               f"{nmad:.3f}; outliers |dz|>0.15: "
               f"{np.mean(np.abs(dz) > 0.15) * 100:.0f} %; photo-z favours "
               f"the default line ID in "
@@ -1222,12 +1323,48 @@ def main():
                          "'median' a two-pass running median along the "
                          "dispersion (emission-line-only spectra, no "
                          "contamination model; products with suffix _mf)")
+    ap.add_argument("-v", "--verbose", action="store_true",
+                    help="print every message and warning; by default each "
+                         "stage shows a progress bar and summary lines, and "
+                         "the details go to <outdir>/logs/<step>.log")
     args = ap.parse_args()
-    {"detect": run_detect, "trace": run_trace,
-     "calibrate": run_calibrate, "model": run_model,
-     "extract": run_extract, "lines": run_lines,
-     "limits": run_limits, "combine": run_combine,
-     "photoz": run_photoz}[args.step](args)
+    global VERBOSE, _TERM
+    VERBOSE = args.verbose
+    _TERM = sys.stdout
+    step = {"detect": run_detect, "trace": run_trace,
+            "calibrate": run_calibrate, "model": run_model,
+            "extract": run_extract, "lines": run_lines,
+            "limits": run_limits, "combine": run_combine,
+            "photoz": run_photoz}[args.step]
+    if VERBOSE:
+        step(args)
+    else:
+        import warnings
+        logdir = os.path.join(args.outdir, "logs")
+        os.makedirs(logdir, exist_ok=True)
+        logpath = os.path.join(logdir, f"{args.step}"
+                               f"{'_mf' if args.bkg == 'median' else ''}.log")
+        out0, err0 = sys.stdout, sys.stderr
+        t0 = time.time()
+        with open(logpath, "w", buffering=1) as log:
+            log.write(f"# grism_extract.py {' '.join(sys.argv[1:])}  "
+                      f"({time.strftime('%Y-%m-%d %H:%M:%S')})\n")
+            sys.stdout = sys.stderr = log
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("default")
+                    step(args)
+            except BaseException:
+                import traceback
+                traceback.print_exc()
+                sys.stdout, sys.stderr = out0, err0
+                print(f"\n{args.step} stopped with an error (details in "
+                      f"{logpath}):", file=err0)
+                raise
+            finally:
+                sys.stdout, sys.stderr = out0, err0
+        print(f"{args.step}: finished in {_hms(time.time() - t0)} · details "
+              f"in {logpath}")
     if getattr(each_exposure, "status", 0):
         sys.exit(1)
 
