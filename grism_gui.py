@@ -638,7 +638,7 @@ def card(widget_or_layout, title=None, on_hide=None):
     return fr
 
 
-def hscroll(layout):
+def hscroll(layout, height=None):
     """A row of controls that scrolls sideways when its panel is narrower
     than the controls (so the controls never set a minimum window width)."""
     inner = QtWidgets.QWidget()
@@ -653,7 +653,7 @@ def hscroll(layout):
         QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded)
     sa.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding,
                      QtWidgets.QSizePolicy.Policy.Fixed)
-    sa.setFixedHeight(inner.sizeHint().height()
+    sa.setFixedHeight((height or inner.sizeHint().height())
                       + sa.horizontalScrollBar().sizeHint().height() // 2 + 2)
     sa.setMinimumWidth(40)
     sa.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget "
@@ -892,6 +892,7 @@ class Inspector(QtWidgets.QMainWindow):
 
         self.ov_view = pg.PlotDataItem(pen=pg.mkPen(T["accent"], width=1.5))
         self.ov.addItem(self.ov_view)
+        self._draw_footprints()
 
         # direct image: the whole coadd is loaded once (downsampled for
         # display when zoomed out), so panning and zooming always show
@@ -918,7 +919,10 @@ class Inspector(QtWidgets.QMainWindow):
         dbox.setSpacing(3)
         dbox.addWidget(self._with_slider(
             self.dc, "dc", self._slider_from_pct(99.8)), 1)
-        dbox.addWidget(hscroll(self._build_band_strip()))
+        strip = self._build_band_strip()
+        lh = QtGui.QFontMetrics(pick_font(self.fs(8.5))).lineSpacing()
+        dbox.addWidget(hscroll(strip, height=int(58 * self.fscale)
+                               + 2 * lh + 10))
         self.dc_cap = card(dbox, f"Direct image · {self.S.refband}",
                            on_hide=lambda: self.set_panel("direct", False))
         self._dc_title = next((lab for lab in self.dc_cap.findChildren(
@@ -1393,7 +1397,21 @@ class Inspector(QtWidgets.QMainWindow):
             QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
         return lab
 
-    def _mpl_tab(self, make, caption):
+    class _AspectBox(QtWidgets.QWidget):
+        """Holds one widget at a fixed width/height ratio, centred."""
+
+        def __init__(self, child, aspect):
+            super().__init__()
+            self.child, self.aspect = child, aspect
+            child.setParent(self)
+
+        def resizeEvent(self, ev):
+            W, H = self.width(), self.height()
+            w = min(W, int(H * self.aspect))
+            h = min(H, int(w / self.aspect))
+            self.child.setGeometry((W - w) // 2, (H - h) // 2, w, h)
+
+    def _mpl_tab(self, make, caption, aspect=None, width_in=None):
         """A card holding a matplotlib figure (with the zoom/pan/save
         toolbar) drawn by `make(fig)` on a white page."""
         from matplotlib.backends.backend_qtagg import (FigureCanvasQTAgg,
@@ -1406,14 +1424,29 @@ class Inspector(QtWidgets.QMainWindow):
         dpi = 100.0 * self.fscale
         fig = Figure(figsize=(13, 9), dpi=dpi)
         make(fig)
-        canvas = FigureCanvasQTAgg(fig)
+        if width_in:
+            # always laid out as a figure `width_in` inches wide (as in the
+            # PDF), scaled to the canvas: the dpi follows the canvas width,
+            # so text grows with the window and never crowds the layout
+            class Canvas(FigureCanvasQTAgg):
+                def resizeEvent(self_, ev):
+                    d = max(ev.size().width() / width_in, 30.0)
+                    self_.figure._original_dpi = d
+                    self_.figure.dpi = d * self_.device_pixel_ratio
+                    super().resizeEvent(ev)
+            canvas = Canvas(fig)
+        else:
+            canvas = FigureCanvasQTAgg(fig)
         canvas.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding,
                              QtWidgets.QSizePolicy.Policy.Expanding)
         paper = QtWidgets.QFrame()
         paper.setObjectName("paper")
         pl_ = QtWidgets.QVBoxLayout(paper)
         pl_.setContentsMargins(8, 8, 8, 8)
-        pl_.addWidget(canvas, 1)
+        # a fixed shape (aspect = width/height) keeps the panels close to
+        # square however wide the window is
+        pl_.addWidget(canvas if aspect is None
+                      else self._AspectBox(canvas, aspect), 1)
         box = QtWidgets.QVBoxLayout()
         bar = QtWidgets.QHBoxLayout()
         tb = NavigationToolbar2QT(canvas, None)
@@ -1438,7 +1471,8 @@ class Inspector(QtWidgets.QMainWindow):
                 f"{self.S.outdir}")
         return self._mpl_tab(lambda fig: rf.line_limits_figure(
             self.S.outdir, g, fig), "from line_limits / line_completeness "
-            "/ line_fluxes products · toolbar: zoom, pan, save")
+            "/ line_fluxes products · toolbar: zoom, pan, save",
+            aspect=13 / 11.2, width_in=10.5)
 
     def _tab_photoz(self):
         from romangrism import reportfigs as rf
@@ -1909,8 +1943,10 @@ class Inspector(QtWidgets.QMainWindow):
             gw.setToolTip(f"{b}: click to show this band above" if b != "RGB"
                           else "colour composite (red/green/blue = "
                           + "/".join(self._rgb_bands or ()) + ")")
-            gw.scene().sigMouseClicked.connect(
-                lambda ev, b=b: self._show_band(b))
+            # a press anywhere on the thumbnail switches the band (the plot
+            # scene's click signal does not reach a locked view box)
+            gw.mousePressEvent = (lambda ev, b=b: self._show_band(b))
+            gw.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
             self.band_thumbs.append((b, vb, im, lab))
         row.addStretch(1)
         return row
@@ -1999,6 +2035,8 @@ class Inspector(QtWidgets.QMainWindow):
 
 
     # ------------------------------------------------------------- rolls
+    ROLL_COLS = 6          # Rolls tab: panels per row
+
     def _tab_rolls(self):
         """Every grism exposure of every roll angle around the selected
         source, each in its own detector orientation (rows: rolls)."""
@@ -2047,18 +2085,31 @@ class Inspector(QtWidgets.QMainWindow):
         grid = QtWidgets.QGridLayout()
         grid.setSpacing(6)
         self.roll_views = []
+        # each roll starts a new row; at most ROLL_COLS panels per row (a
+        # roll with more exposures wraps), the grid scrolls
+        ncol = min(self.ROLL_COLS, max(
+            sum(1 for gg in self.S.expgroup if gg == g)
+            for g in self.S.field_groups))
+        row0 = 0
+        det = self.S.names[0].split("_")[0] + "_" if self.S.names else ""
         for gi, g in enumerate(self.S.field_groups):
             exps = [e for e, gg in enumerate(self.S.expgroup) if gg == g]
             for j, e in enumerate(exps):
                 roll, pa_d = self.S.exposure_pa(e)
                 pw = pg.PlotWidget()
                 pw.setBackground(T["panel"])
+                pw.setMinimumSize(int(220 * self.fscale),
+                                  int(240 * self.fscale))
                 self._style_plot(pw.getPlotItem(), bottom="detector x",
                                  left="detector y")
                 pw.setMenuEnabled(False)
-                pw.setTitle(f"{self.S.names[e]} · telescope PA {roll:.1f}° · "
-                            f"dispersion → PA {pa_d:.0f}° (E of N)",
-                            color=T["muted"], size=f"{self.fs(9.5):.0f}pt")
+                short = self.S.names[e].replace(det, "", 1)
+                pw.setTitle(f"<b>{e + 1}</b> · {short}<br>PA {roll:.1f}° · "
+                            f"dispersion → {pa_d:.0f}° E of N",
+                            color=T["muted"], size=f"{self.fs(9):.0f}pt")
+                pw.setToolTip(f"exposure {e + 1}: {self.S.names[e]}"
+                              f"\nroll {g} · telescope PA {roll:.2f}° · "
+                              f"dispersion direction PA {pa_d:.1f}° E of N")
                 im = pg.ImageItem(autoDownsample=True)
                 im.setColorMap(self._cmap(T["cmap_2d"]))
                 pw.addItem(im)
@@ -2075,16 +2126,21 @@ class Inspector(QtWidgets.QMainWindow):
                 self._limit_view(pw, 4088, 4088)
                 pw.scene().sigMouseClicked.connect(
                     lambda ev, pw=pw, e=e: self._roll_click(ev, pw, e))
-                grid.addWidget(pw, gi, j)
+                grid.addWidget(pw, row0 + j // ncol, j % ncol)
                 view = dict(e=e, pw=pw, im=im, nb=nb, sel=sel, zero=zero,
                             loaded=None, anchor=None)
                 pw.getPlotItem().vb.sigRangeChanged.connect(
                     lambda *_, v=view: self._roll_range_moved(v))
                 self.roll_views.append(view)
+            row0 += (len(exps) + ncol - 1) // ncol
         holder = QtWidgets.QWidget()
         holder.setLayout(grid)
+        sa = QtWidgets.QScrollArea()
+        sa.setWidget(holder)
+        sa.setWidgetResizable(True)
+        sa.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
         row = QtWidgets.QHBoxLayout()
-        row.addWidget(holder, 1)
+        row.addWidget(sa, 1)
         row.addWidget(self._make_slider("rolls", self._slider_from_pct(99.5)))
         box.addLayout(row, 1)
         hint = QtWidgets.QLabel(
@@ -2868,6 +2924,41 @@ class Inspector(QtWidgets.QMainWindow):
         self.table.resizeColumnsToContents()
         self._update_marks()
         self._update_progress()
+
+    def _draw_footprints(self):
+        """Outline each grism exposure's detector on the detector overview
+        (dashed; the primary roll in colour, other rolls grey): line
+        sources can only come from where the grism data cover the direct
+        image, and a line must pass in two exposures."""
+        T = self.T
+        corners = np.array([[0, 0], [4087, 0], [4087, 4087], [0, 4087],
+                            [0, 0]], float)
+        xs = {True: [], False: []}
+        ys = {True: [], False: []}
+        for e in range(self.S.n_exp):
+            try:
+                _, Mi = self.S.ref2gr(e)
+            except Exception:                    # noqa: BLE001
+                continue
+            X = np.c_[corners, np.ones(len(corners))]
+            xr, yr = X @ Mi[0], X @ Mi[1]
+            prim = self.S.expgroup[e] == self.S.group
+            xs[prim] += list(xr) + [np.nan]
+            ys[prim] += list(yr) + [np.nan]
+        for prim, col in ((False, T["muted"]), (True, T["accent2"])):
+            if xs[prim]:
+                c = QtGui.QColor(col)
+                c.setAlpha(170)
+                it = pg.PlotDataItem(xs[prim], ys[prim], connect="finite",
+                                     pen=pg.mkPen(c, width=1, style=QtCore.Qt.
+                                                  PenStyle.DashLine))
+                self.ov.addItem(it)
+        self.ov.setToolTip(f"{self.S.refband} coadd of the direct images; "
+                           "circles: sources "
+                           "with confirmed lines; dashed outlines: the grism "
+                           "exposures' detectors (colour: this roll, grey: "
+                           "other rolls). Lines need two exposures, so they "
+                           "come from where the outlines overlap")
 
     def _update_marks(self):
         S, T = self.S, self.T

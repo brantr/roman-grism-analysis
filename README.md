@@ -420,8 +420,10 @@ per-row count-rate errors. The row calibration converts this to flux,
 σ_F = σ_C × (FLAM_ERR/COUNTS_ERR) × Δλ. This is computed for every source
 and wavelength, and for each exposure.
 
-The catalog needs S/N ≥ 5 in each exposure, so its 5σ limit is
-5 × σ_F of the worse exposure. The 5σ limit of the combined spectrum is
+The catalog needs S/N ≥ 5 in two exposures, so its 5σ limit is 5 × σ_F of
+the second most sensitive exposure covering the wavelength. (With two
+exposures that is the worse one; with one exposure the catalog needs
+S/N ≥ 7, so the limit is 7 × σ_F.) The 5σ limit of the combined spectrum is
 also given.
 
 **Noise calibration.** The matched-filter S/N of line-free stretches has a
@@ -455,8 +457,9 @@ where the throughput is lower.
 
 **Reading the numbers:**
 - **Recovery needs more than 5σ.** It reaches 50 % at about 6.5 × σ_F of
-  the worse exposure, because a line at "5σ" fails the S/N ≥ 5 cut in
-  each exposure about half the time.
+  the worse exposure (with two exposures), because a line at "5σ" fails
+  the S/N ≥ 5 cut in each exposure about half the time. With more
+  exposures, any two of those covering the line suffice.
 - **Bright lines are not all recovered.** Recovery levels off at 95–97 %,
   because the cleanliness tests reject lines that sit on contamination or
   neighbours' features.
@@ -509,7 +512,7 @@ single-exposure criterion (S/N ≥ 7) instead.
 | `size_class` | `compact` (σ ≤ 1.31 rows, the PSF floor), `small` (< 2), `medium` (< 3), `extended` (≥ 3) |
 | `is_star`, `n_exp` | point-like source; number of exposures covering it |
 | `sig1_F` | 1σ line flux [erg s⁻¹ cm⁻²] per exposure (rows) on the wavelength grid (columns); NaN where an exposure does not cover that wavelength |
-| `lim5_catalog` | 5σ limit of the confirmed catalog: 5 × the worse exposure's σ_F |
+| `lim5_catalog` | 5σ limit of the confirmed catalog: 5 × σ_F of the second most sensitive exposure (7 × σ_F with one exposure) |
 | `lim5_combined` | 5σ limit of the combined spectrum: 5 / √(Σ 1/σ_F²) |
 
 The header holds:
@@ -531,7 +534,7 @@ The header holds:
 - `F50`, `F80`, `F90`: the fluxes at 50, 80 and 90 % completeness;
 - `PLATEAU`: the recovery fraction for bright lines;
 - `XBINS` and `XREC`: recovery as a function of the line's predicted S/N
-  in the worse exposure.
+  in the second most sensitive exposure covering it.
 
 **`line_fluxes_<group>.fits` / `.csv`** has one row per confirmed line:
 
@@ -1100,7 +1103,7 @@ another tab never records a verdict.
 | **Spectra** | the inspector's Spectra panel (2D and 1D), large, in the same way | the pipeline up to `lines` |
 | **Forward model** | data − background, forward model and residual of a whole grism exposure (detector orientation). See below | `model` |
 | **Rolls** | every grism exposure of every roll angle around the selected source: one row per roll, each panel in its own detector frame with the telescope PA and the dispersion direction on the sky in its title. The selected trace is outlined, overlapping traces are dashed and the zeroth order is circled. Click a trace to select its source. **Lock views** zooms and pans every panel together, keeping the same scale and the same offset from the selected trace in each panel's own frame. The slider at the right stretches all panels at once, with **same levels for all** or **levels per panel**; **Rescale to view** sets the levels from the pixels in view (done automatically for each source) | `model` (and `combine` for several rolls) |
-| **Line limits** | the line-flux sensitivity figure: limits vs wavelength by source size, completeness, recovery vs predicted S/N, noise calibration. The title gives the grism files and exposure times | `limits` |
+| **Line limits** | the line-flux sensitivity figure: limits vs wavelength by source size (confirmed lines with ±1σ error bars), completeness, recovery vs predicted S/N, noise calibration. The title gives the grism files (compressed: `r…_{0003–0011}_wfi01_grism_cal.asdf`) and exposure times. The figure keeps its shape and scales with the window | `limits` |
 | **Calibration** | the `calibrate` figure of the chosen exposure: wavelength zero point from stellar features, measured/official response, one star's fit. A summary line gives the number of stars, band edges, dispersion, trace length, response ratio and gain | `calibrate` |
 | **Photo-z vs grism** | photo-z against grism redshift, the p(z) calibration curve, and p(z) of the ambiguous single-line sources with their line hypotheses | `photoz` |
 

@@ -34,6 +34,10 @@ from .util import nan_ok
 WAVE_GRID = np.arange(10500.0, 19001.0, 500.0)
 
 
+
+# exposures in which the line search must find a line (lines.confirm_multi)
+NEED_EXP = 2
+
 def _kernel(sigma_rows):
     h = int(np.ceil(3 * sigma_rows))
     x = np.arange(-h, h + 1)
@@ -149,9 +153,12 @@ def inject_recover(specs, cand, lam_range, fluxes, n_per=3, seed=2,
     position tests, structure map and shared features, cannot be applied
     to a 1D injection; they remove a further few per cent of the area.)
 
-    Returns dict(flux, rec[nflux, ntrial], pred_sigma[ntrial] =
-    max over exposures of sigma_F at the injected wavelength, wave,
-    sid)."""
+    With more than two exposures, recovered = found in any NEED_EXP (2) of
+    the exposures covering the wavelength, as the line search requires.
+
+    Returns dict(flux, rec[nflux, ntrial], pred_sigma[ntrial] = sigma_F
+    of the NEED_EXP-th most sensitive exposure at the injected wavelength,
+    wave, sid)."""
     rng = np.random.default_rng(seed)
     trials = []
     for sid, rows, sg in cand:
@@ -169,8 +176,7 @@ def inject_recover(specs, cand, lam_range, fluxes, n_per=3, seed=2,
             wv = np.asarray(A["WAVE"][k], float)
             good = np.isfinite(wv)
             if good.sum() < 2 or not (wv[good].min() < lam < wv[good].max()):
-                ok = False
-                break
+                continue              # this exposure does not cover it
             r0 = float(np.interp(lam, wv[good], np.arange(len(wv))[good]))
             sf = sigma_line(wv, A["COUNTS_ERR"][k], A["FLAM_ERR"][k], sg)
             S = np.asarray(A["FLAM_ERR"][k], float) / np.asarray(
@@ -179,14 +185,22 @@ def inject_recover(specs, cand, lam_range, fluxes, n_per=3, seed=2,
             j = int(round(r0))
             conv = S[j] * dl[j]            # flux per unit line count rate
             per_exp.append((A, k, wv, r0, conv, sf[j]))
-        if not ok or any(not np.isfinite(p[4]) or not np.isfinite(p[5])
-                         for p in per_exp):
+        per_exp = [p_ for p_ in per_exp if np.isfinite(p_[4])
+                   and np.isfinite(p_[5])]
+        # as the line search: found in 2 exposures (1 if only one covers it)
+        need = min(NEED_EXP, len(per_exp))
+        if not ok or need == 0 or (len(rows) >= 2 and len(per_exp) < 2):
             continue
-        pred[it] = max(p[5] for p in per_exp)
+        # most sensitive exposures first; the predicted S/N is set by the
+        # need-th best of them
+        per_exp.sort(key=lambda p_: p_[5])
+        pred[it] = per_exp[need - 1][5]
         x = None
         for fi, F in enumerate(fluxes):
             hits = 0
-            for A, k, wv, r0, conv, _ in per_exp:
+            for n_done, (A, k, wv, r0, conv, _) in enumerate(per_exp):
+                if hits >= need or hits + len(per_exp) - n_done < need:
+                    break
                 x = np.arange(len(wv))
                 prof = np.exp(-0.5 * ((x - r0) / sg) ** 2)
                 prof /= prof.sum()
@@ -200,7 +214,7 @@ def inject_recover(specs, cand, lam_range, fluxes, n_per=3, seed=2,
                         and c["side_ratio"] < 0.3
                         and c.get("contam_feature_ratio", 0.0) < 0.5]
                 hits += bool(good)
-            rec[fi, it] = hits == len(per_exp)
+            rec[fi, it] = hits >= need
     keep = np.isfinite(pred)
     return dict(flux=np.asarray(fluxes), rec=rec[:, keep], pred=pred[keep],
                 wave=np.array([t_[3] for t_ in trials])[keep],

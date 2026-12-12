@@ -662,8 +662,14 @@ def run_limits(args):
             for j, (e, _) in enumerate(rows):
                 full[e] = sf[j]
             with nan_ok():       # wavelengths an exposure does not cover
-                worst = np.where(np.isfinite(full).all(0),
-                                 np.nanmax(full, 0), np.nan)
+                # catalog depth: a line must pass in 2 exposures (S/N >= 5
+                # each), so the 2nd most sensitive exposure covering the
+                # wavelength sets it; one exposure: S/N >= 7 there
+                srt = np.sort(full, axis=0)          # NaN (no coverage) last
+                if nexp >= 2:
+                    worst = srt[1] if len(srt) > 1 else srt[0] * np.nan
+                else:
+                    worst = srt[0] * 7.0 / 5.0
                 comb = 1 / np.sqrt(np.nansum(1 / full ** 2, 0))
                 comb[~np.isfinite(full).any(0)] = np.nan
             size = next(n for n, lo, hi in SIZE_CLASSES if lo <= sg < hi)
@@ -671,15 +677,17 @@ def run_limits(args):
                              is_star=bool(star[i]), n_exp=len(rows),
                              sig1_F=full, lim5_catalog=5 * worst,
                              lim5_combined=5 * comb))
-            if len(rows) == nexp and not star[i]:
+            if len(rows) >= min(2, nexp) and not star[i]:
                 rows_all.append((sid, rows, sg))
         T = Table(rows=[{k: v for k, v in r.items()} for r in recs])
         T.meta["GROUP"] = gname
         T.meta["WAVEGRID"] = ",".join(f"{g:.0f}" for g in grid)
         T.meta["NOTE"] = ("sig1_F: 1-sigma line flux [erg/s/cm2] per "
                           "exposure on WAVEGRID for a line with the source's "
-                          "width; lim5_catalog = 5 x worst exposure (the "
-                          "catalog needs S/N>=5 in each); lim5_combined = "
+                          "width; lim5_catalog = 5 x the 2nd most sensitive "
+                          "exposure covering each wavelength (the catalog "
+                          "needs S/N>=5 in 2 exposures; 7 x sigma with one "
+                          "exposure); lim5_combined = "
                           "5-sigma of the combined spectrum")
         # noise calibration of the matched-filter S/N
         Cpath = os.path.join(args.outdir, f"line_candidates_{gname}.fits")

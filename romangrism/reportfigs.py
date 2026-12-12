@@ -24,6 +24,40 @@ def find_group(outdir, prefix):
     return os.path.basename(fs[0])[len(prefix):-5] if fs else None
 
 
+def compact_files(names, maxlen=150):
+    """Shorten a list of L2 file names: names that differ only in their
+    4-digit exposure number are written once with the numbers in braces,
+    as ranges (r..._{0003-0011}_wfi01_grism_cal.asdf)."""
+    import re
+    groups = {}
+    for n in names:
+        m = re.match(r"^(.*_)(\d{4})(_.*)$", n)
+        if m:
+            groups.setdefault((m.group(1), m.group(3)), []).append(
+                int(m.group(2)))
+        else:
+            groups.setdefault((n, ""), [])
+    parts = []
+    for (head, tail), ex in groups.items():
+        if not ex:
+            parts.append(head)
+            continue
+        ex = sorted(set(ex))
+        runs, a = [], ex[0]
+        for b_, c_ in zip(ex, ex[1:] + [None]):
+            if c_ != b_ + 1:
+                runs.append(f"{a:04d}" if a == b_ else f"{a:04d}–{b_:04d}")
+                a = c_
+        mid = runs[0] if len(runs) == 1 and "–" not in runs[0] else \
+            "{" + ", ".join(runs) + "}"
+        parts.append(f"{head}{mid}{tail}")
+    out = "   ·   ".join(parts)
+    if len(out) > maxlen:
+        out = (f"{len(names)} files: " + parts[0] + (f"   ·   … ({len(parts) - 1} "
+               "more groups)" if len(parts) > 1 else ""))
+    return out
+
+
 def line_limits_figure(outdir, group, fig=None):
     """Four-panel line-flux sensitivity figure. Returns (fig, info) where
     info has the exposure-time summary (or is empty)."""
@@ -36,33 +70,47 @@ def line_limits_figure(outdir, group, fig=None):
     F = Table.read(fpath) if os.path.exists(fpath) else None
     grid = np.array([float(v) for v in T.meta["WAVEGRID"].split(",")])
     nexp = int(np.max(T["n_exp"]))
-    gal = ~np.asarray(T["is_star"]) & (np.asarray(T["n_exp"]) == nexp)
+    need = 2 if nexp >= 2 else 1
+    gal = ~np.asarray(T["is_star"]) & (np.asarray(T["n_exp"]) >= need)
     size = np.char.strip(np.asarray(T["size_class"]).astype(str))
     pl.setup_style(10.5)
     if fig is None:
         from matplotlib.figure import Figure
-        fig = Figure(figsize=(13, 10.6))
-    ax = fig.subplots(2, 2)
+        fig = Figure(figsize=(13, 11.2))
+    # a header strip, then four panels close to square (constrained layout
+    # keeps them apart at any window size)
+    gs = fig.add_gridspec(3, 2, height_ratios=[0.13, 1, 1])
+    hax = fig.add_subplot(gs[0, :])
+    hax.axis("off")
+    ax = np.array([[fig.add_subplot(gs[1, 0]), fig.add_subplot(gs[1, 1])],
+                   [fig.add_subplot(gs[2, 0]), fig.add_subplot(gs[2, 1])]])
+    leg = dict(frameon=True, framealpha=0.92, facecolor="white",
+               edgecolor="0.8", fontsize=8)
+    note = dict(boxstyle="round,pad=0.3", fc="white", ec="0.8", alpha=0.92)
     # title: data set, grism exposures and exposure times
     ne = sum(1 for k in T.meta if k.startswith("GRISM"))
+    files, tline = "", ""
+    hax.text(0.5, 1.0, f"Emission-line flux sensitivity  ·  {group}",
+             ha="center", va="top", fontsize=13, fontweight="bold",
+             transform=hax.transAxes)
     if ne:
         texp = [float(T.meta[f"TEXP{j + 1}"]) for j in range(ne)]
-        files = "   ·   ".join(T.meta[f"GRISM{j + 1}"] for j in range(ne))
+        names = [T.meta[f"GRISM{j + 1}"] for j in range(ne)]
+        files = "   ·   ".join(names)
         same = max(texp) - min(texp) < 0.05
         tline = (f"{ne} × {texp[0]:.1f} s = " if same and ne > 1 else
                  " + ".join(f"{v:.1f}" for v in texp) + " s = "
                  if ne > 1 else "")
-        fig.text(0.5, 0.993, f"Emission-line flux sensitivity  ·  {group}",
-                 ha="center", va="top", fontsize=13, fontweight="bold")
-        fig.text(0.5, 0.966,
+        hax.text(0.5, 0.55,
                  f"exposure time {tline}{float(T.meta['TEXPTOT']):.1f} s"
                  f"   ·   header effective "
                  f"{float(T.meta['TEFFTOT']):.1f} s   ·   noise-equivalent "
                  f"effective {float(T.meta['TNOISEEQ']):.0f} s  "
                  f"(effective / S/N width², width "
                  f"{float(T.meta['SNRWIDTH']):.3f})\n"
-                 f"grism: {files}", ha="center", va="top", fontsize=10.5,
-                 color="0.25", linespacing=1.5)
+                 f"grism: {compact_files(names)}", ha="center", va="top",
+                 fontsize=9.5, color="0.25", linespacing=1.5,
+                 transform=hax.transAxes)
 
     # 1. limits vs wavelength
     x = ax[0, 0]
@@ -90,17 +138,25 @@ def line_limits_figure(outdir, group, fig=None):
                    ms=4.5, color="k", ecolor="0.25", elinewidth=1.0,
                    capsize=2, zorder=5, label="confirmed lines (±1σ)")
     x.axhline(10.0 * 5 / 6.5, color="0.45", ls=":", lw=1.2)
-    x.text(1.905, 10.0 * 5 / 6.5 * 0.9, "Roman HLSS reference depth\n"
-           "(1e-16 at 6.5σ, shown at 5σ)", ha="right", va="top",
-           fontsize=8, color="0.35")
+    x.text(0.98, 0.03, "dotted: Roman HLSS reference depth\n"
+           "(1e-16 at 6.5σ, shown at 5σ)", ha="right", va="bottom",
+           fontsize=7.5, color="0.35", transform=x.transAxes, bbox=note)
     x.set_yscale("log")
-    x.set_ylim(4, 300)
+    ytop = 300.0
+    if F is not None and len(F):
+        ytop = max(ytop, 1.6 * float(np.nanmax(np.asarray(F["flux"])
+                                               / 1e-17)))
+    x.set_ylim(4, ytop)
     x.set_xlim(grid[0] / 1e4 - 0.03, grid[-1] / 1e4 + 0.03)
     x.set_xlabel("observed wavelength [µm]")
     x.set_ylabel("5σ line flux [10⁻¹⁷ erg s⁻¹ cm⁻²]")
-    x.set_title(f"Catalog depth: S/N ≥ 5 in each of {nexp} exposures",
-                loc="left")
-    x.legend(fontsize=8, loc="upper center", ncol=2, frameon=False)
+    x.set_title("Catalog depth: S/N ≥ 5 in each of 2 exposures"
+                + (f" (of {nexp})" if nexp > 2 else "") if need == 2 else
+                "Catalog depth: S/N ≥ 7 in the exposure", loc="left",
+                fontsize=10.5)
+    # below the panel: the curves and points need the whole plot
+    x.legend(loc="upper center", bbox_to_anchor=(0.5, -0.17), ncol=3,
+             **leg)
 
     # 2. completeness vs flux
     x = ax[0, 1]
@@ -115,15 +171,15 @@ def line_limits_figure(outdir, group, fig=None):
         if f and np.isfinite(f):
             x.plot([f / 1e-17], [lev], "ko", ms=5)
             x.annotate(f"{int(lev * 100)} %: {f:.1e}", (f / 1e-17, lev),
-                       xytext=(8, -12 if lev > 0.6 else 4),
-                       textcoords="offset points", fontsize=8.5)
+                       xytext=(-10, 10), ha="right",
+                       textcoords="offset points", fontsize=8, bbox=note)
     x.set_xscale("log")
     x.set_ylim(0, 1.02)
     x.set_xlabel("injected line flux [10⁻¹⁷ erg s⁻¹ cm⁻²]")
     x.set_ylabel("fraction recovered")
     x.set_title(f"Completeness ({Cm.meta['NTRIAL']} injected lines in "
-                f"{Cm.meta['NSRC']} galaxies)", loc="left")
-    x.legend(fontsize=8, loc="lower right", frameon=False)
+                f"{Cm.meta['NSRC']} galaxies)", loc="left", fontsize=10.5)
+    x.legend(loc="lower right", **leg)
     x.grid(alpha=0.25)
 
     # 3. completeness vs predicted S/N
@@ -143,10 +199,12 @@ def line_limits_figure(outdir, group, fig=None):
     x.axvline(5, color="0.6", lw=0.8)
     x.set_xscale("log")
     x.set_ylim(0, 1.02)
-    x.set_xlabel("line flux / σ_F of the worse exposure (predicted S/N)")
+    x.set_xlabel("line flux / σ_F of the 2nd most sensitive exposure"
+                 if need == 2 else "line flux / σ_F (predicted S/N)")
     x.set_ylabel("fraction recovered")
-    x.set_title("Recovery vs predicted significance", loc="left")
-    x.legend(fontsize=8, loc="lower right", frameon=False)
+    x.set_title("Recovery vs predicted significance", loc="left",
+                fontsize=10.5)
+    x.legend(loc="lower right", **leg)
     x.grid(alpha=0.25)
 
     # 4. noise calibration
@@ -170,14 +228,15 @@ def line_limits_figure(outdir, group, fig=None):
            f"elements (Gaussian: {100 * 2 * norm.sf(5):.5f} %):\nartefacts "
            "both positive and negative,\nremoved by the cleanliness tests\n"
            "and the 2-exposure confirmation", transform=x.transAxes,
-           va="top", fontsize=8.5)
+           va="top", fontsize=7.5, bbox=note)
     x.set_xlabel("matched-filter S/N (line-free spectrum elements)")
     x.set_ylabel("probability density")
-    x.set_title("Noise calibration of the line search", loc="left")
-    x.legend(fontsize=8, loc="upper right", frameon=False)
+    x.set_title("Noise calibration of the line search", loc="left",
+                fontsize=10.5)
+    x.legend(loc="upper right", **leg)
     # layout engine: the layout is redone at every draw, so the figure
     # stays tidy when it is resized (e.g. embedded in the GUI)
-    fig.set_layout_engine("tight", rect=(0, 0, 1, 0.915 if ne else 1))
+    fig.set_layout_engine("constrained", w_pad=0.08, h_pad=0.08)
     info = {}
     if ne:
         info = dict(files=files.replace("   ·   ", ", "),
