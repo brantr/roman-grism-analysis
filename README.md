@@ -57,10 +57,27 @@ The input directory may hold any mix of grism and direct-image L2 exposures:
 - several detectors or roll angles.
 
 Exposures are grouped by detector and roll angle, for example
-`wfi01_pa164p9`. Within a group, all direct exposures are resampled onto one
-reference frame and coadded per filter. A single source catalog is built
-from the coadd, so source IDs are common to every grism exposure in the
-group.
+`wfi01_pa164p9`. Roll angles within 0.5° of each other form one group, so
+164.94° and 164.96° are not split by rounding. Within a group, all direct
+exposures are resampled onto one reference frame and coadded per filter.
+A single source catalog is built from the coadd, so source IDs are common
+to every grism exposure in the group.
+
+**Grism exposures without direct images at their roll.** Such a group
+borrows the direct images and catalog of the group whose reference frame
+covers its detector best (`detect` prints the coverage):
+
+- the donor's direct exposures are resampled onto the borrowing group's own
+  frame (its first grism exposure's WCS), so source images have this
+  roll's orientation, as the forward model needs;
+- the donor's segmentation map is resampled the same way (nearest pixel);
+- the donor's catalog keeps its IDs and photometry, with positions,
+  bounding boxes and orientations mapped into the new frame.
+
+Every later step then runs as usual, and `combine` matches the sources
+trivially, since they share IDs. Only the part of the detector that the
+donor covers has sources. A rotation also loses the donor's corners, so
+for large roll differences some of the detector has no catalog.
 
 Each roll angle is processed as its own group by every step up to
 `limits`. The `combine` step then joins them: it matches sources on the

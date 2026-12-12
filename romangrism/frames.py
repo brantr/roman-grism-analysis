@@ -32,46 +32,142 @@ def choose_ref_filter(available, requested=None):
     return sorted(available)[0] if available else None
 
 
-def make_groups(datadir, ref_filter=None):
-    """Group L2 exposures by detector and roll.
+# exposures of one detector whose roll angles agree within this many degrees
+# share a group (a rotation of 0.5 deg moves a stamp's edge by < 0.15 px)
+ROLL_TOL = 0.5
+
+
+def cluster_rolls(rolls, tol=ROLL_TOL):
+    """Labels grouping roll angles [deg] that chain within tol (on the
+    circle). Rounding instead would split, e.g., 164.94 and 164.96."""
+    r = np.mod(np.asarray(rolls, float), 360.0)
+    if len(r) == 0:
+        return np.zeros(0, int)
+    o = np.argsort(r)
+    lab = np.zeros(len(r), int)
+    cur = 0
+    for a, b in zip(o[:-1], o[1:]):
+        if r[b] - r[a] > tol:
+            cur += 1
+        lab[b] = cur
+    # wrap-around: the last cluster joins the first across 360 -> 0
+    if cur > 0 and (r[o[0]] + 360.0) - r[o[-1]] <= tol:
+        lab[lab == cur] = 0
+    return lab
+
+
+def _circmean(deg):
+    a = np.radians(np.asarray(deg, float))
+    return float(np.mod(np.degrees(np.arctan2(np.sin(a).mean(),
+                                               np.cos(a).mean())), 360.0))
+
+
+def overlap_fraction(src_wcs, dst_wcs, shape=(4088, 4088), n=9):
+    """Fraction of a grid over the destination detector that falls on the
+    source detector."""
+    ny, nx = shape
+    gx, gy = np.meshgrid(np.linspace(0, nx - 1, n), np.linspace(0, ny - 1, n))
+    sx, sy = map_positions(gx.ravel(), gy.ravel(), dst_wcs, src_wcs)
+    return float(np.mean((sx > -0.5) & (sx < nx - 0.5) & (sy > -0.5)
+                         & (sy < ny - 0.5)))
+
+
+def choose_donor(g, candidates):
+    """The group with direct images that best covers g's grism exposures:
+    (group, mean overlap fraction), or (None, 0)."""
+    import asdf
+
+    def wcs_of(path):
+        with asdf.open(path, lazy_load=True) as af:
+            return af.tree["roman"]["meta"]["wcs"]
+    gw = [wcs_of(m["path"]) for m in g["grism"]]
+    best, bestf = None, 0.0
+    for c in candidates:
+        rw = wcs_of(c["ref_meta"]["path"])
+        f = float(np.mean([overlap_fraction(rw, w) for w in gw]))
+        # prefer the same detector at equal coverage
+        f_eff = f + (1e-3 if c["detector"] == g["detector"] else 0.0)
+        if f_eff > bestf:
+            best, bestf = c, f_eff
+    return best, (bestf if best is None else
+                  bestf - (1e-3 if best["detector"] == g["detector"] else 0))
+
+
+def make_groups(datadir, ref_filter=None, roll_tol=ROLL_TOL):
+    """Group L2 exposures by detector and roll angle (rolls within roll_tol
+    degrees are one group).
 
     Returns a list of dicts: name, detector, roll, grism (list of metas),
     direct ({filter: [metas]}), ref_filter, ref_meta (reference-frame
-    exposure).
+    exposure), donor (None, or the name of the group whose direct images
+    and catalog this group borrows because it has no direct images of its
+    own; its reference frame is then its first grism exposure's).
     """
-    metas = rio.find_cal_files(datadir)
-    groups = {}
-    for m in metas:
-        key = (m["detector"], round(m["roll"], 1))
-        g = groups.setdefault(key, dict(detector=m["detector"],
-                                        roll=key[1], grism=[], direct={}))
-        if m["element"].startswith("GRISM"):
-            g["grism"].append(m)
-        elif m["element"] == "PRISM":
+    metas = [m for m in rio.find_cal_files(datadir)
+             if m["element"] != "PRISM"]
+    groups = []
+    for det in sorted({m["detector"] for m in metas}):
+        md = [m for m in metas if m["detector"] == det]
+        lab = cluster_rolls([m["roll"] for m in md], roll_tol)
+        for c in sorted(set(lab)):
+            ms = [m for m, l_ in zip(md, lab) if l_ == c]
+            roll = round(_circmean([m["roll"] for m in ms]), 1)
+            g = dict(detector=det, roll=roll, grism=[], direct={},
+                     rolls=sorted({round(m["roll"], 2) for m in ms}))
+            for m in ms:
+                if m["element"].startswith("GRISM"):
+                    g["grism"].append(m)
+                else:
+                    g["direct"].setdefault(m["element"], []).append(m)
+            groups.append(g)
+    out, need = [], []
+    names = set()
+    for g in sorted(groups, key=lambda g: (g["detector"], g["roll"])):
+        if not g["grism"] and not g["direct"]:
             continue
-        else:
-            g["direct"].setdefault(m["element"], []).append(m)
-    out = []
-    for (det, roll), g in sorted(groups.items()):
-        if not g["grism"]:
-            continue
-        g["name"] = f"{det.lower()}_pa{roll:05.1f}".replace(".", "p")
+        name = f"{g['detector'].lower()}_pa{g['roll']:05.1f}".replace(".", "p")
+        while name in names:              # two clusters rounding alike
+            name += "b"
+        names.add(name)
+        g["name"] = name
+        g["donor"] = None
         ref = choose_ref_filter(list(g["direct"]), ref_filter)
         g["ref_filter"] = ref
-        if ref is None:
-            g["ref_meta"] = None
-        else:
+        g["ref_meta"] = None
+        if ref is not None:
             # reference frame: the ref-filter exposure closest to the grism
             # exposures (best overlap)
             best, bestd = None, np.inf
             for d in g["direct"][ref]:
-                dist = np.mean([np.hypot(*rio.wcs_offset_from_meta(
+                dist = (np.mean([np.hypot(*rio.wcs_offset_from_meta(
                     d["path"], gm["path"])) for gm in g["grism"]])
+                    if g["grism"] else 0.0)
                 if dist < bestd:
                     best, bestd = d, dist
             g["ref_meta"] = best
+        elif g["grism"]:
+            need.append(g)
         out.append(g)
-    return out
+    # grism exposures without direct images of their roll: borrow the direct
+    # images (and the catalog) of the group that covers them best
+    have = [g for g in out if g["ref_meta"] is not None]
+    for g in need:
+        d, f = choose_donor(g, have)
+        if d is None or f <= 0:
+            continue
+        g["donor"] = d["name"]
+        g["donor_overlap"] = f
+        g["ref_filter"] = d["ref_filter"]
+        g["direct"] = d["direct"]
+        # its own frame: the first grism exposure's WCS (direct-image
+        # equivalent pixel frame of this pointing and roll)
+        g["ref_meta"] = sorted(g["grism"], key=lambda m: (
+            m["visit_id"], m["exposure"]))[0]
+    # groups with their own direct images first (donors are processed
+    # before the groups that borrow from them); only groups with grism data
+    return sorted([g for g in out if g["grism"]],
+                  key=lambda g: (g["donor"] is not None, g["detector"],
+                                 g["roll"]))
 
 
 # -------------------------------------------------------------- mapping

@@ -357,6 +357,8 @@ class ForwardModel:
         shifts = np.zeros(len(idx))
         for k, i in enumerate(idx):
             pieces = self.cache[i]
+            if not pieces:      # no image (e.g. off a borrowed frame)
+                continue
             arr, x0, y0 = pieces[0]
             own = self.scale[i] * arr
             h, w = own.shape

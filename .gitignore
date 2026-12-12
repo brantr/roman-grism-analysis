@@ -4,4 +4,4 @@ data/
 outputs/
 __pycache__/
 *.pyc
-outputs_tworoll/
+outputs_*/

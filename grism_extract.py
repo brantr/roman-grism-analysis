@@ -94,6 +94,81 @@ def groups_of(ps):
     return seen
 
 
+def borrow_catalog(g, outdir):
+    """For a group without direct images of its own roll: resample the
+    donor group's direct exposures onto this group's frame (its first grism
+    exposure's WCS), and map the donor's catalog (same IDs and photometry)
+    and segmentation map into it. Source images are then in this roll's
+    orientation, as the forward model needs. Returns (catalog, segm, the
+    group's reference image)."""
+    from astropy.table import Table
+    from scipy.ndimage import map_coordinates
+
+    from romangrism import frames as fr
+    gname, dname = g["name"], g["donor"]
+    cp = os.path.join(outdir, f"catalog_{dname}.fits")
+    sp = os.path.join(outdir, f"segm_{dname}.fits")
+    if not (os.path.exists(cp) and os.path.exists(sp)):
+        print(f"{gname}: no direct images of its own; donor group {dname} "
+              f"has no catalog yet - skipping")
+        return None, None, None
+    print(f"{gname}: no direct images of its own roll; borrowing the direct "
+          f"images and catalog of {dname} (covers "
+          f"{100 * g.get('donor_overlap', 0):.0f}% of the detector), "
+          f"resampled onto {os.path.basename(g['ref_meta']['path'])}'s frame")
+    fr.build_direct(g, outdir)
+    ref = fr.load_direct(outdir, gname, g["ref_filter"])
+    dref = fr.load_direct(outdir, dname, g["ref_filter"])
+    shape = ref.data.shape
+    # segmentation: nearest donor pixel of every pixel of this frame
+    mx, my = fr.pixel_map(dref.wcs, ref.wcs, shape)
+    dseg = fits.getdata(sp).astype(np.int32)
+    seg = map_coordinates(dseg, [np.round(my), np.round(mx)], order=0,
+                          mode="constant", cval=0).astype(np.int32)
+    seg[~np.isfinite(ref.data)] = 0
+    cat = Table.read(cp)
+    x0d, y0d = np.asarray(cat["x"], float), np.asarray(cat["y"], float)
+    x, y = fr.map_positions(x0d, y0d, dref.wcs, ref.wcs)
+    cat["x"], cat["y"] = x, y
+    # orientation: map a unit step along each source's major axis
+    if "theta" in cat.colnames:
+        th = np.radians(np.asarray(cat["theta"], float))
+        xa, ya = fr.map_positions(x0d + np.cos(th), y0d + np.sin(th),
+                                  dref.wcs, ref.wcs)
+        cat["theta"] = np.degrees(np.arctan2(ya - y, xa - x))
+    # bounding boxes of the mapped segments (sources off this frame get an
+    # empty box at their position and no model)
+    from scipy.ndimage import find_objects
+    sl = find_objects(seg)
+    ids = np.asarray(cat["id"], int)
+    for c in ("bbox_xmin", "bbox_xmax", "bbox_ymin", "bbox_ymax"):
+        cat[c] = np.zeros(len(cat), int)
+    for i, lab in enumerate(ids):
+        s_ = sl[lab - 1] if 0 < lab <= len(sl) else None
+        if s_ is None:
+            xi = int(np.clip(round(x[i]), 0, shape[1] - 1))
+            yi = int(np.clip(round(y[i]), 0, shape[0] - 1))
+            cat["bbox_xmin"][i] = cat["bbox_xmax"][i] = xi
+            cat["bbox_ymin"][i] = cat["bbox_ymax"][i] = yi
+        else:
+            cat["bbox_ymin"][i], cat["bbox_ymax"][i] = s_[0].start, \
+                s_[0].stop - 1
+            cat["bbox_xmin"][i], cat["bbox_xmax"][i] = s_[1].start, \
+                s_[1].stop - 1
+    # orientation of the borrowed images relative to this frame
+    dang = (float(ref.roll) - float(dref.roll) + 180.0) % 360.0 - 180.0
+    for k in list(cat.meta):
+        if k in ("GROUP", "REFIMG"):
+            del cat.meta[k]
+    cat.meta["DONOR"] = dname
+    cat.meta["DROLL"] = round(dang, 3)
+    ny, nx = shape
+    on = (x > -0.5) & (x < nx - 0.5) & (y > -0.5) & (y < ny - 0.5)
+    print(f"  {len(cat)} {dname} sources, {int(on.sum())} on this frame; "
+          f"images rotated by {dang:+.2f} deg")
+    return cat, seg, ref
+
+
 def run_detect(args):
     """Per group: coadd every direct filter on the reference frame, detect
     on the reference filter, forced photometry in all others; then map the
@@ -105,25 +180,32 @@ def run_detect(args):
         g = ps[0]["groupobj"]
         t0 = time.time()
         if g["ref_filter"] is None:
-            print(f"{gname}: no direct images in this group - cannot build a "
-                  f"source catalog; skipping {len(ps)} grism exposure(s)")
+            print(f"{gname}: no direct images in this group, and no other "
+                  f"group's direct images cover it - cannot build a source "
+                  f"catalog; skipping {len(ps)} grism exposure(s)")
             continue
-        print(f"{gname}: reference frame {os.path.basename(g['ref_meta']['path'])}"
-              f"; detection filter {g['ref_filter']}; filters "
-              f"{sorted(g['direct'])}")
-        fr.build_direct(g, args.outdir)
-        ref = fr.load_direct(args.outdir, gname, g["ref_filter"])
-        segm, sub, rms, conv = det.detect(ref, nsigma=args.nsigma,
-                                          npixels=args.npixels)
-        mask = segm.make_source_mask(size=11)
-        others = {}
-        for el in sorted(g["direct"]):
-            if el == g["ref_filter"]:
+        if g.get("donor"):
+            cat, segm_data, ref = borrow_catalog(g, args.outdir)
+            if cat is None:
                 continue
-            img = fr.load_direct(args.outdir, gname, el)
-            bkg, orms = det.background(img, mask=mask)
-            others[el] = (img, np.nan_to_num(img.data - bkg), orms)
-        cat = det.catalog(ref, segm, sub, rms, conv, others=others)
+        else:
+            print(f"{gname}: reference frame "
+                  f"{os.path.basename(g['ref_meta']['path'])}; detection "
+                  f"filter {g['ref_filter']}; filters {sorted(g['direct'])}")
+            fr.build_direct(g, args.outdir)
+            ref = fr.load_direct(args.outdir, gname, g["ref_filter"])
+            segm, sub, rms, conv = det.detect(ref, nsigma=args.nsigma,
+                                              npixels=args.npixels)
+            mask = segm.make_source_mask(size=11)
+            others = {}
+            for el in sorted(g["direct"]):
+                if el == g["ref_filter"]:
+                    continue
+                img = fr.load_direct(args.outdir, gname, el)
+                bkg, orms = det.background(img, mask=mask)
+                others[el] = (img, np.nan_to_num(img.data - bkg), orms)
+            cat = det.catalog(ref, segm, sub, rms, conv, others=others)
+            segm_data = segm.data
         cat.meta["GROUP"] = gname
         cat.meta["REFBAND"] = g["ref_filter"]
         cat.meta["REFIMG"] = os.path.basename(g["ref_meta"]["path"])
@@ -134,8 +216,10 @@ def run_detect(args):
         hdr = fits.Header()
         hdr["GROUP"] = gname
         hdr["REFIMG"] = cat.meta["REFIMG"]
+        if g.get("donor"):
+            hdr["DONOR"] = g["donor"]
         fits.writeto(os.path.join(args.outdir, f"segm_{gname}.fits"),
-                     segm.data.astype(np.int32), hdr, overwrite=True)
+                     np.asarray(segm_data, np.int32), hdr, overwrite=True)
         print(f"{gname}: {len(cat)} sources ({time.time() - t0:.0f}s)")
         # per grism exposure: positions in its own pixel frame
         import asdf
