@@ -83,9 +83,12 @@ def line_limits_figure(outdir, group, fig=None):
            label="all galaxies, 5σ of the\ncombined spectrum")
     if F is not None:
         g = ~np.asarray(F["is_star"])
-        x.scatter(np.asarray(F["wave"])[g] / 1e4,
-                  np.asarray(F["flux"])[g] / 1e-17, s=22, c="k",
-                  marker="o", zorder=5, label="confirmed lines")
+        fe = (np.asarray(F["flux_err"], float)[g] / 1e-17
+              if "flux_err" in F.colnames else None)
+        x.errorbar(np.asarray(F["wave"])[g] / 1e4,
+                   np.asarray(F["flux"])[g] / 1e-17, yerr=fe, fmt="o",
+                   ms=4.5, color="k", ecolor="0.25", elinewidth=1.0,
+                   capsize=2, zorder=5, label="confirmed lines (±1σ)")
     x.axhline(10.0 * 5 / 6.5, color="0.45", ls=":", lw=1.2)
     x.text(1.905, 10.0 * 5 / 6.5 * 0.9, "Roman HLSS reference depth\n"
            "(1e-16 at 6.5σ, shown at 5σ)", ha="right", va="top",

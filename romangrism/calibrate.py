@@ -200,7 +200,29 @@ def run(p, name, outdir="outputs", length=None, make_plots=True):
 
     rmed = float(np.nanmedian(sens["ratio"][(sens["wave_A"] > 12000)
                                             & (sens["wave_A"] < 18000)]))
+    # is there light where the stars' traces should be? total S/N of each
+    # star's extracted trace (high S/N with a tiny ratio: units or
+    # photometry; no signal: the trace positions are off)
+    snr = []
+    for s_ in stars:
+        f_, e_ = np.asarray(s_["flux"], float), np.asarray(s_["ferr"], float)
+        ok_ = np.isfinite(f_) & np.isfinite(e_) & (e_ > 0)
+        if ok_.sum() > 10:
+            snr.append(np.sum(f_[ok_]) / np.sqrt(np.sum(e_[ok_] ** 2)))
+    star_snr = float(np.median(snr)) if snr else np.nan
     if np.isfinite(rmed) and not 0.7 < rmed < 1.3:
+        if np.isfinite(star_snr) and star_snr < 10 and rmed < 0.7:
+            notes.append(
+                f"the stars' extracted traces have little signal (median "
+                f"total S/N {star_snr:.1f}): the trace positions are "
+                f"probably off (check the trace step for this exposure: "
+                f"geometry source, tracestars_{name}.fits)")
+        elif np.isfinite(star_snr):
+            notes.append(
+                f"the stars' traces are detected (median total S/N "
+                f"{star_snr:.0f}) but their flux disagrees with the "
+                f"prediction from their direct-image photometry: units of "
+                f"the imaging or grism data, or the photometry")
         notes.append(
             f"measured/official response {rmed:.2f} is far from 1: likely "
             f"a units or gain mismatch rather than the throughput (data "
@@ -233,6 +255,7 @@ def run(p, name, outdir="outputs", length=None, make_plots=True):
             sensitivity="official Grism_1stOrder effective area x ratio "
                         "(see sensitivity_*.fits); gain 1.72 e/DN"),
         data_units=units,
+        star_trace_snr_median=star_snr,
         median_throughput_ratio_1p2_1p8um=float(np.nanmedian(
             sens["ratio"][(sens["wave_A"] > 12000)
                           & (sens["wave_A"] < 18000)])),
@@ -288,7 +311,18 @@ def _plot(stars, scans, Lg, sens, thr, lam_blue, res, path):
     a.errorbar(sens["wave_A"] / 1e4, sens["ratio"], sens["ratio_err"],
                fmt="k.-")
     a.axhline(1, color="r", lw=0.7)
-    a.set_ylim(0, 2)
+    # 0-2 normally; follow the data when the ratio is far from 1
+    r_ = np.asarray(sens["ratio"], float)
+    r_ = r_[np.isfinite(r_)]
+    rm = float(np.median(r_)) if r_.size else 1.0
+    if 0.5 < rm < 1.5 or not r_.size:
+        a.set_ylim(0, 2)
+    else:
+        lo_, hi_ = np.percentile(r_, [5, 95])
+        a.set_ylim(min(0, lo_ * 1.2), max(hi_ * 1.3, 1.1 * rm))
+        a.text(0.02, 0.97, f"median ratio {rm:.3g}: far from 1 (see the "
+               "notes in calib json / the Calibration tab)",
+               transform=a.transAxes, va="top", fontsize=8, color="r")
     a.set_xlabel("wavelength [um]")
     a.set_title("measured / official grism response")
     # one example M dwarf with the model
