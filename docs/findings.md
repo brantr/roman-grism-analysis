@@ -756,3 +756,40 @@ These sources are now listed, shown and reported, but the other roll
 cannot test them. They have no spectrum there, because extraction only
 covers each roll's own catalog. A forced extraction of field-catalog
 sources in every roll would close that gap.
+
+## Line-source purity audit (December 2026)
+
+Inspecting the 2D residual at every confirmed line showed that most of the
+58 "confirmed" lines on the test data were not emission from their source.
+The two test exposures are at the same pointing, so detector-fixed
+artefacts repeat in both and pass the two-exposure confirmation. What they
+were, and the test that now removes each:
+
+| artefact | how it looked | test |
+|---|---|---|
+| hot pixel with a WARM-flagged cross (centre DO_NOT_USE) | a compact 8σ "line" next to a masked pixel, in both exposures | WARM etc. added to the bad-pixel mask; `masked` (profile coverage < 0.7) |
+| unflagged hot pixel | a single 15–20σ pixel, neighbours at noise | `spike` |
+| a neighbour's trace start | the contamination steps from 0 to a plateau within a few rows; the model's edge is off, leaving a bump at S/N 30–80 on a faint source | contamination edge in `contam_feature` |
+| narrow peak on a broad feature's flank | a 'line' a few rows from a broad residual | `broad` (near broad) |
+| feature on several overlapping traces | same detector position in other sources | `shared`, now kept by the one trace it is centred on |
+| fragment of a large galaxy | small segment touching a big one, traces overlapping | `fragment` |
+| line light beside the source's trace | own window not dominant | `off_trace` |
+
+Spectra whose residuals scatter more than their errors have their S/N
+scaled down (median scale 1.3 on the test data).
+
+Results:
+
+- Test data (after rerunning from `detect` with the new DQ mask):
+  4816 sources (was 5218: detections on hot-pixel crosses are gone),
+  **8 lines in 8 galaxies** (was 58). Each was checked in the 2D residual:
+  compact, centred on its trace, unmasked.
+- Simulated second roll (`data/L2_sim`, Gaussian noise, injected lines):
+  9 lines, of which 7 are injected; the old tests gave 22, of which 4
+  were injected. The 18 others were mostly neighbours' trace edges
+  (S/N 30–80).
+- The S/N shown is now `snr_line`, the identifying line's S/N over the
+  confirming exposures. On the test data it agrees with the independent
+  flux measurement to ~10 %. The old flux measurement took the largest
+  amplitude within ±2 rows, which biased faint fluxes high; it now uses
+  the amplitude at the line.

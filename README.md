@@ -368,16 +368,46 @@ must pass every one of these tests:
 
 | test | why |
 |---|---|
-| S/N > 5, width consistent with the PSF | not noise, not a broad continuum bump |
+| S/N > 5 after the empirical noise scaling (below), width consistent with the PSF, not on the flank of a broad feature | not noise, not a broad continuum bump |
 | clean sideband | not a neighbour's line leaking into the aperture |
 | structure map < 1.5 at the detector position | not on a bright-star ghost or spike |
-| contamination-feature ratio < 0.5 | not a residual of a neighbour's model |
-| `n_shared == 0` | no other source has a "line" at the same detector pixel (persistence, ghosts, zeroth orders) |
+| contamination-feature ratio < 0.5, including a neighbour's trace switching on or off within a line width + 6 rows | not a residual of a neighbour's model, in particular of its sharp trace ends |
+| `n_shared == 0`, unless the feature is centred on this source's trace only | no other source has a "line" at the same detector pixel (persistence, ghosts, zeroth orders); where traces overlap, the feature goes to the trace it is centred on |
+| **centred on the trace** (`off_trace`): in the 2D residual, the line's own window (± the source's half-width) holds ≥ 2× the light of either window beside it, and the centroid is within 0.6 half-widths | the line belongs to this source, not to blank sky or a neighbour's trace |
+| **not a fragment** (`fragment`): the source's segment does not touch a brighter one whose trace overlaps it, or whose light dominates its extraction window | a piece of a large galaxy cannot claim the galaxy's lines |
+| **coverage ≥ 0.7** (`masked`): at most 30 % of the source profile is masked (DQ) at the line's rows | not a "line" made at the edge of masked pixels |
+| **not a spike** (`spike`): the brightest pixel is not > 5× the mean of its four neighbours (tested where it alone is > 6σ) | not an unflagged hot pixel or cosmic ray (these repeat in exposures at the same pointing) |
 | inside the measured trace edges | not an edge-of-throughput artefact |
-| seen in ≥ 2 exposures at the same wavelength | real, not a cosmic ray or hot pixel |
+| seen in ≥ 2 exposures at the same wavelength | real, not a cosmic ray |
 
 With a single exposure the last test is replaced by S/N ≥ 7, and the
 candidate is flagged.
+
+**Empirical noise.** The matched-filter S/N of each spectrum is divided by
+its own robust scatter (1.4826 × the median absolute deviation over the
+searched rows) when that exceeds 1. A spectrum whose residuals
+(continuum mismatch, neighbours' light, detector structure) fluctuate more
+than its error array says cannot claim a high S/N from one of those
+fluctuations. `snr_formal` keeps the error-array value.
+
+**Line S/N.** `snr_line` is the S/N of the line over all the exposures
+that confirm it, √Σ S/N². It is the S/N the GUI's source list and the
+report show for the identifying line (for a pair, the stronger line). It
+agrees with an independent flux measurement (`line_fluxes_<group>`,
+`snr_combined`). `snr_min` is the weakest exposure's S/N.
+
+**Data quality.** Pixels flagged DO_NOT_USE, DEAD, HOT, WARM, TELEGRAPH,
+NON_SCIENCE, REFERENCE_PIXEL, OTHER_BAD_PIXEL, NO_GAIN_VALUE, NO_LIN_CORR,
+PERSISTENCE or OUTLIER are masked everywhere: source detection, the
+coadds, trace fitting, the forward model, extraction and the line search.
+WARM matters: the cross of pixels around a hot pixel is flagged WARM, and
+in grism data it looks like a compact emission line.
+
+**Rejected sources.** `rejected_<group>.fits` lists every source whose
+candidates all failed, with its candidate closest to passing (fewest failed
+tests, then highest S/N) and the tests it failed (`fragment_of` names the
+parent of a fragment). The GUI lists these after the confirmed sources,
+flagged.
 
 **Redshift hypotheses.** For every confirmed line, the pipeline scores each
 possible identification: Hα, [OIII]5007, [OII], [SIII]9531 or Lyα.
@@ -403,8 +433,7 @@ The GUI's source card and the report header say how the shown z was chosen
 ("z shown: …"). They also note when the lines alone would prefer another
 line. The card's tooltip and the hypothesis menu give every term. An
 identification is flagged **ambiguous** when the runner-up is within 2 in
-ln-posterior (odds better than 1:7). On the test data the photo-z changes 7
-of the 52 identifications.
+ln-posterior (odds better than 1:7). 
 
 The best identification and the alternatives are written to
 `line_candidates_<group>.fits` and `.csv`. Stars are kept in the table but
@@ -640,7 +669,8 @@ The comparison table lists, for each line galaxy:
 
 ![Photo-z vs grism redshift](docs/images/10_photoz_specz.png)
 
-**What it shows for the test data.** The 52 line galaxies are faint (median
+**What it shows for the test data** (the 52 line galaxies of the run before the
+December 2026 purity tests, see docs/findings.md). They are faint (median
 S/N 9–28 per band). Four bands at 1–2.3 µm leave p(z) broad, with a median
 68 % width of Δz ≈ 1.7. So the point estimates scatter a lot (NMAD 0.34),
 but the p(z) are calibrated: the grism redshift falls inside the 68 %
@@ -844,11 +874,13 @@ verdicts.
      band. Below 3σ the title is red (a possible drop-out). The
      reference-band stamp shows the detection segment.
    - An RGB stamp from three bands: the reddest, a middle and the bluest
-     available (here F213/F158/F106). The bands are converted to the same
-     flux units, so the colours are physical. They are combined with a
-     Lupton asinh stretch scaled to the source, and each band's black
-     point is set at its own noise level, so noisy bands don't speckle
-     the background.
+     available (here R = F213, G = F158, B = F106). The bands are
+     converted to the same flux units. Each band is stretched
+     logarithmically between its own black point (the mode of its pixel
+     values + 1σ, with σ the rms of the pixels within 2 rms of the mode)
+     and white point (10 % of the 99.9th percentile of the
+     mode-subtracted image), both from the whole frame, so every stamp
+     has the same stretch. (The GUI also offers Lupton's asinh stretch.)
    - All stamps cover the same area, sized to the source, with a 1″ scale
      bar.
 3. **Photo-z p(z)** (left, below)
@@ -983,6 +1015,7 @@ exposure times. `--format png` or `pdf` writes just one of them. What it shows a
 | `mfcont_<grism>.fits` | extract `--bkg median` | running-median continuum image |
 | `spec1d_<grism>_mf.fits`, `line_candidates_<group>_mf.fits`, `.csv` | extract/lines `--bkg median` | median-filter spectra and lines |
 | `candidates_<grism>.fits` (`_mf`) | lines | every S/N ≥ 5 candidate and the tests it failed |
+| `rejected_<group>.fits` (`_mf`) | lines | sources whose candidates all failed: best candidate and why |
 | `field_catalog.fits` | combine | every source of every roll: primary IDs, plus sources seen only in another roll |
 | `field_assoc.fits` | combine | primary source ID with each roll's ID and separation |
 | `field_offsets.json` (`_mf`) | combine | wavelength offset of each roll relative to the primary |
@@ -1094,6 +1127,22 @@ disfavours the current line identification by more than 5:1.
 
 Click a column header to sort by it, and click again to reverse.
 Next/previous follow the sorted order.
+
+The **#** column is the candidate rank (1 = best), and the list is in rank
+order by default: line pairs first, then single lines confirmed in ≥ 2
+exposures, ambiguous identifications and single-exposure lines, each by
+the S/N of the identifying line. The **S/N** column is that line's S/N
+(`snr_line`). Sources whose line candidates were all rejected follow,
+flagged ✗ with the first failed test in the line column (the tooltip and
+the source card give all of them), those closest to passing first. The
+catalog **ID** is unchanged, so it still links every product. The report
+pages follow the same order.
+
+**View ▸ Segmentation outline** (key `O`, or the *outline* box under the
+band cutouts) shows or hides the source's segmentation outline on the
+direct image; **View ▸ RGB stretch** switches the colour composite between
+the logarithmic stretch (default) and Lupton's asinh. Both are
+remembered.
 
 ### Selecting sources
 

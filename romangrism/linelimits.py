@@ -77,7 +77,8 @@ def source_limits(specs, rows, sigma_rows, grid=WAVE_GRID, half_A=150.0):
 
 def measure_line(specs, rows, sigma_rows, lam):
     """Line flux at `lam` with the search's matched filter, per exposure
-    and combined: (flux, flux_err, [flux per exposure]) in erg/s/cm2."""
+    and combined: (flux, flux_err, [flux per exposure]) in erg/s/cm2. The
+    error includes each spectrum's empirical noise scaling."""
     fs, es = [], []
     for e, k in rows:
         A = specs[e]
@@ -85,22 +86,31 @@ def measure_line(specs, rows, sigma_rows, lam):
         good = np.isfinite(wv)
         if not good.any() or not (np.nanmin(wv) < lam < np.nanmax(wv)):
             continue
-        j = int(round(np.interp(lam, wv[good], np.arange(len(wv))[good])))
+        jf = float(np.interp(lam, wv[good], np.arange(len(wv))[good]))
+        j = int(round(jf))
         cont = L.continuum(A["COUNTS"][k])
-        amp, _ = L.matched_filter(A["COUNTS"][k], A["COUNTS_ERR"][k], cont,
-                                  sigma_rows)
+        amp, snr = L.matched_filter(A["COUNTS"][k], A["COUNTS_ERR"][k],
+                                    cont, sigma_rows)
+        # the spectrum's empirical noise scaling (as in the line search)
+        scale = L.noise_scale(snr, wv, (np.nanmin(wv), np.nanmax(wv)))
         sf = sigma_line(wv, A["COUNTS_ERR"][k], A["FLAM_ERR"][k], sigma_rows)
         lo, hi = max(j - 3, 0), min(j + 4, len(amp))
         with nan_ok():
             S = (np.asarray(A["FLAM_ERR"][k][lo:hi], float)
                  / np.asarray(A["COUNTS_ERR"][k][lo:hi], float))
             conv = float(np.nanmedian(S)) * abs(float(np.gradient(wv)[j]))
-            a = amp[max(j - 2, 0):min(j + 3, len(amp))]
-            sfj = float(np.nanmedian(sf[lo:hi]))
-        if not np.isfinite(a).any() or not np.isfinite(conv) or not \
+            # amplitude at the line's position (interpolated), not the
+            # largest value nearby, which would bias low-S/N fluxes high
+            jj = np.arange(len(amp))
+            okj = np.isfinite(amp)
+            a = (float(np.interp(jf, jj[okj], amp[okj]))
+                 if okj.sum() > 1 and okj[max(j - 1, 0):j + 2].any()
+                 else np.nan)
+            sfj = float(np.nanmedian(sf[lo:hi])) * scale
+        if not np.isfinite(a) or not np.isfinite(conv) or not \
                 np.isfinite(sfj):
             continue
-        fs.append(float(np.nanmax(a)) * conv)
+        fs.append(a * conv)
         es.append(sfj)
     if not fs:
         return np.nan, np.nan, []

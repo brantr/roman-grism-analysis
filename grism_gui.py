@@ -380,6 +380,21 @@ class Session:
             from romangrism import zguess as zg_
             zg_.apply_photoz(self.zinfo, self.photoz_of)
         self.verdicts = self._load_verdicts()
+        # sources whose line candidates all failed (flagged, listed last)
+        self.rejected = {}
+        rj = os.path.join(outdir, f"rejected_{self.group}{sfx}.fits")
+        if os.path.exists(rj) and self.assoc is None:
+            for r in Table.read(rj):
+                self.rejected[int(r["id"])] = dict(
+                    wave=float(r["wave"]), snr=float(r["snr"]),
+                    failed=str(r["failed"]),
+                    n_failed=int(r["n_failed"]) if "n_failed" in r.colnames
+                    else 0,
+                    fragment_of=int(r["fragment_of"]))
+        from romangrism import zguess as zg_
+        self.rank = zg_.candidate_rank(
+            self.zinfo, {i: (v["n_failed"], v["snr"])
+                         for i, v in self.rejected.items()})
         ref = fr.load_direct(outdir, self.group, self.refband)
         self.direct = np.nan_to_num(ref.data)
         # display version (asinh stretch) of the whole coadd, computed once;
@@ -457,6 +472,18 @@ class Session:
                 img = None
             self._bands_ujy[band] = img
         return self._bands_ujy[band]
+
+    def rgb_levels(self, band):
+        """(mode, black, white) of the logarithmic colour stretch for
+        `band`, from its whole coadd (cached)."""
+        if not hasattr(self, "_rgb_levels"):
+            self._rgb_levels = {}
+        if band not in self._rgb_levels:
+            from romangrism import plotting as pl_
+            img = self.band_image(band)
+            self._rgb_levels[band] = (pl_.log_levels(img) if img is not None
+                                      else None)
+        return self._rgb_levels[band]
 
     def row(self, e, sid):
         """Row of source `sid` in exposure e (or None)."""
@@ -686,6 +713,11 @@ class Inspector(QtWidgets.QMainWindow):
                                                     DEFAULT_FONT_SCALE))
         except (TypeError, ValueError):
             self.fscale = DEFAULT_FONT_SCALE
+        self.show_seg = str(self.settings.value("view/segmentation",
+                                                "true")) == "true"
+        self.rgb_stretch = str(self.settings.value("view/rgb_stretch", "log"))
+        if self.rgb_stretch not in ("log", "lupton"):
+            self.rgb_stretch = "log"
         self.font = pick_font(10 * self.fscale)
         QtWidgets.QApplication.instance().setFont(self.font)
         self._styled_plots = []
@@ -816,9 +848,21 @@ class Inspector(QtWidgets.QMainWindow):
                                   "stars", "all"])
         self.subset_box.currentTextChanged.connect(self.set_subset)
         lw.addWidget(self.subset_box)
-        self.table = QtWidgets.QTableWidget(0, 7)
+        self.table = QtWidgets.QTableWidget(0, 8)
         self.table.setHorizontalHeaderLabels(
-            ["ID", self.S.refband, "z", "z_phot", "line", "S/N", "verdict"])
+            ["#", "ID", self.S.refband, "z", "z_phot", "line", "S/N",
+             "verdict"])
+        hdr = self.table.horizontalHeaderItem(0)
+        hdr.setToolTip("candidate rank (1 = best): line pairs, then single "
+                       "lines confirmed in >= 2 exposures, ambiguous "
+                       "identifications and single-exposure lines, each by "
+                       "the S/N of the identifying line; sources whose line "
+                       "candidates were all rejected come last (flagged)")
+        self.table.horizontalHeaderItem(6).setToolTip(
+            "S/N of the line that identifies the redshift, combined over "
+            "the exposures that confirm it (after the empirical noise "
+            "scaling); for rejected sources, the strongest candidate's S/N "
+            "in one exposure")
         self.table.setSelectionBehavior(
             QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(
@@ -2018,6 +2062,13 @@ class Inspector(QtWidgets.QMainWindow):
             gw.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
             self.band_thumbs.append((b, vb, im, lab))
         row.addStretch(1)
+        self.seg_box = QtWidgets.QCheckBox("outline")
+        self.seg_box.setChecked(self.show_seg)
+        self.seg_box.setToolTip("Show the source's segmentation outline on "
+                                "the direct image (View ▸ Segmentation "
+                                "outline, key O)")
+        self.seg_box.toggled.connect(self.set_show_seg)
+        row.addWidget(self.seg_box, 0, QtCore.Qt.AlignmentFlag.AlignBottom)
         return row
 
     def _band_cut(self, b, x, y, h):
@@ -2044,7 +2095,9 @@ class Inspector(QtWidgets.QMainWindow):
                 if any(i is None for i in ims):
                     im.clear()
                     continue
-                rgb = _rgb_array(ims, x, y, h)
+                rgb = _rgb_array(ims, x, y, h, stretch=self.rgb_stretch,
+                                 levels=[S.rgb_levels(c)
+                                         for c in self._rgb_bands])
                 im.setImage(np.transpose(rgb, (1, 0, 2)), levels=(0, 255))
             else:
                 c = self._band_cut(b, x, y, h)
@@ -2072,7 +2125,9 @@ class Inspector(QtWidgets.QMainWindow):
     def _show_rgb(self):
         """The colour composite of the RGB thumbnail's three bands, over the
         whole frame (built on first use), in the main direct-image panel.
-        Its stretch is fixed (the slider does not change it)."""
+        Its stretch is fixed (the slider does not change it): logarithmic
+        between each band's black (mode + 1 sigma) and white points by
+        default, or Lupton's asinh (View > RGB stretch)."""
         if not self._rgb_bands:
             return
         if getattr(self, "_rgb_full", None) is None:
@@ -2083,7 +2138,11 @@ class Inspector(QtWidgets.QMainWindow):
             ims = [self.S.band_image(b) for b in self._rgb_bands]
             if any(im is None for im in ims):
                 return
-            self._rgb_full = pl_.rgb_full(ims)
+            if self.rgb_stretch == "log":
+                self._rgb_full = pl_.rgb_log(
+                    ims, [self.S.rgb_levels(b) for b in self._rgb_bands])
+            else:
+                self._rgb_full = pl_.rgb_full(ims)
             self.status.showMessage(self.HELP)
         self._dc_band = "RGB"
         self.dc_img.setImage(self._rgb_full, autoLevels=False,
@@ -2095,6 +2154,32 @@ class Inspector(QtWidgets.QMainWindow):
             f = lab.font()
             f.setBold(bb == "RGB")
             lab.setFont(f)
+
+    def set_show_seg(self, on):
+        """Show or hide the segmentation outline in the direct-image views
+        (Inspector and Images tab); remembered between sessions."""
+        self.show_seg = bool(on)
+        self.settings.setValue("view/segmentation", "true" if on else "false")
+        if not on:
+            self.dc_seg.clear()
+        elif hasattr(self, "k"):
+            self._draw_direct()
+        for w in (getattr(self, "seg_act", None),
+                  getattr(self, "seg_box", None)):
+            if w is not None and w.isChecked() != on:
+                w.setChecked(on)
+        self.status.showMessage("Segmentation outline "
+                                + ("shown" if on else "hidden"))
+
+    def set_rgb_stretch(self, key):
+        """RGB composite stretch: "log" (default) or "lupton"."""
+        self.rgb_stretch = key
+        self.settings.setValue("view/rgb_stretch", key)
+        self._rgb_full = None
+        if getattr(self, "_dc_band", None) == "RGB":
+            self._show_rgb()
+        if hasattr(self, "k"):
+            self._draw_band_strip()
 
     def _show_band(self, b):
         """Show filter `b` (or the RGB composite's red band) in the main
@@ -2830,6 +2915,25 @@ class Inspector(QtWidgets.QMainWindow):
         act.triggered.connect(self.reset_image_views)
         view.addAction(act)
         view.addSeparator()
+        self.seg_act = QtGui.QAction("Segmentation outline", self)
+        self.seg_act.setCheckable(True)
+        self.seg_act.setChecked(self.show_seg)
+        self.seg_act.setShortcut(QtGui.QKeySequence("O"))
+        self.seg_act.toggled.connect(self.set_show_seg)
+        view.addAction(self.seg_act)
+        sm = view.addMenu("RGB stretch")
+        grp = QtGui.QActionGroup(self)
+        for key, label in (("log", "Logarithmic (black = mode + 1σ, "
+                                   "white = 10 % of the 99.9th percentile)"),
+                           ("lupton", "Lupton asinh")):
+            a = QtGui.QAction(label, self)
+            a.setCheckable(True)
+            a.setChecked(self.rgb_stretch == key)
+            a.triggered.connect(lambda _=False, key=key:
+                                self.set_rgb_stretch(key))
+            grp.addAction(a)
+            sm.addAction(a)
+        view.addSeparator()
         pm = view.addMenu("Panels")
         self._panel_acts = {}
         for key, (_, label) in self._panels.items():
@@ -2904,9 +3008,10 @@ class Inspector(QtWidgets.QMainWindow):
         n = len(t)
         from romangrism import trace as tr
         star = tr.point_like(t)
-        line_k = [S.k_of[i] for i in S.zinfo if i in S.k_of]
-        by_snr = sorted(line_k, key=lambda k: -S.zinfo[int(S.ids[k])][
-            "snr_primary"])
+        # confirmed line sources by candidate rank, then (flagged) the
+        # sources whose candidates were all rejected
+        line_k = [S.k_of[i] for i in S.rank if i in S.k_of]
+        by_snr = sorted(line_k, key=lambda k: S.rank[int(S.ids[k])][0])
         if mode == "lines":
             order = by_snr
         elif mode == "unvetted lines":
@@ -2929,7 +3034,7 @@ class Inspector(QtWidgets.QMainWindow):
         return QtGui.QColor(self.T.get(v, self.T["muted"]))
 
     # ------------------------------------------------------- sorting
-    SORT_COLS = ("ID", "flux", "z", "z_phot", "line", "S/N", "verdict")
+    SORT_COLS = ("#", "ID", "flux", "z", "z_phot", "line", "S/N", "verdict")
 
     def _sort_key(self, k, col):
         """(missing?, value) so that empty cells always sort last."""
@@ -2938,6 +3043,10 @@ class Inspector(QtWidgets.QMainWindow):
         ida = int(S.ids[k])
         zi = S.zinfo.get(ida)
         v = S.verdicts.get(ida, {})
+        if col == 0:
+            rk = S.rank.get(ida)
+            return (0, rk[0]) if rk else (1, 0)
+        col -= 1
         if col == 0:
             return (0, ida)
         if col == 1:
@@ -2953,7 +3062,10 @@ class Inspector(QtWidgets.QMainWindow):
             line = v.get("line_id", zi["line"] if zi else "")
             return (0, pretty(str(line))) if line else (1, "")
         if col == 5:
-            return (0, zi["snr_primary"]) if zi else (1, 0.0)
+            if zi:
+                return (0, zi["snr_primary"])
+            rj = S.rejected.get(ida)
+            return (0, rj["snr"]) if rj else (1, 0.0)
         verdict = str(v.get("verdict", ""))
         rank = {"good": 0, "maybe": 1, "bad": 2}
         return (0, rank[verdict]) if verdict in rank else (1, 0)
@@ -3004,16 +3116,25 @@ class Inspector(QtWidgets.QMainWindow):
         # another line): marked with *, the alternative in the tooltip
         alt = (zi.get("line_lines_only") if zi and not v and
                zi.get("line_lines_only") not in (None, zi["line"]) else None)
-        vals = [str(ida), f"{t['flux_' + S.refband][k]:.1f}",
+        rk = S.rank.get(ida)
+        rj = S.rejected.get(ida) if zi is None else None
+        vals = [str(rk[0]) if rk else "",
+                str(ida), f"{t['flux_' + S.refband][k]:.1f}",
                 f"{float(z):.3f}" if z is not None else "",
                 f"{pzi[0]:.2f}" if pzi is not None else "",
-                (pretty(str(line)) + ("*" if alt else "")) if line else "",
-                f"{zi['snr_primary']:.0f}" if zi else "",
+                (pretty(str(line)) + ("*" if alt else "")) if line else (
+                    "✗ " + _reject_label(rj) if rj else ""),
+                f"{zi['snr_primary']:.0f}" if zi else (
+                    f"{rj['snr']:.0f}" if rj else ""),
                 str(v.get("verdict", ""))]
         odds = S.photoz_odds(ida, str(line), zi) if line else None
         for c, s in enumerate(vals):
             it = QtWidgets.QTableWidgetItem(s)
-            if c in (1, 2, 3, 5):
+            if rj is not None and c in (0, 5, 6):
+                it.setForeground(QtGui.QColor(T["muted"]))
+                it.setToolTip(_reject_tip(rj))
+            c -= 1                     # the columns after the rank
+            if c in (-1, 1, 2, 3, 5):
                 it.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignRight
                                     | QtCore.Qt.AlignmentFlag.AlignVCenter)
             if c == 3 and pzi is not None:
@@ -3044,7 +3165,7 @@ class Inspector(QtWidgets.QMainWindow):
                 f = it.font()
                 f.setBold(True)
                 it.setFont(f)
-            self.table.setItem(r, c, it)
+            self.table.setItem(r, c + 1, it)
 
     def _fill_table(self):
         self.table.setRowCount(len(self.order))
@@ -3406,6 +3527,13 @@ class Inspector(QtWidgets.QMainWindow):
                                else "single line", T["border"], T["text"]))
             if zi["ambiguous"] and not v:
                 chips.append(badge("AMBIGUOUS", T["accent2"], "#111"))
+        rk = S.rank.get(ida)
+        if rk:
+            chips.append(badge(f"#{rk[0]}", T["border"], T["text"]))
+        rj = S.rejected.get(ida) if not zi else None
+        if rj:
+            chips.append(badge("REJECTED: " + _reject_label(rj).upper(),
+                               T["bad"], "#111"))
         if v:
             chips.append(badge(f"{v['verdict'].upper()}", T[v["verdict"]]))
         conc = float(t["concentration"][k])
@@ -3433,6 +3561,9 @@ class Inspector(QtWidgets.QMainWindow):
             self.info.setToolTip(
                 "<pre>" + (zi.get("basis_detail", "") if zi else "")
                 + "</pre>")
+        if rj:
+            rows.append(f"<span style='color:{mut}'>"
+                        + _reject_tip(rj).replace(" — ", "<br>") + "</span>")
         pzi = S.photoz_of(ida)
         if pzi is not None:
             zp, z16, z84, zgrid, pz = pzi
@@ -3480,7 +3611,7 @@ class Inspector(QtWidgets.QMainWindow):
                 rows.append(f"<span style='color:{mut}'>lines (rolls)"
                             "</span> " + " · ".join(
                                 f"{r['wave']:.0f} Å <span style='color:"
-                                f"{mut}'>S/N {r['snr_min']:.0f}</span> "
+                                f"{mut}'>S/N {r[_snr_col(L)]:.0f}</span> "
                                 f"<span style='color:"
                                 f"{stc.get(str(r['status']), mut)}'>"
                                 f"{r['status']}</span>" for r in L))
@@ -3491,7 +3622,7 @@ class Inspector(QtWidgets.QMainWindow):
                             "</span> " + " · ".join(
                                 f"{w:.0f} Å <span style='color:{mut}'>S/N "
                                 f"{s:.0f}</span>" for w, s in
-                                zip(L["wave"], L["snr_min"])))
+                                zip(L["wave"], L[_snr_col(L)])))
         if v and str(v.get("comment", "")) not in ("", "--", "None"):
             rows.append(f"<span style='color:{mut}'>comment</span> "
                         f"{v['comment']}")
@@ -3550,7 +3681,7 @@ class Inspector(QtWidgets.QMainWindow):
                 vals = disp[::16, ::16]
             self._register_levels("dc", self.dc_img, vals, 8)
         # segmentation outline of the selected source
-        if y1 > y0 and x1 > x0:
+        if y1 > y0 and x1 > x0 and self.show_seg:
             seg = self.S.segm[y0:y1, x0:x1] == int(t["id"][k])
             from scipy.ndimage import binary_erosion
             edge = seg & ~binary_erosion(seg)
@@ -3796,10 +3927,47 @@ class Inspector(QtWidgets.QMainWindow):
             ti.setPos(x, y1 - 0.02 * (y1 - y0))
 
 
-def _rgb_array(images, x, y, half):
+def _snr_col(L):
+    """S/N column of a line table: the line's combined S/N if present."""
+    return "snr_line" if "snr_line" in L.colnames else "snr_min"
+
+
+REJECT_TEXT = {
+    "fragment": "fragment of a larger object (traces not separable)",
+    "masked": "line on masked (DQ) pixels",
+    "off_trace": "line light not centred on this source's trace",
+    "spike": "single-pixel spike (hot pixel / cosmic ray)",
+    "shared": "same detector feature in other sources' spectra",
+    "sideband": "light beside the trace too",
+    "structure": "unmodelled structure in the residual",
+    "contam_feature": "a neighbour's trace edge or feature",
+    "broad": "broader than a line",
+    "unconfirmed": "not confirmed by a second exposure",
+}
+
+
+def _reject_label(rj):
+    """Short flag for a rejected source in the source list."""
+    f = [x for x in str(rj["failed"]).split(",") if x]
+    first = f[0] if f else "rejected"
+    return {"off_trace": "off trace", "contam_feature": "contam",
+            "unconfirmed": "1 exp"}.get(first, first)
+
+
+def _reject_tip(rj):
+    f = [x for x in str(rj["failed"]).split(",") if x]
+    txt = "; ".join(REJECT_TEXT.get(x, x) for x in f)
+    if rj.get("fragment_of"):
+        txt += f" (part of source {rj['fragment_of']})"
+    return (f"rejected: strongest candidate at {rj['wave']:.0f} Å, "
+            f"S/N {rj['snr']:.1f} in one exposure — {txt}")
+
+
+def _rgb_array(images, x, y, half, stretch="log", levels=None):
     """8-bit RGB cutout, as in the PDF report's colour stamp."""
     from romangrism import plotting as pl_
-    return pl_.rgb_cutout(images, x, y, half)[0]
+    return pl_.rgb_cutout(images, x, y, half, stretch=stretch,
+                          levels=levels)[0]
 
 
 def _robust_range(vals, lo=0.5, hi=99.8, pad=0.15):

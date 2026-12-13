@@ -10,11 +10,27 @@ import numpy as np
 
 warnings.filterwarnings("ignore", module="asdf")
 
-# DQ bits we treat as unusable for fitting
+# DQ bits we treat as unusable: they are masked in detection, the coadds,
+# trace fitting, the forward model, extraction and the line search.
+# Besides DO_NOT_USE and the dead/hot/non-science classes this includes
+# WARM pixels (the inter-pixel-capacitance cross around a hot pixel is
+# flagged WARM, and in the grism data it looks like a compact emission
+# line), TELEGRAPH (unstable), missing gain/linearity calibration,
+# PERSISTENCE and OUTLIER.
 from roman_datamodels.dqflags import pixel as DQ
 
-BAD_DQ = (DQ.DO_NOT_USE | DQ.DEAD | DQ.HOT | DQ.NON_SCIENCE
-          | DQ.REFERENCE_PIXEL | DQ.OTHER_BAD_PIXEL)
+
+def _bits(*names):
+    v = 0
+    for n in names:
+        if hasattr(DQ, n):
+            v |= int(getattr(DQ, n))
+    return v
+
+
+BAD_DQ = _bits("DO_NOT_USE", "DEAD", "HOT", "WARM", "TELEGRAPH",
+               "NON_SCIENCE", "REFERENCE_PIXEL", "OTHER_BAD_PIXEL",
+               "NO_GAIN_VALUE", "NO_LIN_CORR", "PERSISTENCE", "OUTLIER")
 SAT_DQ = DQ.SATURATED
 
 

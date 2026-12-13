@@ -109,8 +109,11 @@ def main():
             print("no line redshift for IDs", missing, "(skipped)")
         items = [(i, S.zinfo[i]) for i in a.ids if i in S.zinfo]
     else:
-        items = sorted(S.zinfo.items(), key=lambda kv: (
-            "+" not in kv[1]["line"], -kv[1]["snr_primary"]))
+        # the GUI's candidate rank: line pairs, then confirmed single
+        # lines, ambiguous IDs and single-exposure lines, each by the S/N
+        # of the identifying line
+        items = sorted(S.zinfo.items(), key=lambda kv: S.rank.get(
+            kv[0], (10 ** 9, 0))[0])
         if a.n > 0:
             items = items[:a.n]
     if not items:

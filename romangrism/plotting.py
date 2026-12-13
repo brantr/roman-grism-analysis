@@ -240,6 +240,66 @@ def pick_rgb_bands(available):
     return r, g, bl
 
 
+def mode_sigma(img, step=3):
+    """(mode, sigma) of an image's pixel values: the mode from a smoothed
+    histogram of the finite, non-zero pixels, and sigma the rms about the
+    mode of the pixels within 2 rms of it (the rms from the median
+    absolute deviation)."""
+    v = np.asarray(img, np.float32)[::step, ::step]
+    v = v[np.isfinite(v) & (v != 0)]
+    if v.size < 100:
+        return 0.0, 1.0
+    med = float(np.median(v))
+    rms = 1.4826 * float(np.median(np.abs(v - med))) or float(np.std(v)) \
+        or 1.0
+    h, e = np.histogram(v, bins=64, range=(med - 4 * rms, med + 4 * rms))
+    hs = np.convolve(h, np.ones(5) / 5, mode="same")
+    j = int(np.clip(np.argmax(hs), 1, len(hs) - 2))
+    d = hs[j - 1] - 2 * hs[j] + hs[j + 1]
+    dj = 0.5 * (hs[j - 1] - hs[j + 1]) / d if d < 0 else 0.0
+    mode = float(0.5 * (e[j] + e[j + 1]) + np.clip(dj, -1, 1) * (e[1] - e[0]))
+    near = v[np.abs(v - mode) < 2 * rms]
+    sig = float(np.sqrt(np.mean((near - mode) ** 2))) if near.size else rms
+    return mode, (sig if np.isfinite(sig) and sig > 0 else rms)
+
+
+def log_levels(img, white_frac=0.1, pct=99.9):
+    """Black and white points of the logarithmic colour stretch for one
+    band: black = mode + 1 sigma (sigma from the pixels within 2 rms of
+    the mode); white = `white_frac` x the `pct` percentile of the
+    mode-subtracted image (the faintest of its brightest 0.1 % pixels),
+    at least 10 sigma above the mode. Returns (mode, black, white) in the
+    image's units."""
+    mode, sig = mode_sigma(img)
+    v = np.asarray(img, np.float32)[::3, ::3]
+    v = v[np.isfinite(v) & (v != 0)] - mode
+    top = float(np.percentile(v, pct)) if v.size else 10 * sig
+    white = max(white_frac * top, 10 * sig)
+    return mode, mode + sig, mode + white
+
+
+def rgb_log(images, levels=None, region=None):
+    """8-bit colour image (red = first image) with a logarithmic stretch of
+    each band between its own black and white points (`log_levels`):
+    value = log(x / black) / log(white / black) after subtracting the
+    mode, clipped to 0-1. `levels`: per band (mode, black, white), from the
+    full frames so cutouts match the full image; `region` (x0, x1, y0, y1)
+    restricts the output. Returns rgb [ny, nx, 3] uint8."""
+    if levels is None:
+        levels = [log_levels(im) for im in images]
+    out = []
+    for im, (mode, black, white) in zip(images, levels):
+        c = np.asarray(im if region is None else
+                       im[region[2]:region[3], region[0]:region[1]],
+                       np.float32)
+        c = np.nan_to_num(c, nan=mode) - mode
+        b, w = black - mode, white - mode
+        with np.errstate(invalid="ignore", divide="ignore"):
+            u = np.log(np.maximum(c, b) / b) / np.log(w / b)
+        out.append(np.clip(np.nan_to_num(u), 0, 1))
+    return (np.stack(out, -1) * 255 + 0.5).astype(np.uint8)
+
+
 def rgb_full(images, Q=6.0, smooth=0.9, stretch_sig=4.0):
     """8-bit colour image of whole frames (red = longest wavelength), as
     rgb_cutout but with a stretch set by the noise (stretch_sig x the mean
@@ -262,13 +322,19 @@ def rgb_full(images, Q=6.0, smooth=0.9, stretch_sig=4.0):
                                            1e-6), Q=Q)
 
 
-def rgb_cutout(images, x, y, half=24, Q=6.0, smooth=0.9):
+def rgb_cutout(images, x, y, half=24, Q=6.0, smooth=0.9, stretch="log",
+               levels=None):
     """8-bit colour cutout centred on (x, y) from three images in the same
     flux units (red = longest wavelength), Lupton et al. (2004) asinh
     stretch. A local background is removed per band and each band's black
     point is set at ~1 sigma of its own noise, so the noisier (redder)
     bands do not speckle the background; the stretch follows the source's
-    brightness. Returns (rgb [ny, nx, 3] uint8, (x0, x1, y0, y1))."""
+    brightness. Returns (rgb [ny, nx, 3] uint8, (x0, x1, y0, y1)).
+
+    stretch="log" (the default) uses instead the logarithmic stretch of
+    `rgb_log` with each band's black/white points from its whole frame
+    (`levels`, computed if not given), so every cutout has the same
+    stretch."""
     from astropy.stats import sigma_clipped_stats
     from astropy.visualization import make_lupton_rgb
     from scipy.ndimage import gaussian_filter
@@ -276,6 +342,9 @@ def rgb_cutout(images, x, y, half=24, Q=6.0, smooth=0.9):
     ix, iy = int(round(x)), int(round(y))
     y0, y1 = max(iy - half, 0), min(iy + half + 1, ny)
     x0, x1 = max(ix - half, 0), min(ix + half + 1, nx)
+    if stretch == "log":
+        return (rgb_log(images, levels, region=(x0, x1, y0, y1)),
+                (x0, x1, y0, y1))
     chans, sig = [], []
     for im in images:
         c = np.nan_to_num(np.asarray(im[y0:y1, x0:x1], float))
@@ -297,9 +366,10 @@ def rgb_cutout(images, x, y, half=24, Q=6.0, smooth=0.9):
 
 
 def plot_rgb(ax, images, x, y, half=24, bands=("R", "G", "B"), Q=6.0,
-             smooth=0.9, label=True):
+             smooth=0.9, label=True, stretch="log", levels=None):
     """Draw `rgb_cutout` on a matplotlib axis, with a 1" scale bar."""
-    rgb, (x0, x1, y0, y1) = rgb_cutout(images, x, y, half, Q, smooth)
+    rgb, (x0, x1, y0, y1) = rgb_cutout(images, x, y, half, Q, smooth,
+                                       stretch=stretch, levels=levels)
     ix, iy = int(round(x)), int(round(y))
     ax.imshow(rgb, origin="lower", interpolation="nearest",
               extent=[x0 - 0.5, x1 - 0.5, y0 - 0.5, y1 - 0.5])
@@ -382,7 +452,10 @@ def source_block(fig, spec, S, sid, zi, fs, rest=True, smooth=1,
     if v:
         flags.append(f"verdict: {v['verdict']}")
     method = "line pair" if zi["method"] == "line pair" else "single line"
-    head = (f"ID {sid}   ·   z = {z:.4f}  ({pretty(line)}, {method})")
+    rk = getattr(S, "rank", {}).get(sid)
+    head = ((f"#{rk[0]}   ·   " if rk else "")
+            + f"ID {sid}   ·   z = {z:.4f}  ({pretty(line)}, {method}, "
+            f"S/N {zi.get('snr_primary', float('nan')):.0f})")
     lc = LINE_COLORS.get(line.split("+")[0], "k")
     hax.text(0.0, 0.88, head, fontsize=1.25 * fs, fontweight="bold",
              color=lc, va="center", transform=hax.transAxes)
@@ -450,7 +523,9 @@ def source_block(fig, spec, S, sid, zi, fs, rest=True, smooth=1,
         ax_ = fig.add_subplot(st[j // ncol, j % ncol])
         if b == "RGB":
             plot_rgb(ax_, ims, S.xr[k0], S.yr[k0], half=half, bands=rgbb,
-                     label=False)
+                     label=False,
+                     levels=([S.rgb_levels(b) for b in rgbb]
+                             if hasattr(S, "rgb_levels") else None))
             ax_.set_title("RGB " + "/".join(x[1:] for x in rgbb),
                           fontsize=0.7 * fs, pad=0.2 * fs)
             rax = ax_
@@ -649,4 +724,5 @@ def _lines_of(S, sid):
     if S.lines is None:
         return [], []
     L = S.lines[S.lines["id"] == sid]
-    return list(L["wave"]), list(L["snr_min"])
+    col = "snr_line" if "snr_line" in L.colnames else "snr_min"
+    return list(L["wave"]), list(L[col])

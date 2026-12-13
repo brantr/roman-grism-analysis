@@ -180,7 +180,11 @@ def source_redshifts(C, specs, t0):
         w, f, e = combine_many([(specs[e_]["WAVE"][k], specs[e_]["FLAM"][k],
                                  specs[e_]["FLAM_ERR"][k]) for e_, k in ek])
         sg = L.source_sigma_rows(t0, t_id2k.get(sid, ek[0][1]))
-        prim = rows[np.argmax(rows["snr_min"])]
+        # the identifying line: the most significant one; its S/N is that
+        # of the line in all exposures that confirm it (snr_line), or the
+        # weakest exposure's S/N for products made before that column
+        scol = "snr_line" if "snr_line" in rows.colnames else "snr_min"
+        prim = rows[np.argmax(rows[scol])]
         hyps = score_hypotheses(w, f, e, float(prim["wave"]), sg)
         pair = str(rows["pair_id"][0]) if "pair_id" in rows.colnames else ""
         if "z=" in pair:
@@ -199,7 +203,8 @@ def source_redshifts(C, specs, t0):
                   if len(hyps) > 1 else np.inf)
         res[sid] = dict(z=best["z"], line=best["name"], method=best["method"],
                         lam_primary=float(prim["wave"]),
-                        snr_primary=float(prim["snr_min"]),
+                        snr_primary=float(prim[scol]),
+                        snr_primary_min=float(prim["snr_min"]),
                         n_lines=len(rows), hypotheses=hyps, rows=ek,
                         single_exposure=bool(rows["single_exposure"][0])
                         if "single_exposure" in rows.colnames else False,
@@ -286,3 +291,41 @@ def apply_photoz(res, photoz_of, dz=0.05, floor=1e-4):
         info["basis"], info["basis_detail"] = _basis(
             info["method"], best["name"], hyps, "", True)
     return changed
+
+
+# ------------------------------------------------------------ ranking
+RANK_TIERS = ("line pair", "single line, confirmed", "single line, ambiguous",
+              "single exposure", "rejected")
+
+
+def candidate_tier(info):
+    """Quality tier of a line source (0 = best): a line pair fixes the
+    redshift; then a single line confirmed in >= 2 exposures with an
+    unambiguous identification; then an ambiguous one; then a line seen in
+    a single exposure only."""
+    if info.get("method") == "line pair":
+        return 0
+    if info.get("single_exposure"):
+        return 3
+    return 2 if info.get("ambiguous") else 1
+
+
+def candidate_rank(zinfo, rejected=None):
+    """Rank (1 = best candidate) of every source with a confirmed line, by
+    tier and then by the S/N of the identifying line; sources with only
+    rejected candidates (`rejected`: id -> S/N, or id -> (number of failed
+    tests, S/N)) follow, those closest to passing first. Returns
+    {id: (rank, tier)}."""
+    good = sorted(zinfo, key=lambda i: (candidate_tier(zinfo[i]),
+                                        -float(zinfo[i].get("snr_primary",
+                                                            0.0)), i))
+    out = {i: (r + 1, candidate_tier(zinfo[i])) for r, i in enumerate(good)}
+    def key(i):
+        v = rejected[i]
+        nf, snr = (v if isinstance(v, (tuple, list)) else (0, v))
+        return (int(nf), -float(snr), i)
+    rej = sorted((i for i in (rejected or {}) if i not in out), key=key)
+    n = len(out)
+    for r, i in enumerate(rej):
+        out[i] = (n + r + 1, len(RANK_TIERS) - 1)
+    return out

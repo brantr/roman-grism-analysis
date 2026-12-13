@@ -681,10 +681,18 @@ def run_lines(args):
         if not found:
             continue
         C = L.confirm_multi(found, names)
+        Rj = L.rejected_table(found, names, C)
+        Rj.meta["GROUP"] = gname
+        Rj.write(os.path.join(args.outdir, f"rejected_{gname}{sfx}.fits"),
+                 overwrite=True)
+        nfrag = len(set(int(r.get("fragment_of", 0)) and int(A["ID"][r["k"]])
+                        for res, A, _ in found for r in res) - {0})
         C.meta["GROUP"] = gname
         C.meta["NEXP"] = len(found)
-        C.meta["NOTE"] = ("passes all tests (S/N>5, not broad, clean "
-                          "sideband, local structure<1.5) in >=2 exposures "
+        C.meta["NOTE"] = ("passes all tests (S/N>5 after empirical noise "
+                          "scaling, not broad, clean sideband, local "
+                          "structure<1.5, centred on the source's trace, "
+                          "<30% masked, not a fragment) in >=2 exposures "
                           "within 25 A" if len(found) > 1 else
                           "single exposure: S/N>=7 and all tests; "
                           "NOT confirmed")
@@ -702,7 +710,9 @@ def run_lines(args):
             f"{len(gal)} lines in "
             f"{len(set(gal['id'])) if len(gal) else 0} galaxies, "
             f"{sum(1 for v in set(gal['pair_id']) if v) if len(gal) else 0}"
-            f" with a line pair; {len(C) - len(gal)} in stars")
+            f" with a line pair; {len(C) - len(gal)} in stars; "
+            f"{len(Rj)} source(s) with only rejected candidates "
+            f"({nfrag} fragment(s) of larger objects)")
 
 
 SIZE_CLASSES = (("compact", 0.0, 1.31), ("small", 1.31, 2.0),
@@ -830,8 +840,10 @@ def run_limits(args):
                                   sg_of[int(r["id"])], float(r["wave"]))
                   for r in C]
             F = Table()
-            for c in ("id", "wave", "snr_min", "is_star", "pair_id"):
-                F[c] = C[c]
+            for c in ("id", "wave", "snr_line", "snr_min", "is_star",
+                      "pair_id"):
+                if c in C.colnames:
+                    F[c] = C[c]
             F["flux"] = [f[0] for f in fx]
             F["flux_err"] = [f[1] for f in fx]
             F["snr_combined"] = [f[0] / f[1] if f[1] > 0 else np.nan
