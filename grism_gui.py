@@ -855,7 +855,9 @@ class Inspector(QtWidgets.QMainWindow):
         hdr = self.table.horizontalHeaderItem(0)
         hdr.setToolTip("candidate rank (1 = best): line pairs, then single "
                        "lines confirmed in >= 2 exposures, ambiguous "
-                       "identifications and single-exposure lines, each by "
+                       "identifications, lines whose source is ambiguous "
+                       "(overlapping traces, marked ?) and single-exposure "
+                       "lines, each by "
                        "the S/N of the identifying line; sources whose line "
                        "candidates were all rejected come last (flagged)")
         self.table.horizontalHeaderItem(6).setToolTip(
@@ -3122,7 +3124,9 @@ class Inspector(QtWidgets.QMainWindow):
                 str(ida), f"{t['flux_' + S.refband][k]:.1f}",
                 f"{float(z):.3f}" if z is not None else "",
                 f"{pzi[0]:.2f}" if pzi is not None else "",
-                (pretty(str(line)) + ("*" if alt else "")) if line else (
+                (pretty(str(line)) + ("*" if alt else "")
+                 + (" ?" if zi and zi.get("alt_sources") else ""))
+                if line else (
                     "✗ " + _reject_label(rj) if rj else ""),
                 f"{zi['snr_primary']:.0f}" if zi else (
                     f"{rj['snr']:.0f}" if rj else ""),
@@ -3530,6 +3534,8 @@ class Inspector(QtWidgets.QMainWindow):
         rk = S.rank.get(ida)
         if rk:
             chips.append(badge(f"#{rk[0]}", T["border"], T["text"]))
+        if zi and zi.get("alt_sources"):
+            chips.append(badge("SOURCE AMBIGUOUS", T["accent2"], "#111"))
         rj = S.rejected.get(ida) if not zi else None
         if rj:
             chips.append(badge("REJECTED: " + _reject_label(rj).upper(),
@@ -3564,6 +3570,16 @@ class Inspector(QtWidgets.QMainWindow):
         if rj:
             rows.append(f"<span style='color:{mut}'>"
                         + _reject_tip(rj).replace(" — ", "<br>") + "</span>")
+        if zi and zi.get("alt_sources"):
+            rows.append(f"<span style='color:{mut}'>the line lies where this "
+                        "source's trace overlaps those of "
+                        + ", ".join(str(v) for v in zi["alt_sources"][:6])
+                        + " (within 1 px): with one roll it may belong to "
+                        "one of them</span>")
+        if zi and zi.get("in_parent"):
+            rows.append(f"<span style='color:{mut}'>part of source "
+                        f"{zi['in_parent']} (deblended piece; the line is on "
+                        "this piece's own trace)</span>")
         pzi = S.photoz_of(ida)
         if pzi is not None:
             zp, z16, z84, zgrid, pz = pzi
@@ -3937,6 +3953,8 @@ REJECT_TEXT = {
     "masked": "line on masked (DQ) pixels",
     "off_trace": "line light not centred on this source's trace",
     "spike": "single-pixel spike (hot pixel / cosmic ray)",
+    "elongated": "longer along the dispersion than the source (zeroth "
+                 "order or trace edge)",
     "shared": "same detector feature in other sources' spectra",
     "sideband": "light beside the trace too",
     "structure": "unmodelled structure in the residual",

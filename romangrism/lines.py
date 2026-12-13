@@ -105,7 +105,7 @@ def find_lines(wave, flux, err, sigma_rows=1.5, nsig=5.0, edge_A=150.0,
             lam = float(wave[j])
         d = dict(row=int(j), wave=lam, snr=float(s[j]), amp=float(amp[j]),
                  cont=float(cont[j]), snr_broad=float(snr_b[j] / scale),
-                 broad=bool(snr_b[j] / scale > s[j]),
+                 broad=bool(snr_b[j] / scale > BROAD_RATIO * s[j]),
                  snr_formal=float(s[j] * scale), noise_scale=float(scale))
         if contam is not None:
             lo_, hi_ = max(j - 4, 0), min(j + 5, len(contam))
@@ -139,12 +139,13 @@ def find_lines(wave, flux, err, sigma_rows=1.5, nsig=5.0, edge_A=150.0,
                                if np.isfinite(samp[j]) and amp[j] > 0
                                else 0.0)
         out.append(d)
-    # a narrow peak on the flank of a broad feature is part of it
+    # a narrow peak on the flank of a stronger broad feature is part of it
     for d in out:
         if d["broad"]:
             continue
         for b in out:
-            if b["broad"] and abs(b["row"] - d["row"]) <= (
+            if b["broad"] and b["snr_broad"] > d["snr"] and abs(
+                    b["row"] - d["row"]) <= (
                     min_sep_rows + 3 * broad_factor * sigma_rows / 2):
                 d["broad"] = True
                 d["near_broad"] = True
@@ -153,6 +154,7 @@ def find_lines(wave, flux, err, sigma_rows=1.5, nsig=5.0, edge_A=150.0,
 
 
 EDGE_SHIFT_ROWS = 2.0   # trace-position error allowed for neighbours' edges
+BROAD_RATIO = 1.2       # broad: S/N with a 4x wider kernel > 1.2 x S/N
 
 
 def noise_scale(snr, wave, lam_range, edge_A=150.0):
@@ -257,6 +259,7 @@ def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0,
     sp = os.path.join(outdir, f"segm_{p.get('group', '')}.fits")
     frag = find_fragments(t, A, segm=fits.getdata(sp)
                           if os.path.exists(sp) else None)
+    id_row = {int(v): i for i, v in enumerate(t["id"])}
     res = []
     for k in range(len(A)):
         sg = source_sigma_rows(t, k)
@@ -279,12 +282,37 @@ def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0,
             c.update(profile_test(Rm, bad, float(x), float(y), sg, wk,
                                   err=g.err))
             c["coverage"] = line_coverage(A["COVERAGE"][k], c["row"], sg)
+            c["halfwidth"] = wk
+            c["src_h"] = float(t["bbox_ymax"][k] - t["bbox_ymin"][k] + 1)
             c["fragment_of"] = frag.get(k, 0)
+            if c["fragment_of"]:
+                # a piece of a larger object keeps a line only where the
+                # line is clearly on its own trace, not the parent's
+                kp = id_row.get(c["fragment_of"])
+                fx = c.get("feat_x", np.nan)
+                if kp is not None and np.isfinite(fx):
+                    xp, _ = trace_xy(t, kp, mdl,
+                                     float(y) - float(t["y"][kp])
+                                     - _lo(t, kp, mdl),
+                                     float(t["fm_xshift"][kp]))
+                    d_own, d_par = abs(fx - float(x)), abs(fx - float(xp))
+                    c["parent_dx"] = float(d_par)
+                    if d_own <= max(SHARED_OWN_PX, 0.4 * wk) and \
+                            d_par - d_own >= SHARED_MARGIN_PX:
+                        c["in_parent"] = c["fragment_of"]
+                        c["fragment_of"] = 0
             res.append(c)
     # candidates are found down to S/N 4 for the shared-position test only
-    flag_shared(res)
+    flag_shared(res, ids=A["ID"])
     res = [r for r in res if r["snr"] >= nsig]
     return res, A, t
+
+
+def _lo(t, i, models):
+    """Row offset of the trace's r' = 0 from the source row."""
+    from .trace import eval_poly
+    return float(eval_poly(models["lo"], [float(t["x"][i])],
+                           [float(t["y"][i])])[0])
 
 
 def trace_halfwidth(t, i):
@@ -339,6 +367,44 @@ def profile_test(Rm, bad, x, y, sigma_rows, w, err=None):
     out["line_offset"] = (float((pos * dx).sum() / pos.sum() / w)
                           if pos.sum() > 0 else np.nan)
     out["masked_frac"] = float(nbad[own].sum() / (own.sum() * (y1 - y0)))
+    # the feature's own position across the dispersion (detector x),
+    # independent of which trace it is measured on: centroid of the
+    # positive light within 3 px of the brightest column near the trace
+    near = np.abs(dx) <= w + 2
+    if near.any() and np.isfinite(prof[near]).any():
+        jc = np.where(near)[0][int(np.argmax(prof[near]))]
+        sel = np.abs(cols - cols[jc]) <= 3
+        pp = np.clip(prof[sel], 0, None)
+        out["feat_x"] = (float((pp * cols[sel]).sum() / pp.sum())
+                         if pp.sum() > 0 else float(cols[jc]))
+    # extent along the dispersion: the line image has the source's own
+    # size; a zeroth order (compact but spread ~15 rows by the prism) or a
+    # trace edge is much longer. rms (rows) of the light in the own window
+    # above 20 % of its peak, within +-(4 sigma + 10) rows
+    hy = int(np.ceil(4 * sigma_rows)) + 10
+    ya2, yb2 = max(yi - hy, 0), min(yi + hy + 1, ny)
+    xo0, xo1 = max(int(np.floor(x - w)), 0), min(int(np.ceil(x + w)) + 1, nx)
+    if yb2 > ya2 and xo1 > xo0:
+        py_ = Rm[ya2:yb2, xo0:xo1].sum(1).astype(float)
+        if py_.max() > 0:
+            jp = int(np.argmax(py_))
+            # contiguous run around the peak above 20 % of it
+            lo_, hi_ = jp, jp
+            while lo_ > 0 and py_[lo_ - 1] > 0.2 * py_[jp]:
+                lo_ -= 1
+            while hi_ < len(py_) - 1 and py_[hi_ + 1] > 0.2 * py_[jp]:
+                hi_ += 1
+            seg = py_[lo_:hi_ + 1]
+            yy = np.arange(lo_, hi_ + 1)
+            mu = float((seg * yy).sum() / seg.sum())
+            out["extent_rows"] = float(np.sqrt((seg * (yy - mu) ** 2).sum()
+                                               / seg.sum()))
+            out["extent_len"] = int(hi_ - lo_ + 1)
+            # asymmetry of the run about its peak: a line image is roughly
+            # symmetric; a zeroth order (slow rise, sharp cut-off) or a
+            # trace edge is not
+            out["asym"] = (float(abs((jp - lo_) - (hi_ - jp)) / (hi_ - lo_))
+                           if hi_ > lo_ else 0.0)
     # sharpness: the brightest pixel near the line over the mean of its
     # four neighbours. The PSF spreads a real line over several pixels
     # (ratio ~1.5-3); an unflagged hot pixel or a cosmic ray is a single
@@ -453,7 +519,7 @@ def touching_segments(t, segm=None):
     return out
 
 
-def passes(r, side_snr=3.0, side_ratio=0.3, struct=1.5, contam_feat=0.5):
+def passes(r, side_snr=3.0, side_ratio=0.3, struct=2.0, contam_feat=0.15):
     return not failed_tests(r, side_snr, side_ratio, struct, contam_feat)
 
 
@@ -461,11 +527,11 @@ def passes(r, side_snr=3.0, side_ratio=0.3, struct=1.5, contam_feat=0.5):
 # failing only these in one roll angle can be vindicated by another roll,
 # where the dispersion direction (and so the contamination) differs
 CONTAM_TESTS = ("sideband", "structure", "contam_feature", "shared",
-                "fragment", "masked", "off_trace", "spike")
+                "fragment", "masked", "off_trace", "spike", "elongated")
 
 
-def failed_tests(r, side_snr=3.0, side_ratio=0.3, struct=1.5,
-                 contam_feat=0.5):
+def failed_tests(r, side_snr=3.0, side_ratio=0.3, struct=2.0,
+                 contam_feat=0.15):
     """Names of the rejection tests a candidate fails ([] = passes)."""
     out = []
     if r["broad"]:
@@ -484,17 +550,21 @@ def failed_tests(r, side_snr=3.0, side_ratio=0.3, struct=1.5,
         out.append("masked")
     if r.get("sharpness", 0.0) > MAX_SHARPNESS:
         out.append("spike")
+    if r.get("extent_len", 0) - r.get("src_h", np.inf) > MAX_EXTRA_LEN:
+        out.append("elongated")
     of = r.get("own_frac", 1.0)
-    lo = r.get("line_offset", 0.0)
-    if not (np.isfinite(of) and of >= MIN_OWN_FRAC
-            and np.isfinite(lo) and abs(lo) <= MAX_OFFSET):
+    fdx = abs(r.get("feat_x", r.get("xdet", 0.0)) - r.get("xdet", 0.0))
+    if not (np.isfinite(of) and of >= MIN_OWN_FRAC and np.isfinite(fdx)
+            and fdx <= max(SHARED_OWN_PX, 0.4 * r.get("halfwidth", 0.0))):
         out.append("off_trace")
     return out
 
 
-MIN_COVERAGE = 0.7     # good-pixel fraction of the profile at the line
-MIN_OWN_FRAC = 2 / 3   # own window >= 2 x either side window
-MAX_OFFSET = 0.6       # centroid within 0.6 trace half-widths
+MIN_COVERAGE = 0.5     # good-pixel fraction of the profile at the line
+MAX_EXTRA_LEN = 5      # line longer (rows) than its source's height + 5:
+                       # a zeroth order (~15 rows) or a trace edge
+MIN_OWN_FRAC = 0.5     # own window holds at least as much line light as
+                       # either side window
 MAX_SHARPNESS = 5.0    # peak pixel / mean of its 4 neighbours
 SPIKE_PIX_SNR = 6.0    # ... tested only where that pixel alone is > 6 sigma
 
@@ -521,7 +591,14 @@ def candidates_table(res, A, name):
                          line_offset=float(r.get("line_offset", np.nan)),
                          coverage=float(r.get("coverage", 1.0)),
                          fragment_of=int(r.get("fragment_of", 0)),
+                         in_parent=int(r.get("in_parent", 0)),
+                         extent_rows=float(r.get("extent_rows", np.nan)),
+                         extent_len=int(r.get("extent_len", 0)),
+                         asym=float(r.get("asym", np.nan)),
                          sharpness=float(r.get("sharpness", np.nan)),
+                         feat_dx=float(r.get("feat_x", np.nan) - r["xdet"]),
+                         alt_sources=",".join(str(v) for v in
+                                              r.get("alt_sources", [])),
                          broad=bool(r["broad"]), passes=not f,
                          failed=",".join(f)))
     T = Table(rows=rows) if rows else Table(names=("id", "wave", "snr",
@@ -564,7 +641,36 @@ def rejected_table(found, names, C):
     return Table(rows=rows)
 
 
-def flag_shared(res, dx=4.0, dy=8.0, min_snr=4.0):
+def resolve_ambiguous(rows, dx=4.0, dy=8.0):
+    """A line on traces that cannot be told apart is confirmed for each of
+    their sources; keep it once, for the source whose trace it is closest
+    to (then the highest S/N), and list the others in `alt_sources`."""
+    drop = set()
+    for i, r in enumerate(rows):
+        if i in drop or not r.get("alt_sources"):
+            continue
+        alts = {int(v) for v in r["alt_sources"].split(",") if v}
+        grp = [i] + [j for j, q in enumerate(rows) if j != i
+                     and j not in drop and q["id"] in alts
+                     and abs(q["xdet_first"] - r["xdet_first"]) < dx
+                     and abs(q["ydet_first"] - r["ydet_first"]) < dy]
+        if len(grp) < 2:
+            continue
+        def key(j):
+            fd = rows[j].get("feat_dist", np.nan)
+            return (fd if np.isfinite(fd) else 99.0, -rows[j]["snr_line"])
+        best = min(grp, key=key)
+        allids = set()
+        for j in grp:
+            allids |= {rows[j]["id"]} | {int(v) for v in str(
+                rows[j].get("alt_sources", "")).split(",") if v}
+        rows[best]["alt_sources"] = ",".join(
+            str(v) for v in sorted(allids - {rows[best]["id"]}))
+        drop |= set(grp) - {best}
+    return [r for j, r in enumerate(rows) if j not in drop]
+
+
+def flag_shared(res, dx=8.0, dy=8.0, min_snr=4.0, ids=None):
     """Count, for each candidate, the candidates of *other* sources at the
     same detector position (|dx| < dx, |dy| < dy). A real line belongs to
     one source; a feature fixed on the detector (dispersed diffraction
@@ -578,21 +684,45 @@ def flag_shared(res, dx=4.0, dy=8.0, min_snr=4.0):
     ok = np.array([r["snr"] >= min_snr for r in res])
     tree = cKDTree(xy[ok])
     idx_ok = np.where(ok)[0]
-    def centred(r):
-        of, lo = r.get("own_frac", 1.0), r.get("line_offset", 0.0)
-        return (np.isfinite(of) and of >= MIN_OWN_FRAC and np.isfinite(lo)
-                and abs(lo) <= MAX_OFFSET)
+    def dist(r):
+        """Distance (px, across the dispersion) of the feature from the
+        candidate's own trace."""
+        fx = r.get("feat_x", np.nan)
+        return abs(fx - r["xdet"]) if np.isfinite(fx) else np.inf
 
     for i, r in enumerate(res):
         nb = [idx_ok[j] for j in tree.query_ball_point(xy[i], r=1.0)]
         others = [res[j] for j in nb if ks[j] != ks[i]]
         r["n_shared"] = len(others)
-        # a feature on overlapping traces belongs to the source whose trace
-        # it is centred on, if that is the only one
-        if others and centred(r) and not any(centred(o) for o in others):
-            r["n_shared"] = 0
+        if not others:
+            continue
+        # a real line lies on every trace that overlaps it; it belongs to
+        # the source whose trace it is centred on, provided that trace is
+        # clearly closer to it than any other (the traces are
+        # distinguishable). Otherwise it cannot be attributed.
+        d0 = dist(r)
+        d1 = min(dist(o) for o in others)
+        if d0 > max(SHARED_OWN_PX, 0.4 * r.get("halfwidth", 0.0)):
+            continue                      # centred on another trace
+        if d1 - d0 >= SHARED_MARGIN_PX:
+            r["n_shared"] = 0             # clearly this trace's
             r["owner_of_shared"] = len(others)
+            continue
+        # traces that overlap within the margin cannot be told apart with
+        # one roll angle. The line is kept once, on the trace closest to
+        # it (then the strongest extraction), flagged with the other
+        # sources it may belong to; a second roll resolves it.
+        # (each such source keeps it here; `confirm_multi` keeps one)
+        close = [o for o in others if dist(o) - d0 < SHARED_MARGIN_PX]
+        r["n_shared"] = 0
+        if ids is not None:
+            r["alt_sources"] = sorted({int(ids[o["k"]]) for o in close}
+                                      - {int(ids[r["k"]])})
     return res
+
+
+SHARED_OWN_PX = 1.5      # feature within 1.5 px of the owner's trace ...
+SHARED_MARGIN_PX = 1.0   # ... and >= 1 px closer to it than to any other
 
 
 def confirm_multi(found, names, dwave=25.0, single_snr=7.0):
@@ -670,6 +800,11 @@ def confirm_multi(found, names, dwave=25.0, single_snr=7.0):
                 line_offset=float(max(abs(c[1].get("line_offset", 0.0))
                                       for c in cl)),
                 coverage=float(min(c[1].get("coverage", 1.0) for c in cl)),
+                alt_sources=",".join(str(v) for v in sorted(set().union(
+                    *[set(c[1].get("alt_sources", [])) for c in cl]))),
+                feat_dist=float(np.mean([abs(c[1].get("feat_x", np.nan)
+                                             - c[1]["xdet"]) for c in cl])),
+                in_parent=int(max(c[1].get("in_parent", 0) for c in cl)),
                 exposures=",".join(names[c[0]] for c in cl),
                 single_exposure=bool(N == 1),
                 width_rows=float(cl[0][1]["sig"]),
@@ -687,6 +822,7 @@ def confirm_multi(found, names, dwave=25.0, single_snr=7.0):
                     point_like(src)[k]),
                 z_if_Ha=float(w.mean() / LINES["Ha"] - 1),
                 z_if_OIII=float(w.mean() / LINES["[OIII]"] - 1)))
+    rows = resolve_ambiguous(rows)
     C = Table(rows=rows) if rows else Table(names=("id", "wave", "snr_min"))
     if len(C):
         pz = {}

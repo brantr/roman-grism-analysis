@@ -793,3 +793,65 @@ Results:
   flux measurement to ~10 %. The old flux measurement took the largest
   amplitude within ±2 rows, which biased faint fluxes high; it now uses
   the amplitude at the line.
+
+## Recovering real lines: injection test and track audit (December 2026)
+
+The purity tests above left 8 line galaxies on the test data. To see how
+many real lines they lose, `scripts/inject_lines.py` put 400 lines, with
+each source's own morphology, into the real exposures at known
+wavelengths and fluxes, and the pipeline was rerun from `model`.
+
+| expected S/N (worst exposure) | n | confirmed, first purity tests | confirmed now |
+|---|---|---|---|
+| 5–7 | 37 | 8 % | 22 % |
+| 7–10 | 48 | 31 % | 60 % |
+| 10–15 | 67 | 21 % | 69 % |
+| 15–25 | 71 | 30 % | 77 % |
+| > 25 | 110 | 24 % | 83 % |
+
+Another 38 lines (about 10 %) are now kept on an overlapping trace that
+lists the true source in `alt_sources`. Only 2 of 400 went to a wrong
+source without that note.
+
+What was wrong:
+
+- **`shared`** rejected most real lines. A real line lies on every trace
+  that crosses it, and with ~4800 sources on one detector a pixel has
+  ~0.75 other traces within ±1 px, so a real line was nearly always
+  "shared". The line now goes to the trace it is centred on if that is ≥ 1
+  px closer than any other. If not, the traces cannot be told apart with
+  one roll: the line is kept once, flagged with the alternatives, and a
+  second roll resolves it.
+- **`structure`** at 1.5 rejected bright real lines. Only 1 % of injected
+  lines have structure > 2, against 80 % of all candidates on the real
+  data. The threshold is now 2.
+- **`masked`** at 0.7 coverage was too strict once WARM pixels are masked
+  (the hot-pixel crosses it was guarding against are masked now): 0.5.
+- **`off_trace`** used the centroid of the light within ±2 half-widths,
+  which is noisy for large galaxies. It now uses the feature's own
+  position (the centroid within 3 px of its brightest column).
+- **`fragment`** now keeps a line on a deblended piece when the line is
+  clearly on the piece's own trace, not the parent's.
+- **`broad`** needed S/N(4× kernel) > S/N; now > 1.2 × S/N.
+- **`contam_feature`** was tightened from 0.5 to 0.15: 0.7 % of injected lines
+  have a ratio > 0.1, while the trace-edge artefacts in the simulation
+  have 0.17–0.7.
+- A new test, **`elongated`**, rejects features more than 5 rows longer
+  than their source is tall (1 % of injected lines). On the real data
+  these have a slow rise over ~15 rows and a sharp end and lie in the top
+  third of the detector, where zeroth orders of sources above the field
+  (dy ≈ −1384 rows) land. They are most likely those zeroth orders.
+
+Result on the test data: **22 lines in 20 galaxies** (was 8). On the
+simulated second roll: 27 lines, 20 of them injected; of the other 7,
+about half are injected lines kept on an overlapping trace.
+
+**Track audit** (`scripts/audit_tracks.py`): of the ~170 000 track rows
+in each exposure, 79 % are explained by the model of a catalog source and
+13 % are under-modelled (a source whose grism flux exceeds the prediction
+from its direct-image colours). 1.5 % have no catalog source: mostly
+pieces of light inside another source's segment (blends whose model puts
+the light elsewhere), a few undetected faint sources, and one track from a
+source off the detector edge. 4.8 % are detector-column artefacts at the
+detector edges. Of 378 tracks with S/N > 20, 298 are modelled and 56
+under-modelled; 14 have no source, 11 of them blends.

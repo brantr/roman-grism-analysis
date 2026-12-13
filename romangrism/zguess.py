@@ -204,6 +204,12 @@ def source_redshifts(C, specs, t0):
         res[sid] = dict(z=best["z"], line=best["name"], method=best["method"],
                         lam_primary=float(prim["wave"]),
                         snr_primary=float(prim[scol]),
+                        alt_sources=sorted({int(v) for a in (
+                            rows["alt_sources"] if "alt_sources"
+                            in rows.colnames else []) for v in
+                            str(a).split(",") if v.strip().isdigit()}),
+                        in_parent=int(max(rows["in_parent"])) if
+                        "in_parent" in rows.colnames else 0,
                         snr_primary_min=float(prim["snr_min"]),
                         n_lines=len(rows), hypotheses=hyps, rows=ek,
                         single_exposure=bool(rows["single_exposure"][0])
@@ -295,18 +301,22 @@ def apply_photoz(res, photoz_of, dz=0.05, floor=1e-4):
 
 # ------------------------------------------------------------ ranking
 RANK_TIERS = ("line pair", "single line, confirmed", "single line, ambiguous",
-              "single exposure", "rejected")
+              "source ambiguous (overlapping traces)", "single exposure",
+              "rejected")
 
 
 def candidate_tier(info):
     """Quality tier of a line source (0 = best): a line pair fixes the
     redshift; then a single line confirmed in >= 2 exposures with an
-    unambiguous identification; then an ambiguous one; then a line seen in
-    a single exposure only."""
+    unambiguous identification; then an ambiguous one; then a line on
+    traces that overlap another source's (it may be that source's); then
+    a line seen in a single exposure only."""
+    if info.get("single_exposure"):
+        return 4
+    if info.get("alt_sources"):
+        return 3
     if info.get("method") == "line pair":
         return 0
-    if info.get("single_exposure"):
-        return 3
     return 2 if info.get("ambiguous") else 1
 
 

@@ -368,15 +368,16 @@ must pass every one of these tests:
 
 | test | why |
 |---|---|
-| S/N > 5 after the empirical noise scaling (below), width consistent with the PSF, not on the flank of a broad feature | not noise, not a broad continuum bump |
+| S/N > 5 after the empirical noise scaling (below), width consistent with the PSF (`broad`: S/N with a 4× wider kernel < 1.2 × S/N), not on the flank of a stronger broad feature | not noise, not a broad continuum bump |
 | clean sideband | not a neighbour's line leaking into the aperture |
-| structure map < 1.5 at the detector position | not on a bright-star ghost or spike |
-| contamination-feature ratio < 0.5, including a neighbour's trace switching on or off within a line width + 6 rows | not a residual of a neighbour's model, in particular of its sharp trace ends |
-| `n_shared == 0`, unless the feature is centred on this source's trace only | no other source has a "line" at the same detector pixel (persistence, ghosts, zeroth orders); where traces overlap, the feature goes to the trace it is centred on |
-| **centred on the trace** (`off_trace`): in the 2D residual, the line's own window (± the source's half-width) holds ≥ 2× the light of either window beside it, and the centroid is within 0.6 half-widths | the line belongs to this source, not to blank sky or a neighbour's trace |
-| **not a fragment** (`fragment`): the source's segment does not touch a brighter one whose trace overlaps it, or whose light dominates its extraction window | a piece of a large galaxy cannot claim the galaxy's lines |
-| **coverage ≥ 0.7** (`masked`): at most 30 % of the source profile is masked (DQ) at the line's rows | not a "line" made at the edge of masked pixels |
+| structure map < 2 at the detector position | not on a bright-star ghost or spike |
+| contamination-feature ratio < 0.15, including a neighbour's trace switching on or off within a line width + 6 rows | not a residual of a neighbour's model, in particular of its sharp trace ends |
+| **on this source's trace** (`off_trace`): the feature's centre across the dispersion is within max(1.5 px, 0.4 × the source's half-width) of the trace, and the source's own window holds at least as much line light as either window beside it | the line belongs to this source, not to blank sky or a neighbour's trace |
+| **attributable** (`shared`): where other sources' traces overlap the feature, it goes to the trace it is centred on if that trace is ≥ 1 px closer than any other; if several traces are within 1 px, it is kept once (closest trace, then highest S/N) with the other sources in `alt_sources` | a real line lies on every trace that crosses it; with one roll angle, traces closer than ~1 px cannot be told apart |
+| **not a fragment** (`fragment`): on a source whose segment touches a brighter one with an overlapping trace, the line must be on the piece's own trace (as above) and ≥ 1 px farther from the parent's; it is then kept with `in_parent` | a piece of a large galaxy cannot claim the galaxy's lines |
+| **coverage ≥ 0.5** (`masked`): at most half the source profile is masked (DQ) at the line's rows | not a "line" made at the edge of masked pixels |
 | **not a spike** (`spike`): the brightest pixel is not > 5× the mean of its four neighbours (tested where it alone is > 6σ) | not an unflagged hot pixel or cosmic ray (these repeat in exposures at the same pointing) |
+| **not elongated** (`elongated`): the feature is at most 5 rows longer along the dispersion than its source's segment is tall | not a zeroth order (~15 rows: slow rise, sharp end) of a source outside the field, or a trace edge |
 | inside the measured trace edges | not an edge-of-throughput artefact |
 | seen in ≥ 2 exposures at the same wavelength | real, not a cosmic ray |
 
@@ -402,6 +403,17 @@ PERSISTENCE or OUTLIER are masked everywhere: source detection, the
 coadds, trace fitting, the forward model, extraction and the line search.
 WARM matters: the cross of pixels around a hot pixel is flagged WARM, and
 in grism data it looks like a compact emission line.
+
+**How the tests were tuned.** `scripts/inject_lines.py` adds emission
+lines, with each source's own morphology, to the real grism exposures at
+known wavelengths and fluxes. The pipeline is then rerun from `model` on
+the copy, and `--score` reports recovery against the expected S/N and
+which tests rejected the missed lines. With 400 injected lines on the test
+data, the earlier tests confirmed only 25 % of lines with expected
+S/N > 25; most were rejected because the line also appeared on overlapping
+traces. With the tests above, 60–85 % are confirmed on their own source
+(by expected S/N 7–10 up to > 25), and another 10 % are kept on an
+overlapping trace that lists the true source in `alt_sources`.
 
 **Rejected sources.** `rejected_<group>.fits` lists every source whose
 candidates all failed, with its candidate closest to passing (fewest failed
@@ -787,6 +799,36 @@ python grism_gui.py -i data/L2_sim/combined -o outputs_tworoll --group wfi01_pa1
 
 See `docs/findings.md` for what this simulation does and does not test.
 
+**Testing the line search with known lines.** `scripts/inject_lines.py`
+adds lines with each source's own morphology to a copy of the real grism
+exposures and scores what the line search finds:
+
+```bash
+python scripts/inject_lines.py -i data/L2 -o outputs --out data/L2_inj --n 400
+cp -r outputs outputs_inj
+for s in model extract lines limits; do
+  python grism_extract.py $s -i data/L2_inj -o outputs_inj
+done
+python scripts/inject_lines.py --score -i data/L2_inj -o outputs_inj
+```
+
+**Auditing the grism tracks.** `scripts/audit_tracks.py` finds every
+bright spectral track in each grism exposure (S/N > 5 in boxes 41 rows ×
+3 columns, at least 60 rows long) and judges it in 120-row pieces: the
+catalog source whose predicted trace runs along it and the fraction of its
+light the forward model explains (*modelled*, *under-modelled* < 50 %,
+*over-modelled* > 200 %). A piece with no source gets a reason: *off
+detector* (its source would be outside the field), *no direct coverage*,
+*in a segment* (direct-image light inside another source's segment: a
+blended piece), *undetected* (direct-image light outside every segment),
+*nothing in direct* (a transient, persistence or a bright star's spike,
+ghost or other order; the nearest bright source is named) or *detector
+column* (a 1–2 px feature along > 1500 rows).
+
+```bash
+python scripts/audit_tracks.py -i data/L2 -o outputs   # tracks_<grism>.fits, .png
+```
+
 ### 10. Inspection GUI
 
 (`grism_gui.py`)
@@ -1016,6 +1058,7 @@ exposure times. `--format png` or `pdf` writes just one of them. What it shows a
 | `spec1d_<grism>_mf.fits`, `line_candidates_<group>_mf.fits`, `.csv` | extract/lines `--bkg median` | median-filter spectra and lines |
 | `candidates_<grism>.fits` (`_mf`) | lines | every S/N ≥ 5 candidate and the tests it failed |
 | `rejected_<group>.fits` (`_mf`) | lines | sources whose candidates all failed: best candidate and why |
+| `tracks_<grism>.fits`, `.png` | `scripts/audit_tracks.py` | every bright track in the grism exposure, its source, how much of it the model explains, or why no source |
 | `field_catalog.fits` | combine | every source of every roll: primary IDs, plus sources seen only in another roll |
 | `field_assoc.fits` | combine | primary source ID with each roll's ID and separation |
 | `field_offsets.json` (`_mf`) | combine | wavelength offset of each roll relative to the primary |
@@ -1130,8 +1173,9 @@ Next/previous follow the sorted order.
 
 The **#** column is the candidate rank (1 = best), and the list is in rank
 order by default: line pairs first, then single lines confirmed in ≥ 2
-exposures, ambiguous identifications and single-exposure lines, each by
-the S/N of the identifying line. The **S/N** column is that line's S/N
+exposures, ambiguous identifications, lines whose source is ambiguous
+(overlapping traces; marked **?**, the card lists the other sources) and
+single-exposure lines, each by the S/N of the identifying line. The **S/N** column is that line's S/N
 (`snr_line`). Sources whose line candidates were all rejected follow,
 flagged ✗ with the first failed test in the line column (the tooltip and
 the source card give all of them), those closest to passing first. The
