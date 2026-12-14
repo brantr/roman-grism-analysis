@@ -260,6 +260,47 @@ def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0,
     frag = find_fragments(t, A, segm=fits.getdata(sp)
                           if os.path.exists(sp) else None)
     id_row = {int(v): i for i, v in enumerate(t["id"])}
+    # artefacts: spurious catalog sources, very bright unexplained features
+    # (a saturated star's pattern) and suspected zeroth orders of sources
+    # outside the field
+    from . import artefacts as af
+    if "artefact" in t.colnames:
+        art = {int(i): str(f) for i, f in zip(t["id"], t["artefact"])}
+    else:
+        art = {}
+        cp = os.path.join(outdir, f"catalog_{p.get('group', '')}.fits")
+        if os.path.exists(cp):
+            from .trace import point_like
+            cat = Table.read(cp)
+            fl, _ = af.flag_catalog(cat, point_like(cat),
+                                    cat.meta.get("REFBAND"))
+            art = {int(i): str(f) for i, f in zip(cat["id"], fl)}
+    feat = af.bright_features(R, g.err, bad)
+    zf = os.path.join(outdir, f"zeroth_{name}.json")
+    dy0 = (float(load_json(zf)["dy"]["coef"][0]) if os.path.exists(zf)
+           else -1384.0)
+    Mfm = (fits.getdata(os.path.join(outdir, f"fmodel_{name}.fits"),
+                        "MODEL") if suffix != "_mf" else None)
+    Zs = af.zeroth_suspects(R, g.err, bad, feat, dy0, M=Mfm)
+    if len(Zs):
+        Zs = Zs[np.asarray(Zs["out_of_field"], bool)]
+    zxy = (np.c_[Zs["x"], Zs["y"]] if len(Zs) else np.zeros((0, 2)))
+    # predicted zeroth orders of catalog sources (where the forward model
+    # puts them; the real zeroth order is a short spectrum ending there,
+    # with a compact knot ~30 rows below)
+    zx0 = zy0 = zc0 = np.zeros(0)
+    if os.path.exists(zf) and "fm_counts_total" in t.colnames:
+        from .trace import eval_poly
+        zj = load_json(zf)
+        xs_, ys_ = np.asarray(t["x"], float), np.asarray(t["y"], float)
+        zx0 = xs_ + eval_poly(zj["dx"], xs_, ys_)
+        zy0 = ys_ + eval_poly(zj["dy"], xs_, ys_)
+        zc0 = float(zj.get("frac", 0.0)) * np.nan_to_num(
+            np.asarray(t["fm_counts_total"], float))
+        sel = zc0 >= ZEROTH_MIN_COUNTS
+        zx0, zy0, zc0, zid0 = zx0[sel], zy0[sel], zc0[sel], np.asarray(
+            t["id"], int)[sel]
+    ny_det = g.data.shape[0]
     res = []
     for k in range(len(A)):
         sg = source_sigma_rows(t, k)
@@ -283,6 +324,20 @@ def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0,
                                   err=g.err))
             c["coverage"] = line_coverage(A["COVERAGE"][k], c["row"], sg)
             c["halfwidth"] = wk
+            c["artefact"] = art.get(int(A["ID"][k]), "")
+            c["feature_dist"] = af.feature_distance(feat, float(x), float(y))
+            c["feature_axis"] = af.on_feature_axis(feat, float(x), float(y))
+            dzy = (zxy[:, 1] - y) if len(zxy) else np.zeros(0)
+            near_s = bool(len(zxy) and ((np.abs(zxy[:, 0] - x) < 4)
+                                        & (dzy > -ZEROTH_BELOW[1])
+                                        & (dzy < ZEROTH_BELOW[0])).any())
+            mz = ((np.abs(zx0 - x) < max(4.0, wk)) & (zy0 - y > -ZEROTH_BELOW[1])
+                  & (zy0 - y < ZEROTH_BELOW[0])) if len(zx0) else []
+            c["near_zeroth"] = near_s or bool(np.any(mz))
+            c["zeroth_of"] = (int(zid0[np.where(mz)[0][np.argmax(
+                zc0[mz])]]) if np.any(mz) else 0)
+            c["zeroth_zone"] = bool(y > ny_det + dy0 if dy0 < 0
+                                    else y < dy0)
             c["src_h"] = float(t["bbox_ymax"][k] - t["bbox_ymin"][k] + 1)
             c["fragment_of"] = frag.get(k, 0)
             if c["fragment_of"]:
@@ -421,6 +476,12 @@ def profile_test(Rm, bad, x, y, sigma_rows, w, err=None):
                                        bad[py, px - 1], bad[py, px + 1]])
                if not b]
         pk = float(Rm[py, px])
+        # masked pixels within 2 px of the peak: hot pixels' halos extend
+        # beyond the flagged pixels
+        touch = bool(bad[max(py - 1, 0):py + 2, max(px - 1, 0):px + 2].any())
+        out["bad_near_peak"] = (int(bad[max(py - 2, 0):py + 3,
+                                        max(px - 2, 0):px + 3].sum())
+                                if touch else 0)
         mn = max(float(np.mean(okn)) if okn else 0.0, 0.0)
         e = (float(err[py, px]) if err is not None
              and np.isfinite(err[py, px]) and err[py, px] > 0 else np.inf)
@@ -527,7 +588,8 @@ def passes(r, side_snr=3.0, side_ratio=0.3, struct=2.0, contam_feat=0.15):
 # failing only these in one roll angle can be vindicated by another roll,
 # where the dispersion direction (and so the contamination) differs
 CONTAM_TESTS = ("sideband", "structure", "contam_feature", "shared",
-                "fragment", "masked", "off_trace", "spike", "elongated")
+                "fragment", "masked", "off_trace", "spike", "elongated",
+                "zeroth", "bright_feature")
 
 
 def failed_tests(r, side_snr=3.0, side_ratio=0.3, struct=2.0,
@@ -546,12 +608,25 @@ def failed_tests(r, side_snr=3.0, side_ratio=0.3, struct=2.0,
         out.append("shared")
     if r.get("fragment_of", 0):
         out.append("fragment")
-    if r.get("coverage", 1.0) < MIN_COVERAGE:
+    if r.get("coverage", 1.0) < MIN_COVERAGE or \
+            r.get("bad_near_peak", 0) >= MAX_BAD_NEAR_PEAK:
         out.append("masked")
     if r.get("sharpness", 0.0) > MAX_SHARPNESS:
         out.append("spike")
-    if r.get("extent_len", 0) - r.get("src_h", np.inf) > MAX_EXTRA_LEN:
+    if r.get("artefact"):
+        out.append("artefact")
+    if r.get("near_zeroth") or (
+            r.get("extent_len", 0) - r.get("src_h", np.inf) > MAX_EXTRA_LEN
+            and r.get("zeroth_zone")):
+        out.append("zeroth")
+    elif r.get("extent_len", 0) - r.get("src_h", np.inf) > MAX_EXTRA_LEN:
         out.append("elongated")
+    # near a very bright unexplained feature (a saturated star's spikes,
+    # ghosts and their echoes) a line must be clearly this source's: not
+    # shared with other traces, even ambiguously
+    if r.get("feature_dist", np.inf) < FEATURE_NEAR_PX and \
+            r.get("alt_sources"):
+        out.append("bright_feature")
     of = r.get("own_frac", 1.0)
     fdx = abs(r.get("feat_x", r.get("xdet", 0.0)) - r.get("xdet", 0.0))
     if not (np.isfinite(of) and of >= MIN_OWN_FRAC and np.isfinite(fdx)
@@ -561,6 +636,12 @@ def failed_tests(r, side_snr=3.0, side_ratio=0.3, struct=2.0,
 
 
 MIN_COVERAGE = 0.5     # good-pixel fraction of the profile at the line
+MAX_BAD_NEAR_PEAK = 3  # masked pixels within 2 px of the line's peak
+                       # (one of them touching it): a hot-pixel cluster
+FEATURE_NEAR_PX = 400  # zone around very bright unexplained features
+ZEROTH_MIN_COUNTS = 5.0    # zeroth orders brighter than 5 DN/s are avoided
+ZEROTH_BELOW = (45, 8)     # from 45 rows below to 8 rows above the
+                           # zeroth-order position (its spectrum and knot)
 MAX_EXTRA_LEN = 5      # line longer (rows) than its source's height + 5:
                        # a zeroth order (~15 rows) or a trace edge
 MIN_OWN_FRAC = 0.5     # own window holds at least as much line light as
@@ -595,6 +676,11 @@ def candidates_table(res, A, name):
                          extent_rows=float(r.get("extent_rows", np.nan)),
                          extent_len=int(r.get("extent_len", 0)),
                          asym=float(r.get("asym", np.nan)),
+                         artefact=str(r.get("artefact", "")),
+                         near_zeroth=bool(r.get("near_zeroth", False)),
+                         zeroth_of=int(r.get("zeroth_of", 0)),
+                         bad_near_peak=int(r.get("bad_near_peak", 0)),
+                         feature_dist=float(r.get("feature_dist", np.inf)),
                          sharpness=float(r.get("sharpness", np.nan)),
                          feat_dx=float(r.get("feat_x", np.nan) - r["xdet"]),
                          alt_sources=",".join(str(v) for v in

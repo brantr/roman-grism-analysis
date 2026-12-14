@@ -297,6 +297,21 @@ def run_detect(args):
                 others[el] = (img, np.nan_to_num(img.data - bkg), orms)
             cat = det.catalog(ref, segm, sub, rms, conv, others=others)
             segm_data = segm.data
+        # spurious detections: chains along straight streaks in the direct
+        # image and faint detections in saturated stars' halos
+        if "artefact" not in cat.colnames:
+            from romangrism import artefacts as af_
+            from romangrism import trace as tr_
+            fl, notes = af_.flag_catalog(cat, tr_.point_like(cat),
+                                         g["ref_filter"])
+            cat["artefact"] = fl
+            for nt in notes:
+                print(f"detect: {gname}: {nt}")
+            if (fl != "").any():
+                say(f"detect: {gname}: {int((fl == 'streak').sum())} "
+                    "source(s) on direct-image streaks and "
+                    f"{int((fl == 'halo').sum())} in saturated-star halos "
+                    "flagged as spurious")
         cat.meta["GROUP"] = gname
         cat.meta["REFBAND"] = g["ref_filter"]
         cat.meta["REFIMG"] = os.path.basename(g["ref_meta"]["path"])

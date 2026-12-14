@@ -380,6 +380,21 @@ class Session:
             from romangrism import zguess as zg_
             zg_.apply_photoz(self.zinfo, self.photoz_of)
         self.verdicts = self._load_verdicts()
+        # spurious catalog sources (streaks, saturated-star halos)
+        self.artefact = {}
+        if "artefact" in self.cat.colnames:
+            self.artefact = {int(i): str(f) for i, f in
+                             zip(self.cat["id"], self.cat["artefact"]) if f}
+        else:
+            cp = os.path.join(outdir, f"catalog_{self.group}.fits")
+            if os.path.exists(cp) and self.assoc is None:
+                from romangrism import artefacts as af_
+                from romangrism import trace as tr_
+                c_ = Table.read(cp)
+                fl, _ = af_.flag_catalog(c_, tr_.point_like(c_),
+                                         c_.meta.get("REFBAND"))
+                self.artefact = {int(i): str(f) for i, f in
+                                 zip(c_["id"], fl) if f}
         # sources whose line candidates all failed (flagged, listed last)
         self.rejected = {}
         rj = os.path.join(outdir, f"rejected_{self.group}{sfx}.fits")
@@ -3536,6 +3551,11 @@ class Inspector(QtWidgets.QMainWindow):
             chips.append(badge(f"#{rk[0]}", T["border"], T["text"]))
         if zi and zi.get("alt_sources"):
             chips.append(badge("SOURCE AMBIGUOUS", T["accent2"], "#111"))
+        afl = getattr(S, "artefact", {}).get(ida)
+        if afl:
+            chips.append(badge("SPURIOUS: " + ("STREAK" if afl == "streak"
+                                               else "STAR HALO"),
+                               T["bad"], "#111"))
         rj = S.rejected.get(ida) if not zi else None
         if rj:
             chips.append(badge("REJECTED: " + _reject_label(rj).upper(),
@@ -3953,8 +3973,14 @@ REJECT_TEXT = {
     "masked": "line on masked (DQ) pixels",
     "off_trace": "line light not centred on this source's trace",
     "spike": "single-pixel spike (hot pixel / cosmic ray)",
-    "elongated": "longer along the dispersion than the source (zeroth "
-                 "order or trace edge)",
+    "elongated": "longer along the dispersion than the source (trace "
+                 "edge)",
+    "zeroth": "inside a zeroth-order image (a source's predicted zeroth "
+              "order, or a suspected one from a source above the field)",
+    "bright_feature": "beside a very bright unexplained feature (saturated "
+                      "star pattern) and also on other sources' traces",
+    "artefact": "the source itself is spurious (direct-image streak or "
+                "saturated-star halo)",
     "shared": "same detector feature in other sources' spectra",
     "sideband": "light beside the trace too",
     "structure": "unmodelled structure in the residual",

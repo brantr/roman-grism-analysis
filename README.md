@@ -377,7 +377,11 @@ must pass every one of these tests:
 | **not a fragment** (`fragment`): on a source whose segment touches a brighter one with an overlapping trace, the line must be on the piece's own trace (as above) and ≥ 1 px farther from the parent's; it is then kept with `in_parent` | a piece of a large galaxy cannot claim the galaxy's lines |
 | **coverage ≥ 0.5** (`masked`): at most half the source profile is masked (DQ) at the line's rows | not a "line" made at the edge of masked pixels |
 | **not a spike** (`spike`): the brightest pixel is not > 5× the mean of its four neighbours (tested where it alone is > 6σ) | not an unflagged hot pixel or cosmic ray (these repeat in exposures at the same pointing) |
-| **not elongated** (`elongated`): the feature is at most 5 rows longer along the dispersion than its source's segment is tall | not a zeroth order (~15 rows: slow rise, sharp end) of a source outside the field, or a trace edge |
+| **not elongated** (`elongated`): the feature is at most 5 rows longer along the dispersion than its source's segment is tall | not a trace edge |
+| **not in a zeroth order** (`zeroth`): not within 45 rows below to 8 rows above the predicted zeroth-order position of a catalog source whose zeroth order is brighter than 5 DN/s, nor near a suspected zeroth order of a source outside the field | the real zeroth order is a short spectrum (slow rise, sharp end where the model puts it) with a compact knot ~30 rows below it; the model treats it as a point, and the residual knot looks like a line |
+| **real source** (`artefact`): the source is not flagged as spurious in the catalog (`artefact` = streak / halo) | chains of detections along straight streaks in the direct image and faint detections in saturated stars' halos are not objects |
+| **clear of bright features** (`bright_feature`): within 400 px of a very bright unexplained feature (a saturated star's pattern), the line must not lie on other sources' traces as well | the faint echoes of such a feature are picked up by every trace that crosses them |
+| **not beside a hot-pixel cluster** (`masked`): fewer than 3 masked pixels within 2 px of the line's peak when one of them touches it | hot pixels' halos extend beyond the flagged pixels |
 | inside the measured trace edges | not an edge-of-throughput artefact |
 | seen in ≥ 2 exposures at the same wavelength | real, not a cosmic ray |
 
@@ -813,17 +817,26 @@ python scripts/inject_lines.py --score -i data/L2_inj -o outputs_inj
 ```
 
 **Auditing the grism tracks.** `scripts/audit_tracks.py` finds every
-bright spectral track in each grism exposure (S/N > 5 in boxes 41 rows ×
-3 columns, at least 60 rows long) and judges it in 120-row pieces: the
-catalog source whose predicted trace runs along it and the fraction of its
-light the forward model explains (*modelled*, *under-modelled* < 50 %,
-*over-modelled* > 200 %). A piece with no source gets a reason: *off
-detector* (its source would be outside the field), *no direct coverage*,
-*in a segment* (direct-image light inside another source's segment: a
-blended piece), *undetected* (direct-image light outside every segment),
-*nothing in direct* (a transient, persistence or a bright star's spike,
-ghost or other order; the nearest bright source is named) or *detector
-column* (a 1–2 px feature along > 1500 rows).
+bright spectral track in each grism exposure and says which source makes
+it. In chunks of 40 rows, the columns where the S/N of a 3-column sum
+peaks above 5 (prominence ≥ 3 and ≥ 15 % of the peak) are trace centres;
+centres within 1.5 px in consecutive chunks are linked into tracks at least
+120 rows long. Each trace is found on its own, so neighbouring traces are
+never merged. A chunk belongs to a catalog source whose predicted trace is
+within max(1.5 px, 0.35 × its half-width); where several are, to the one
+that matches most of the track. Verdicts: *modelled* (the model explains
+50–200 % of the light), *under-* / *over-modelled*, *spurious source*
+(the matched source is a flagged artefact), *beyond trace end* (on a
+source's trace column but past the end the model gives it: a bright
+source's PSF wings), *bright-feature pattern* (unexplained traces
+clustered near, or along the symmetry axis of, a very bright unexplained
+feature), *clustered artefact*, *detector column*, or *no source* with a
+reason: *off detector*, *no direct coverage*, *in a segment* (direct-image
+light inside another source's segment), *undetected*, or *nothing in
+direct*. It also lists compact features shaped like zeroth orders
+(10–25 rows, a slow rise and a sharp end, isolated); those in the band
+where zeroth orders of sources outside the field land are flagged as
+suspected out-of-field zeroth orders (`zeroth_suspects_<grism>.fits`).
 
 ```bash
 python scripts/audit_tracks.py -i data/L2 -o outputs   # tracks_<grism>.fits, .png
@@ -1059,6 +1072,7 @@ exposure times. `--format png` or `pdf` writes just one of them. What it shows a
 | `candidates_<grism>.fits` (`_mf`) | lines | every S/N ≥ 5 candidate and the tests it failed |
 | `rejected_<group>.fits` (`_mf`) | lines | sources whose candidates all failed: best candidate and why |
 | `tracks_<grism>.fits`, `.png` | `scripts/audit_tracks.py` | every bright track in the grism exposure, its source, how much of it the model explains, or why no source |
+| `zeroth_suspects_<grism>.fits` | `scripts/audit_tracks.py` | compact zeroth-order-shaped features; `out_of_field` = suspected zeroth orders of sources outside the field |
 | `field_catalog.fits` | combine | every source of every roll: primary IDs, plus sources seen only in another roll |
 | `field_assoc.fits` | combine | primary source ID with each roll's ID and separation |
 | `field_offsets.json` (`_mf`) | combine | wavelength offset of each roll relative to the primary |
