@@ -11,6 +11,11 @@ Steps (run in order; each writes to the output directory):
     model   - forward-model the whole grism image (all sources' first and
               zeroth orders + structured background); fits the zeroth-order
               offsets from a first pass if needed.
+    features - fit the zeroth orders with empirical (NMF) templates and the
+              V patterns of very bright stars' zeroth orders with their own
+              symmetric parts; mask what the fits leave behind
+              (mask_<name>.fits, applied by extract and lines). Optional:
+              without it, extract and lines run as before.
     extract - contamination-subtracted optimal 1D spectra of all sources
               (spec1d_<name>.fits).
     lines   - emission-line candidates, confirmed across exposures
@@ -33,6 +38,7 @@ Example:
     python grism_extract.py trace  -i data/L2 -o outputs
     python grism_extract.py calibrate -i data/L2 -o outputs
     python grism_extract.py model -i data/L2 -o outputs
+    python grism_extract.py features -i data/L2 -o outputs
     python grism_extract.py extract -i data/L2 -o outputs
     python grism_extract.py lines -i data/L2 -o outputs
     python grism_extract.py limits -i data/L2 -o outputs
@@ -360,6 +366,8 @@ NEEDS = {
     "trace": ["sources_{n}.fits"],
     "calibrate": ["sources_{n}.fits", "trace_{n}.json"],
     "model": ["sources_{n}.fits", "trace_{n}.json", "calib_{n}.json"],
+    "features": ["sources_{n}.fits", "trace_{n}.json", "calib_{n}.json",
+                 "zeroth_{n}.json", "fmodel_{n}.fits"],
     "extract": ["sources_{n}.fits", "trace_{n}.json", "calib_{n}.json",
                 "zeroth_{n}.json", "fmodel_{n}.fits"],
 }
@@ -485,8 +493,17 @@ def _w_extract(p, name, outdir, bkg="model"):
           f"({time.time() - t0:.0f}s)")
 
 
+def _w_features(p, name, outdir):
+    from romangrism import features as ft
+    t0 = time.time()
+    print(f"{name}: zeroth orders and V patterns")
+    ft.fit_exposure(p, name, outdir)
+    print(f"{name}: features done ({time.time() - t0:.0f}s)")
+
+
 _WORKERS = {"trace": _w_trace, "calibrate": _w_calibrate,
-            "model": _w_model, "extract": _w_extract}
+            "model": _w_model, "features": _w_features,
+            "extract": _w_extract}
 
 
 def _run_job(step, p, name, kw):
@@ -513,7 +530,8 @@ def _run_job(step, p, name, kw):
 
 
 # memory one worker needs at its peak [GB] (measured: model 2.9 GB)
-STEP_GB = {"trace": 1.0, "calibrate": 1.5, "model": 3.2, "extract": 3.2}
+STEP_GB = {"trace": 1.0, "calibrate": 1.5, "model": 3.2, "features": 3.5,
+           "extract": 3.2}
 
 
 def _mem_gb():
@@ -663,6 +681,13 @@ def run_calibrate(args):
 
 def run_model(args):
     for_each_exposure(args, "model", refit_zeroth=args.refit_zeroth)
+
+
+def run_features(args):
+    """Fit the zeroth orders (and the V patterns of very bright stars) with
+    empirical models; mask what the fits leave behind. Writes
+    mask_<grism>.fits, which extract and lines apply."""
+    for_each_exposure(args, "features")
 
 
 def run_extract(args):
@@ -1333,7 +1358,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("step", choices=["detect", "trace", "calibrate", "model",
-                                    "extract", "lines", "limits",
+                                    "features", "extract", "lines", "limits",
                                     "combine", "photoz"])
     ap.add_argument("-i", "--input", dest="datadir", default="data/L2",
                     help="directory of L2 *_cal.asdf files (searched "
@@ -1351,7 +1376,8 @@ def main():
                          "the first")
     ap.add_argument("-j", "--jobs", type=int, default=None,
                     help="worker processes for the per-exposure steps "
-                         "(trace, calibrate, model, extract); default: half "
+                         "(trace, calibrate, model, features, extract); "
+                         "default: half "
                          "the CPUs (at most 8), limited by memory (about "
                          "3 GB per process in model/extract)")
     ap.add_argument("--bkg", choices=["model", "median"], default="model",
@@ -1370,6 +1396,7 @@ def main():
     _TERM = sys.stdout
     step = {"detect": run_detect, "trace": run_trace,
             "calibrate": run_calibrate, "model": run_model,
+            "features": run_features,
             "extract": run_extract, "lines": run_lines,
             "limits": run_limits, "combine": run_combine,
             "photoz": run_photoz}[args.step]

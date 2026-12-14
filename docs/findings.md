@@ -855,3 +855,40 @@ the light elsewhere), a few undetected faint sources, and one track from a
 source off the detector edge. 4.8 % are detector-column artefacts at the
 detector edges. Of 378 tracks with S/N > 20, 298 are modelled and 56
 under-modelled; 14 have no source, 11 of them blends.
+
+## Zeroth orders and V patterns fitted out (December 2026)
+
+The V-shaped features are zeroth orders of very bright stars. The lower-
+left one has its bright core at (723, 181), exactly where star 4349's
+zeroth order lands (its source is 1384 rows above). The upper-right one's
+core is at about (3230, 3520), so its star is about 1384 rows above that,
+outside the field. Both are symmetric about a column, but they are not
+copies of one another. The arms are curved; their apexes are about 100
+rows below the cores; the opening angle differs, about 57° from the
+columns at the ends of the upper-right arms and about 62° for the
+lower-left (the "47° in both" measured first came partly from the
+upper-right's inner arm pairs). A single template therefore cannot be
+fitted to both, and two instances are too few for an NMF of the pattern.
+Each V is instead modelled by its own symmetric part (the smaller of each
+pixel and its mirror image, smoothed), which removes the pattern and keeps
+light on one side only, such as sources and lines.
+
+The small zeroth orders are fitted with three NMF modes built from 50–100
+moderately bright, isolated zeroth orders in each exposure. Fitted
+amplitudes are 1.4–2× the forward model's prediction for bright sources:
+the throughput fraction measured from star cores misses the light in the
+teardrop and the knot. Seventeen zeroth orders per exposure from sources
+outside the field are fitted too.
+
+`features` (new step) writes `mask_<grism>.fits`. Per exposure: about 125
+zeroth orders fitted (45 with free amplitudes, 80 at their predicted
+flux), 17 out-of-field zeroth orders, 2 V patterns; 3.0 % of pixels are in
+V footprints and 2.1 % are masked where the fit leaves more than the noise
+(3×3 mean residual > 1σ).
+
+Effect: on the test data 7 lines (172, 335, 861, 1719, 1895, 2783, 4250).
+Injection test: 193 of 400 confirmed on their own source and 36 more
+attributed to an overlapping trace with the right source as the
+alternative (205 and 39 before). The difference is lines injected inside
+the masked V footprints (about 30 of the 47 now "not found"; before,
+19 of these were rejected by the bright-feature test).

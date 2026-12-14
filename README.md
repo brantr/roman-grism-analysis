@@ -24,6 +24,7 @@ python grism_extract.py detect    -i data/L2 -o outputs
 python grism_extract.py trace     -i data/L2 -o outputs
 python grism_extract.py calibrate -i data/L2 -o outputs
 python grism_extract.py model     -i data/L2 -o outputs
+python grism_extract.py features  -i data/L2 -o outputs   # zeroth orders / V patterns
 python grism_extract.py extract   -i data/L2 -o outputs
 python grism_extract.py lines     -i data/L2 -o outputs
 python grism_extract.py limits    -i data/L2 -o outputs   # optional: line-flux sensitivity
@@ -288,6 +289,55 @@ the residual is:
 Output: `fmodel_<grism>.fits` (model, residual, background extensions) and
 `unmodelled_<grism>.fits`, which lists compact residual features that are
 *not* tied to any source's trace.
+
+### 4b. `features` – zeroth orders and the V patterns of bright stars
+
+Every source's zeroth order lands about 1384 rows below it. The forward
+model draws it as the source's direct-image stamp, which is not its real
+shape. The real zeroth order is a short low-dispersion spectrum, about 25
+rows long, that rises slowly and ends sharply at the modelled position,
+with a compact knot about 30 rows below it. The knot looks like an
+emission line. A very bright star's zeroth order is a large pattern
+symmetric about a column: a bright core, two curved arms opening away from
+the source (roughly 45–60° from the columns, depending on position) with
+their apex about 100 rows on the far side of the core, and a braided
+pattern along the axis. The V patterns on the test data are the zeroth
+orders of star 4349 (lower left) and of a star above the field (upper
+right).
+
+`features` (`romangrism/features.py`) replaces the modelled zeroth orders
+with fitted ones:
+
+- **Zeroth orders.** An empirical template with three modes, from a
+  non-negative matrix factorisation of the zeroth orders of moderately
+  bright (10–3000 DN/s), isolated sources, normalised by their predicted
+  flux. Each source whose zeroth order is predicted above 1 DN/s gets
+  either a non-negative fit of the modes (when its predicted peak S/N is
+  above 5; ±1 px and ±2 rows of shift allowed), or its predicted flux times
+  the mean template. Zeroth orders of sources outside the field
+  (teardrop-shaped features where they can land) are fitted the same way.
+- **V patterns.** At each star whose zeroth order is brighter than
+  1000 DN/s, and at each V pattern from a star outside the field (where
+  its arms intersect), the column of symmetry is found by mirror
+  correlation. The model is the pattern's own symmetric part: each pixel
+  and its mirror image, the smaller of the two (light on one side only,
+  such as other sources, is not part of it), smoothed by a 2 px Gaussian,
+  within a symmetric footprint where it exceeds 3σ. The patterns'
+  shapes differ from star to star (arm angle and curvature depend on
+  position), so one template cannot be fitted to all of them; with more
+  bright stars, an NMF of the patterns would be the next step.
+- **Masking.** Within 3 px of a fitted feature, where the residual
+  averaged over 3×3 pixels still exceeds the noise (`MASK_SIGMA` = 1; a
+  3×3 mean has a third of the per-pixel noise, so this is a 3σ excess of
+  the mean), grown by 2 px, the pixels are masked.
+
+Output: `mask_<grism>.fits`: `MASK` (bits: 1 zeroth order fitted, 2 inside
+a V pattern's footprint, 4 masked), `FEATURE` (the fitted images minus the
+modelled zeroth orders), `FITS` (one row per fitted feature), and the
+zeroth-order template (`MODES`, `ZTEMPLATE`). `extract` and `lines`
+subtract `FEATURE` from the data and treat bit 4 as DO_NOT_USE. The step
+is optional: without the file they run as before. After `features`, rerun
+`extract`, `lines` and the later steps.
 
 ### 5. `extract` – 1D spectra
 
@@ -1072,6 +1122,7 @@ exposure times. `--format png` or `pdf` writes just one of them. What it shows a
 | `candidates_<grism>.fits` (`_mf`) | lines | every S/N ≥ 5 candidate and the tests it failed |
 | `rejected_<group>.fits` (`_mf`) | lines | sources whose candidates all failed: best candidate and why |
 | `tracks_<grism>.fits`, `.png` | `scripts/audit_tracks.py` | every bright track in the grism exposure, its source, how much of it the model explains, or why no source |
+| `mask_<grism>.fits` | features | fitted zeroth orders and V patterns (`FEATURE`) and the mask: bit 1 zeroth fitted, 2 V footprint, 4 masked (DO_NOT_USE downstream) |
 | `zeroth_suspects_<grism>.fits` | `scripts/audit_tracks.py` | compact zeroth-order-shaped features; `out_of_field` = suspected zeroth orders of sources outside the field |
 | `field_catalog.fits` | combine | every source of every roll: primary IDs, plus sources seen only in another roll |
 | `field_assoc.fits` | combine | primary source ID with each roll's ID and separation |

@@ -27,9 +27,12 @@ CONTAM_FRAC = 0.10                   # fractional uncertainty of the
                                      # subtracted contamination model
 
 
-def load_model(p, name, outdir="outputs"):
+def load_model(p, name, outdir="outputs", features=True):
     """Rebuild the forward model with the fitted amplitudes and shifts, and
-    load the data, background and errors."""
+    load the data, background and errors. With `features`, the fitted
+    zeroth-order / V-pattern image (`mask_<name>.fits`, from the `features`
+    step) is subtracted from the data and its masked pixels are marked
+    DO_NOT_USE."""
     from astropy.io import fits
     from astropy.table import Table
 
@@ -50,6 +53,9 @@ def load_model(p, name, outdir="outputs"):
     fm.xshift = np.asarray(t["fm_xshift"], float)
     fm.build()
     g = rio.load(p["grism"]["path"])
+    if features:
+        from . import features as ft
+        ft.apply(g, outdir, name)
     bkg = fits.getdata(os.path.join(outdir, f"fmodel_{name}.fits"),
                        "BACKGROUND")
     return fm, g, bkg, cal

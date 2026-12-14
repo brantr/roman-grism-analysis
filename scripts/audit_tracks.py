@@ -149,11 +149,17 @@ def audit(p, name, gname, outdir, plot=True):
     from romangrism import trace as tr
     from romangrism.extract import RP_GRID
     from romangrism.util import load_json
+    from romangrism import features as ft
     g = rio.load(p["grism"]["path"])
+    # fitted zeroth orders / V patterns (features step) subtracted
+    fimg, fmask = ft.apply(g, outdir, name)
     fm = os.path.join(outdir, f"fmodel_{name}.fits")
     bkg = fits.getdata(fm, "BACKGROUND")
     M = fits.getdata(fm, "MODEL")
     R = fits.getdata(fm, "RESIDUAL")
+    R0 = R.copy()              # before the fitted features: their zones
+    if fimg is not None:
+        R = R - fimg
     D = np.nan_to_num(g.data) - bkg
     bad = g.bad | ~np.isfinite(g.data)
     ny, nx = D.shape
@@ -187,7 +193,8 @@ def audit(p, name, gname, outdir, plot=True):
         art = np.array([amap.get(int(i), "") for i in ids])
     bright = np.argsort(-flux)[:30]
     lo_m, dx_m = float(np.median(lo)), float(np.median(dx))
-    feat = af.bright_features(R, g.err, bad)
+    bad0 = (bad & ~((fmask & ft.MASKED) > 0)) if fmask is not None else bad
+    feat = af.bright_features(R0, g.err, bad0)
 
     # 1. each chunk of each track: the source whose trace it is
     segs = []
@@ -240,10 +247,20 @@ def audit(p, name, gname, outdir, plot=True):
         width = float(np.median(sg_["widths"]))
         k = sg_["k"]
         src, why = "", ""
+        fz = 0.0
+        if fmask is not None:
+            xi = int(np.clip(round(xm), 0, nx - 1))
+            col_ = fmask[sg_["y0"]:sg_["y1"], max(xi - 1, 0):xi + 2]
+            fz = float(((col_ & (ft.FITTED_V | ft.FITTED_ZEROTH
+                                 | ft.MASKED)) > 0).mean())
         if length > 1500 and width <= 2.5:
             verdict = "detector column"
             why = (f"a {width:.0f} px wide feature along {length} rows: a "
                    "column artefact, not a spectrum")
+        elif fz >= 0.5 and (k < 0 or not 0.5 <= frac <= 2.0):
+            verdict = "zeroth-order pattern"
+            why = (f"{100 * fz:.0f} % of it on fitted or masked zeroth-"
+                   "order / V-pattern pixels (features step)")
         elif k >= 0 and art[k]:
             src = str(ids[k])
             verdict = "spurious source"
@@ -291,7 +308,7 @@ def audit(p, name, gname, outdir, plot=True):
             overwrite=True)
     if plot and rows:
         _plot(D, g.err, out, Z, feat,
-              os.path.join(outdir, f"tracks_{name}.png"), name)
+              os.path.join(outdir, f"tracks_{name}.png"), name, fmask)
     return out, Z
 
 
@@ -433,7 +450,7 @@ def _direct_peak(rdat, rbad, xr, yr, med, sig, dy=40, dx=4):
     return int(x0 + j[1]), int(y0 + j[0]), float(s[j])
 
 
-def _plot(D, err, T, Z, feat, path, name):
+def _plot(D, err, T, Z, feat, path, name, fmask=None):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -447,7 +464,8 @@ def _plot(D, err, T, Z, feat, path, name):
     col = {"modelled": "#2b8a3e", "under-modelled": "#e67700",
            "over-modelled": "#7048e8", "bright-feature pattern": "#1c7ed6",
            "clustered artefact": "#1c7ed6", "detector column": "#868e96",
-           "spurious source": "#f08c00", "beyond trace end": "#e67700"}
+           "spurious source": "#f08c00", "beyond trace end": "#e67700",
+           "zeroth-order pattern": "#ae3ec9"}
     for r in T:
         c = col.get(str(r["verdict"]), "#e03131")
         hw = max(3.0, 0.5 * float(r["width"]) + 1)
@@ -459,15 +477,28 @@ def _plot(D, err, T, Z, feat, path, name):
                    edgecolors="#d6336c", lw=1.2)
         ax.scatter(Z["x"][~o], Z["y"][~o], s=40, facecolors="none",
                    edgecolors="#d6336c", lw=0.8, ls=":")
+    if fmask is not None:
+        from romangrism import features as ft
+        fm4 = fmask[::4, ::4]
+        xs4 = np.arange(fm4.shape[1]) * 4
+        ys4 = np.arange(fm4.shape[0]) * 4
+        ax.contour(xs4, ys4, (fm4 & ft.FITTED_V) > 0, levels=[0.5],
+                   colors="#ae3ec9", linewidths=0.6)
+        ax.contourf(xs4, ys4, (fm4 & ft.MASKED) > 0, levels=[0.5, 1.5],
+                    colors=["#ae3ec9"], alpha=0.25)
     ax.contour(np.arange(feat["mask"].shape[1]) * 4,
                np.arange(feat["mask"].shape[0]) * 4, feat["mask"],
                levels=[0.5], colors="#1c7ed6", linewidths=0.6)
     labs = ["modelled", "under-modelled", "over-modelled", "no source",
-            "bright-feature pattern", "spurious source", "detector column"]
+            "bright-feature pattern", "zeroth-order pattern",
+            "spurious source", "detector column"]
     cs = [col.get(l, "#e03131") for l in labs]
     hs = [Line2D([], [], color=c, lw=2) for c in cs] + [
         Line2D([], [], marker="o", ls="", mfc="none", mec="#d6336c")]
-    ax.legend(hs, labs + ["suspected zeroth order"], loc="upper right",
+    ax.legend(hs, labs + ["suspected zeroth order"], title=(
+        "purple outline / shading: V-pattern footprint / masked"
+        if fmask is not None else None), title_fontsize=7,
+              loc="upper right",
               fontsize=8, framealpha=0.85)
     ax.set_title(f"{name}: {len(T)} track pieces, {len(Z)} zeroth-order "
                  "suspects", fontsize=11)

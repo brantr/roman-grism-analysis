@@ -247,12 +247,17 @@ def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0,
     mdl = load_json(os.path.join(outdir, f"trace_{name}.json"))[
         "models"]
     g = rio.load(p["grism"]["path"])
+    # fitted zeroth orders / V patterns subtracted, their masked pixels bad
+    from . import features as ft
+    feat_img, feat_mask = ft.apply(g, outdir, name)
     if suffix == "_mf":
         R = (np.nan_to_num(g.data) - fits.getdata(os.path.join(
             outdir, f"mfcont_{name}.fits"))).astype(np.float32)
     else:
         R = fits.getdata(os.path.join(outdir, f"fmodel_{name}.fits"),
                          "RESIDUAL")
+        if feat_img is not None:
+            R = (R - feat_img).astype(np.float32)
     bad = g.bad | ~np.isfinite(g.data)
     S = structure_map(R, g.err, bad)
     Rm = np.where(bad | ~np.isfinite(R), 0.0, R).astype(np.float32)
