@@ -892,3 +892,20 @@ attributed to an overlapping trace with the right source as the
 alternative (205 and 39 before). The difference is lines injected inside
 the masked V footprints (about 30 of the 47 now "not found"; before,
 19 of these were rejected by the bright-feature test).
+
+**Mask shape (revised).** The first masks were fragmented and not
+symmetric. The footprint came from a lightly smoothed map at 3σ, so the
+faint outer arms broke into islands; and the masked pixels were chosen one
+by one (3×3 mean > 1σ), so noise peaks and one-sided leftovers of other
+sources' traces made scattered, lopsided specks. Now the footprint is built
+from a map smoothed by ~4.5 px, with gaps closed, holes filled and small
+islands dropped, keeping only pieces whose mirror sides agree (two
+unrelated traces at mirror positions had been taken for part of the
+pattern), and it is symmetric. Leftovers are judged on a 1.5 px-smoothed
+residual (> 1σ of the sky noise, a > 5σ excess); in a V only leftovers
+present on both sides count, and they are cleaned into smooth regions; a
+zeroth order is masked whole or not at all. Masked pixels fell from 2.1 %
+to 0.9 %, and the injection test improved: 220 of 400 lines confirmed on
+their own source (193 with the first masks, 205 before the features step),
+plus 37 on an overlapping trace with the right source as the alternative.
+The test data still give the same 7 lines.

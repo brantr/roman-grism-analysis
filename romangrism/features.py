@@ -56,6 +56,13 @@ V_ROWS = (-2000, 720)     # V template: rows around the apex
 V_COLS = 800              # ... and +-800 columns
 V_ARM_DEG = 47.0          # arm angle to the columns (measured)
 V_FIT_SNR = 5.0
+FOOT_SMOOTH = 4.0         # V footprint from the model smoothed by 4 px more
+FOOT_MIN_AREA = 2000      # ... without islands smaller than this
+SYM_MIN = 0.3             # ... whose mirror sides agree to >= 30 %
+RES_SMOOTH = 1.5          # residual smoothed by 1.5 px (Gaussian) to judge
+MASK_MIN_AREA = 150       # masked regions: no islands smaller than this
+Z_MASK_MIN = 10           # a zeroth order is masked (its whole support) if
+                          # >= 10 of its pixels exceed the threshold
 
 
 def _robust_sigma(v):
@@ -182,7 +189,7 @@ def _nnls_fit(data, w, modes):
 
 
 def fit_small_zeroths(Rw, err, bad, zpos, modes, mean, feat, mask, rows_out,
-                      skip=(), offfield=False):
+                      skip=(), offfield=False, places=None):
     """Fit every significant zeroth order; Rw (residual) is updated. With
     `offfield`, zpos are suspected zeroth orders of sources outside the
     field (no modelled piece, flux unknown): always fitted."""
@@ -236,6 +243,8 @@ def fit_small_zeroths(Rw, err, bad, zpos, modes, mean, feat, mask, rows_out,
         corr = (model - zm_s).astype(np.float32)
         _add(feat, corr, xc + dx, yc + dy, rows, cols)
         _add(Rw, corr, xc + dx, yc + dy, rows, cols, sign=-1.0)
+        if places is not None:
+            places.append((xc + dx, yc + dy))
         sig = np.abs(model) > 0.3 * np.where(e > 0, e, np.inf)
         if sig.any():
             m = np.zeros(model.shape, np.float32)
@@ -317,15 +326,48 @@ def build_v_template(Rw, err, bad, apex, smooth=2.0, nsig=3.0):
     sym = np.where(np.isfinite(sm) & np.isfinite(mir), np.fmin(sm, mir),
                    np.where(np.isfinite(sm), sm, mir))
     sym = np.nan_to_num(sym)
-    # noise of the smoothed map: per-pixel noise / (2 sqrt(pi) smooth)
     en = float(np.nanmedian(np.where(good, e, np.nan)))
-    sig_s = en / (2 * np.sqrt(np.pi) * smooth)
-    foot = sym > nsig * sig_s
-    foot = binary_opening(foot, iterations=1)
-    foot = binary_dilation(foot, iterations=3)
+    foot = smooth_region(gaussian_filter(sym, FOOT_SMOOTH),
+                         nsig * en / (2 * np.sqrt(np.pi) * np.hypot(
+                             smooth, FOOT_SMOOTH)), FOOT_MIN_AREA)
     foot = foot | foot[:, ::-1]
+    # a piece of the footprint belongs to the pattern only if its two
+    # mirror sides are alike: two unrelated traces that happen to sit at
+    # mirror positions are not (the fainter one sets the 'symmetric part')
+    from scipy.ndimage import label
+    big = gaussian_filter(np.nan_to_num(sm), FOOT_SMOOTH)
+    lo_ = np.fmin(big, big[:, ::-1])
+    hi_ = np.fmax(big, big[:, ::-1])
+    lab, n = label(foot)
+    for i in range(1, n + 1):
+        reg = lab == i
+        ratio = float(np.median(lo_[reg] / np.maximum(hi_[reg], 1e-12)))
+        if ratio < SYM_MIN:
+            foot[reg] = False
+    foot = foot & foot[:, ::-1]
     model = np.where(foot, np.clip(sym, 0, None), 0.0).astype(np.float32)
     return model, foot
+
+
+def smooth_region(img, thr, min_area, close=6, grow=4):
+    """A clean region from a smooth map: above `thr`, gaps closed
+    (`close` px), holes filled, islands smaller than `min_area` px
+    dropped, grown by `grow` px."""
+    from scipy.ndimage import (binary_closing, binary_dilation,
+                               binary_fill_holes, label)
+    m = img > thr
+    if not m.any():
+        return m
+    m = binary_closing(np.pad(m, close), iterations=close)[
+        close:-close, close:-close]
+    m = binary_fill_holes(m)
+    lab, n = label(m)
+    if n:
+        sz = np.bincount(lab.ravel())
+        keep = sz >= min_area
+        keep[0] = False
+        m = keep[lab]
+    return binary_dilation(m, iterations=grow) if grow else m
 
 
 def _add_piece(img, arr, x0, y0, sign=1.0):
@@ -414,6 +456,7 @@ def fit_exposure(p, name, outdir="outputs", log=print):
         vinst.append(dict(x=o["x"], y=o["y"], src=0, piece=None, flux=np.nan,
                           arms=o["arms"]))
     vskip = set()
+    vplaces, zplaces = [], []
     if vinst:
         # the real image = residual + the modelled zeroth order
         Rv = R.copy()
@@ -443,6 +486,7 @@ def fit_exposure(p, name, outdir="outputs", log=print):
             sub = np.zeros_like(feat)
             _add(sub, m, xc, yc, V_ROWS, V_COLS)
             mask[sub > 0] |= FITTED_V
+            vplaces.append((xc, yc, foot))
             if v["src"]:
                 vskip.add(next(z["i"] for z in zpos if z is not None
                                and z["src"] == v["src"]))
@@ -458,7 +502,7 @@ def fit_exposure(p, name, outdir="outputs", log=print):
             "zeroth orders left as modelled")
     else:
         fit_small_zeroths(R, err, bad, zpos, modes, mean, feat, mask,
-                          rows_out, skip=vskip)
+                          rows_out, skip=vskip, places=zplaces)
         # zeroth orders of sources outside the field (no predicted
         # position): fit the modes at the suspected ones
         zf = os.path.join(outdir, f"zeroth_{name}.json")
@@ -477,14 +521,9 @@ def fit_exposure(p, name, outdir="outputs", log=print):
                             piece=(np.zeros((1, 1), np.float32),
                                    int(zz["x"]), int(zz["y"]))))
         fit_small_zeroths(R, err, bad, ext, modes, mean, feat, mask,
-                          rows_out, offfield=True)
-    # 3. mask what the fits leave behind
-    near = binary_dilation(mask > 0, iterations=3)
-    z = np.where(bad, 0.0, R / err)
-    zs = uniform_filter(z.astype(np.float32), 3)
-    m = near & (np.abs(zs) > MASK_SIGMA)
-    m = binary_dilation(m, iterations=MASK_GROW)
-    mask[m] |= MASKED
+                          rows_out, offfield=True, places=zplaces)
+    # 3. mask what the fits leave behind, as clean regions
+    mask_leftovers(R, err, bad, mask, vplaces, zplaces, mean)
     T = Table(rows=rows_out) if rows_out else Table(
         names=("kind", "source", "x", "y", "flux_pred", "amplitude",
                "snr_pred"), dtype=(str, int, float, float, float, float,
@@ -505,6 +544,54 @@ def fit_exposure(p, name, outdir="outputs", log=print):
     log(f"  {n0} zeroth orders and {nv} V patterns fitted; "
         f"{100 * (mask & MASKED > 0).mean():.2f} % of pixels masked")
     return T
+
+
+def mask_leftovers(R, err, bad, mask, vplaces, zplaces, mean):
+    """Mark MASKED where a fit leaves more than MASK_SIGMA x the noise.
+
+    The residual / noise is smoothed (Gaussian, RES_SMOOTH px, bad pixels
+    excluded), so single noisy pixels do not count; its smoothed noise is
+    ~0.2, so the threshold of 1 is a > 5-sigma excess. Then, per feature:
+      V pattern  the excess pixels inside its footprint (grown by 5 px)
+                 that have an excess at their mirror position too (the
+                 pattern is symmetric; a one-sided excess is a source's)
+                 are closed, filled and cleaned of islands < MASK_MIN_AREA
+                 px, grown by MASK_GROW px, within the footprint;
+      zeroth     if >= Z_MASK_MIN of its pixels exceed the threshold, its
+                 whole support (where its template has light, symmetric
+                 about its column, grown by MASK_GROW px) is masked;
+                 otherwise none of it.
+    """
+    from scipy.ndimage import binary_dilation, gaussian_filter
+    good = (~bad & np.isfinite(R) & np.isfinite(err)).astype(np.float32)
+    z = np.where(good > 0, R / np.where(np.isfinite(err), err, 1.0), 0.0)
+    zs = gaussian_filter(z.astype(np.float32), RES_SMOOTH)
+    ws = gaussian_filter(good, RES_SMOOTH)
+    zs = np.where(ws > 0.3, zs / np.maximum(ws, 1e-6), 0.0)
+    hot = np.abs(zs) > MASK_SIGMA
+    for xc, yc, foot in vplaces:
+        h, ok = _cut(hot.astype(np.float32), xc, yc, V_ROWS, V_COLS)
+        region = binary_dilation(foot, iterations=5)
+        # the pattern is symmetric, so is what its fit leaves: an excess on
+        # one side only belongs to something else (a source's trace)
+        hh = (h > 0) & region
+        hh = hh & hh[:, ::-1]
+        m = smooth_region(hh, 0.5, MASK_MIN_AREA, close=4, grow=MASK_GROW)
+        m = (m | m[:, ::-1]) & binary_dilation(foot, iterations=7) & ok
+        sub = np.zeros(mask.shape, np.float32)
+        _add(sub, m.astype(np.float32), xc, yc, V_ROWS, V_COLS)
+        mask[sub > 0] |= MASKED
+    if mean is None or not zplaces:
+        return
+    sup = mean > 0
+    sup = binary_dilation(sup | sup[:, ::-1], iterations=MASK_GROW)
+    for xc, yc in zplaces:
+        h, ok = _cut(hot.astype(np.float32), xc, yc, Z_ROWS, Z_COLS)
+        if int(((h > 0) & sup).sum()) < Z_MASK_MIN:
+            continue
+        sub = np.zeros(mask.shape, np.float32)
+        _add(sub, (sup & ok).astype(np.float32), xc, yc, Z_ROWS, Z_COLS)
+        mask[sub > 0] |= MASKED
 
 
 def apply(g, outdir, name):

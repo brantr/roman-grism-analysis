@@ -321,15 +321,24 @@ with fitted ones:
   its arms intersect), the column of symmetry is found by mirror
   correlation. The model is the pattern's own symmetric part: each pixel
   and its mirror image, the smaller of the two (light on one side only,
-  such as other sources, is not part of it), smoothed by a 2 px Gaussian,
-  within a symmetric footprint where it exceeds 3σ. The patterns'
-  shapes differ from star to star (arm angle and curvature depend on
-  position), so one template cannot be fitted to all of them; with more
-  bright stars, an NMF of the patterns would be the next step.
-- **Masking.** Within 3 px of a fitted feature, where the residual
-  averaged over 3×3 pixels still exceeds the noise (`MASK_SIGMA` = 1; a
-  3×3 mean has a third of the per-pixel noise, so this is a 3σ excess of
-  the mean), grown by 2 px, the pixels are masked.
+  such as other sources, is not part of it), smoothed by a 2 px Gaussian.
+  The footprint is where this, smoothed by another 4 px, exceeds 3σ, with
+  gaps closed, holes filled and islands under 2000 px dropped; only pieces
+  whose two mirror sides agree to within a factor of ~3 are kept (two
+  unrelated traces at mirror positions are not part of the pattern), and
+  the footprint is symmetric about the axis. The patterns' shapes differ
+  from star to star (arm angle and curvature depend on position), so one
+  template cannot be fitted to all of them; with more bright stars, an
+  NMF of the patterns would be the next step.
+- **Masking.** The residual / noise is smoothed by a 1.5 px Gaussian
+  (noise ~0.2), and pixels above `MASK_SIGMA` = 1 (a > 5σ excess) count
+  as left over. In a V pattern, only excesses present at both mirror
+  positions count (the pattern is symmetric; a one-sided excess is a
+  source's); they are closed, filled, cleaned of islands under 150 px,
+  grown by 2 px and kept within the footprint, so the masked region is a
+  few smooth, symmetric pieces. A zeroth order is masked as a whole (its
+  template's support, symmetric about its column) if at least 10 of its
+  pixels are left over, and not at all otherwise.
 
 Output: `mask_<grism>.fits`: `MASK` (bits: 1 zeroth order fitted, 2 inside
 a V pattern's footprint, 4 masked), `FEATURE` (the fitted images minus the
