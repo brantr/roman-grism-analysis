@@ -41,14 +41,20 @@ python grism_gui.py -i data/L2 -o outputs                    # inspect and vet
 python scripts/plot_line_candidates.py -i data/L2 -o outputs -n 0 --per-page 1 --landscape  # PDF, one source per page
 python scripts/plot_line_limits.py -o outputs                # line-flux sensitivity figure
 python scripts/plot_photoz_specz.py -o outputs               # photo-z vs grism redshift figure
+
+# checks (after extract/lines; see "Testing the line search" and
+# "Auditing the grism tracks" in section 9)
+python scripts/audit_tracks.py -i data/L2 -o outputs         # every bright track: its source or why none
+python scripts/inject_lines.py -i data/L2 -o outputs --out data/L2_inj --n 400   # known lines (then rerun
+                                                             # model..lines on a copy; see section 9)
 ```
 
 `-i` is a directory of L2 `*_cal.asdf` files, searched recursively. `-o` is
 where products go. Run the steps in order: each step reads the previous
 step's products.
 
-**Parallel processing.** `trace`, `calibrate`, `model` and `extract` work
-on the grism exposures in parallel processes. `-j N` / `--jobs N` sets how
+**Parallel processing.** `trace`, `calibrate`, `model`, `features` and
+`extract` work on the grism exposures in parallel processes. `-j N` / `--jobs N` sets how
 many; by default half the CPUs (at most 8), limited to what the memory
 allows (about 3 GB per process in `model` and `extract`, 2.9 GB measured).
 Each exposure's messages are printed together when it finishes.
