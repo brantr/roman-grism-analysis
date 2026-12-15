@@ -875,7 +875,7 @@ exposures and scores what the line search finds:
 ```bash
 python scripts/inject_lines.py -i data/L2 -o outputs --out data/L2_inj --n 400
 cp -r outputs outputs_inj
-for s in model extract lines limits; do
+for s in model features extract lines limits; do
   python grism_extract.py $s -i data/L2_inj -o outputs_inj
 done
 python scripts/inject_lines.py --score -i data/L2_inj -o outputs_inj

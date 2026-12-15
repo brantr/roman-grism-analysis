@@ -21,7 +21,7 @@ have it (the line's own photon noise is small at these fluxes).
 Then rerun the steps that read the grism data, on a copy of the products:
 
     cp -r outputs outputs_inj
-    for s in model extract lines; do
+    for s in model features extract lines; do
         python grism_extract.py $s -i data/L2_inj -o outputs_inj; done
     python scripts/inject_lines.py --score -i data/L2_inj -o outputs_inj
 
