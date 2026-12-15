@@ -192,7 +192,9 @@ def zeroth_suspects(R, err, bad, feat, dy0=-1384.0, nsig=8.0, M=None):
     pk = (zz == maximum_filter(zz, (25, 7))) & (zz > nsig)
     rows = []
     for y, x in zip(*np.nonzero(pk)):
-        if y < 30 or y > ny - 30 or x < 5 or x > nx - 5:
+        # the cutouts below reach 30 rows and 8 columns from the peak; a
+        # negative start would wrap round to the far edge of the detector
+        if y < 30 or y > ny - 31 or x < 8 or x > nx - 9:
             continue
         if feat["dist"][min(y // 4, feat["dist"].shape[0] - 1),
                         min(x // 4, feat["dist"].shape[1] - 1)] < 20:
@@ -211,7 +213,8 @@ def zeroth_suspects(R, err, bad, feat, dy0=-1384.0, nsig=8.0, M=None):
         rise, fall = j - lo_, hi_ - j
         prof = np.where(bad[y - 3:y + 4, x - 8:x + 9], 0,
                         R[y - 3:y + 4, x - 8:x + 9]).sum(0)
-        wid = int((prof > 0.5 * prof.max()).sum()) if prof.max() > 0 else 99
+        wid = (int((prof > 0.5 * prof.max()).sum())
+               if prof.size and prof.max() > 0 else 99)
         if not (10 <= L <= 25 and wid <= 6
                 and max(rise, fall) >= 2 * max(min(rise, fall), 1)):
             continue
