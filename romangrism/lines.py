@@ -270,7 +270,8 @@ def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0,
     # outside the field
     from . import artefacts as af
     if "artefact" in t.colnames:
-        art = {int(i): str(f) for i, f in zip(t["id"], t["artefact"])}
+        art = {int(i): f for i, f in zip(t["id"],
+                                          af.read_flags(t["artefact"]))}
     else:
         art = {}
         cp = os.path.join(outdir, f"catalog_{p.get('group', '')}.fits")
@@ -732,6 +733,22 @@ def rejected_table(found, names, C):
     return Table(rows=rows)
 
 
+def empty_line_table():
+    """A line-candidate table with no rows but the columns other steps
+    read, so that a group without lines does not break them."""
+    from astropy.table import Table
+    cols = [("id", int), ("ra", float), ("dec", float), ("x_ref", float),
+            ("y_ref", float), ("wave", float), ("dwave", float),
+            ("n_exp", int), ("n_cover", int), ("snr_line", float),
+            ("snr_min", float), ("snr_max", float), ("noise_scale", float),
+            ("exposures", str), ("single_exposure", bool),
+            ("alt_sources", str), ("in_parent", int),
+            ("xdet_first", float), ("ydet_first", float),
+            ("flux_ref", float), ("is_star", bool), ("z_if_Ha", float),
+            ("z_if_OIII", float), ("pair_id", str)]
+    return Table(names=[c for c, _ in cols], dtype=[d for _, d in cols])
+
+
 def resolve_ambiguous(rows, dx=4.0, dy=8.0):
     """A line on traces that cannot be told apart is confirmed for each of
     their sources; keep it once, for the source whose trace it is closest
@@ -914,7 +931,7 @@ def confirm_multi(found, names, dwave=25.0, single_snr=7.0):
                 z_if_Ha=float(w.mean() / LINES["Ha"] - 1),
                 z_if_OIII=float(w.mean() / LINES["[OIII]"] - 1)))
     rows = resolve_ambiguous(rows)
-    C = Table(rows=rows) if rows else Table(names=("id", "wave", "snr_min"))
+    C = Table(rows=rows) if rows else empty_line_table()
     if len(C):
         pz = {}
         for sid in set(C["id"]):

@@ -383,8 +383,10 @@ class Session:
         # spurious catalog sources (streaks, saturated-star halos)
         self.artefact = {}
         if "artefact" in self.cat.colnames:
-            self.artefact = {int(i): str(f) for i, f in
-                             zip(self.cat["id"], self.cat["artefact"]) if f}
+            from romangrism import artefacts as af_
+            self.artefact = {int(i): f for i, f in
+                             zip(self.cat["id"],
+                                 af_.read_flags(self.cat["artefact"])) if f}
         else:
             cp = os.path.join(outdir, f"catalog_{self.group}.fits")
             if os.path.exists(cp) and self.assoc is None:

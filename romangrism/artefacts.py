@@ -30,6 +30,15 @@ HALO_FRAC = 1e-3         # their radius that are < 1e-3 x the star's flux
 HALO_MAX_AREA = 150      # and have segments < 150 px
 
 
+def read_flags(col):
+    """The `artefact` column as plain strings, '' for real sources. Empty
+    strings written to FITS come back masked (printing as '--'), which
+    would otherwise read as a flag."""
+    v = np.ma.filled(np.ma.asarray(col).astype(str), "")
+    v = np.char.strip(v.astype(str))
+    return np.where((v == "--") | (v == "None"), "", v)
+
+
 def _streaks(x, y, max_lines=8):
     """Straight lines with many sources: [(indices, angle_deg, rho)]."""
     n = len(x)

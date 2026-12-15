@@ -1286,6 +1286,8 @@ def run_photoz(args):
         if not os.path.exists(lc):
             continue
         C = Table.read(lc)
+        if not len(C) or "is_star" not in C.colnames:
+            continue                  # no lines in this group
         C = C[~C["is_star"]]
         names = [tag(p["grism"], p) for p in ps]
         specs = [Table(fits.getdata(os.path.join(args.outdir,

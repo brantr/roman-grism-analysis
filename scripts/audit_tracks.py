@@ -184,7 +184,7 @@ def audit(p, name, gname, outdir, plot=True):
     ids = np.asarray(t["id"], int)
     # spurious catalog sources (streaks, saturated-star halos)
     if "artefact" in t.colnames:
-        art = np.asarray(t["artefact"]).astype(str)
+        art = af.read_flags(t["artefact"])
     else:
         cat = Table.read(os.path.join(outdir, f"catalog_{gname}.fits"))
         fl, _ = af.flag_catalog(cat, tr.point_like(cat),
