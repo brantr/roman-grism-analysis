@@ -44,6 +44,7 @@ python scripts/plot_photoz_specz.py -o outputs               # photo-z vs grism 
 
 # checks (after extract/lines; see "Testing the line search" and
 # "Auditing the grism tracks" in section 9)
+python scripts/check_traces.py -i data/L2 -o outputs         # are the traces assigned to the right sources?
 python scripts/audit_tracks.py -i data/L2 -o outputs         # every bright track: its source or why none
 python scripts/inject_lines.py -i data/L2 -o outputs --out data/L2_inj --n 400   # known lines (then rerun
                                                              # model..lines on a copy; see section 9)
@@ -881,6 +882,39 @@ done
 python scripts/inject_lines.py --score -i data/L2_inj -o outputs_inj
 ```
 
+**Checking the trace–source assignments.** `scripts/check_traces.py`
+(after `model`) measures, for every catalog source in every exposure, the
+continuum in the grism image along the source's predicted trace and where
+it is centred across the dispersion, independently of the forward model
+and the extraction (`romangrism/tracecheck.py`). One line per exposure:
+
+```
+wfi01_g0007 [wfi01_pa164p9; 14 geometry stars, this exposure]: visible 589 of 4816
+  sources (225 isolated); found 89 %; offset +0.20 ± 0.73 px, varies 0.2 px; flux 0.93 -> OK
+```
+
+- *visible*: sources whose continuum should be detectable in this
+  exposure (predicted S/N > 10 summed over the whole trace). On the test
+  data that is 12 % of the catalog. The other 88 % are well detected in
+  the direct image but have noise for a spectrum in a single exposure
+  (a galaxy at the catalog's median flux has ~1/50 of the per-pixel noise
+  in each trace pixel); only their emission lines can show.
+- *found*: of the visible, isolated sources, the fraction with a trace
+  measured within 2 px of the predicted column. *offset*: its median,
+  scatter and variation between detector quadrants. *flux*: measured /
+  predicted continuum.
+- The verdict is not OK when fewer than 70 % are found, the median offset
+  exceeds 1 px or it varies by more than 1.5 px over the detector: that
+  exposure's trace geometry is wrong (too few geometry stars, or a catalog
+  borrowed from another roll that is misaligned).
+
+`tracecheck_<grism>.png` shows the evidence, including stacked profiles of
+sources far too faint to see one by one: a peak at 0 px shows that even
+those traces are at the right place. With the files present, the GUI's
+**visible traces** subset lists the sources that should show a trace,
+brightest first, and each source card says what was predicted and
+measured.
+
 **Auditing the grism tracks.** `scripts/audit_tracks.py` finds every
 bright spectral track in each grism exposure and says which source makes
 it. In chunks of 40 rows, the columns where the S/N of a 3-column sum
@@ -1138,6 +1172,7 @@ exposure times. `--format png` or `pdf` writes just one of them. What it shows a
 | `rejected_<group>.fits` (`_mf`) | lines | sources whose candidates all failed: best candidate and why |
 | `tracks_<grism>.fits`, `.png` | `scripts/audit_tracks.py` | every bright track in the grism exposure, its source, how much of it the model explains, or why no source |
 | `mask_<grism>.fits` | features | fitted zeroth orders and V patterns (`FEATURE`) and the mask: bit 1 zeroth fitted, 2 V footprint, 4 masked (DO_NOT_USE downstream) |
+| `tracecheck_<grism>.fits`, `.png`, `tracecheck_summary.txt` | `scripts/check_traces.py` | per source: predicted and measured continuum S/N over the trace and the trace's offset from its predicted column; per-exposure verdict |
 | `zeroth_suspects_<grism>.fits` | `scripts/audit_tracks.py` | compact zeroth-order-shaped features; `out_of_field` = suspected zeroth orders of sources outside the field |
 | `field_catalog.fits` | combine | every source of every roll: primary IDs, plus sources seen only in another roll |
 | `field_assoc.fits` | combine | primary source ID with each roll's ID and separation |

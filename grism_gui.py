@@ -380,6 +380,23 @@ class Session:
             from romangrism import zguess as zg_
             zg_.apply_photoz(self.zinfo, self.photoz_of)
         self.verdicts = self._load_verdicts()
+        # continuum trace check (scripts/check_traces.py): per source the
+        # best predicted S/N over the exposures, with what was measured
+        self.tracecheck = {}
+        for n_ in getattr(self, "names", []):
+            tp = os.path.join(outdir, f"tracecheck_{n_}.fits")
+            if not os.path.exists(tp):
+                continue
+            tt_ = Table.read(tp)
+            tt_["offset"] = np.ma.filled(np.ma.asarray(tt_["offset"],
+                                                       float), np.nan)
+            for r in tt_:
+                i_ = int(r["id"])
+                b_ = self.tracecheck.get(i_)
+                if b_ is None or r["pred_snr"] > b_["pred"]:
+                    self.tracecheck[i_] = dict(
+                        pred=float(r["pred_snr"]), meas=float(r["meas_snr"]),
+                        off=float(r["offset"]), exposure=n_)
         # spurious catalog sources (streaks, saturated-star halos)
         self.artefact = {}
         if "artefact" in self.cat.colnames:
@@ -861,8 +878,14 @@ class Inspector(QtWidgets.QMainWindow):
         # left: subset + table
         lw = QtWidgets.QVBoxLayout()
         self.subset_box = QtWidgets.QComboBox()
-        self.subset_box.addItems(["lines", "unvetted lines", "galaxies",
-                                  "stars", "all"])
+        self.subset_box.addItems(["lines", "unvetted lines",
+                                  "visible traces", "galaxies", "stars",
+                                  "all"])
+        self.subset_box.setToolTip(
+            "visible traces: sources whose continuum should be detectable "
+            "in one exposure (predicted S/N > 10 over the trace), "
+            "brightest first; needs scripts/check_traces.py. Most other "
+            "sources are too faint to show a trace in a single exposure.")
         self.subset_box.currentTextChanged.connect(self.set_subset)
         lw.addWidget(self.subset_box)
         self.table = QtWidgets.QTableWidget(0, 8)
@@ -3035,6 +3058,15 @@ class Inspector(QtWidgets.QMainWindow):
             order = by_snr
         elif mode == "unvetted lines":
             order = [k for k in by_snr if int(S.ids[k]) not in S.verdicts]
+        elif mode == "visible traces":
+            tc = S.tracecheck
+            order = sorted((S.k_of[i] for i in tc if i in S.k_of
+                            and tc[i]["pred"] >= 10),
+                           key=lambda k: -tc[int(S.ids[k])]["pred"])
+            if not tc:
+                self.status.showMessage(
+                    "No trace check found: run scripts/check_traces.py "
+                    "-i <data> -o <outputs>")
         elif mode == "stars":
             order = list(np.where(star)[0][np.argsort(
                 -np.asarray(t["flux_" + S.refband])[star])])
@@ -3592,6 +3624,21 @@ class Inspector(QtWidgets.QMainWindow):
         if rj:
             rows.append(f"<span style='color:{mut}'>"
                         + _reject_tip(rj).replace(" — ", "<br>") + "</span>")
+        tcr = getattr(S, "tracecheck", {}).get(ida)
+        if tcr:
+            if tcr["pred"] < 3:
+                msg = "too faint for a visible trace in one exposure"
+            elif tcr["pred"] < 10:
+                msg = "marginal in one exposure"
+            elif tcr["meas"] > 5 and abs(tcr["off"]) < 2:
+                msg = "trace found where predicted"
+            else:
+                msg = "trace NOT where predicted (blended, or check)"
+            off_ = (f", offset {tcr['off']:+.1f} px"
+                    if np.isfinite(tcr["off"]) and tcr["pred"] >= 10 else "")
+            rows.append(f"<span style='color:{mut}'>continuum trace: "
+                        f"predicted S/N {tcr['pred']:.0f}, measured "
+                        f"{tcr['meas']:.0f}{off_} — {msg}</span>")
         if zi and zi.get("alt_sources"):
             rows.append(f"<span style='color:{mut}'>the line lies where this "
                         "source's trace overlaps those of "

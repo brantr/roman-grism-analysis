@@ -909,3 +909,38 @@ to 0.9 %, and the injection test improved: 220 of 400 lines confirmed on
 their own source (193 with the first masks, 205 before the features step),
 plus 37 on an overlapping trace with the right source as the alternative.
 The test data still give the same 7 lines.
+
+## Are traces assigned to the right sources? (December 2026)
+
+Tested directly on the test data (`scripts/check_traces.py`), without the
+forward model or the extraction: the continuum along each source's
+predicted trace and its centroid across the dispersion.
+
+- Only 589 of 4816 sources (12 %) have a predicted continuum S/N > 10
+  summed over the whole trace in one exposure. The per-pixel noise is
+  0.05 DN/s; the stacked trace of galaxies with F158 = 10–30 peaks at
+  0.004 DN/s per pixel and that of F158 = 3–10 at 0.001. Most sources'
+  2D cutouts and 1D spectra are therefore noise in a single exposure.
+- Of the 225 visible sources that are isolated, 96 % have a measured
+  trace S/N > 5 and 89 % also lie within 2 px of the predicted column;
+  the offset is +0.2 ± 0.7 px and varies by 0.2–0.5 px over the detector;
+  measured / predicted continuum is 0.93.
+- Stacks of galaxies too faint to see singly (predicted S/N 1–3 and 3–10,
+  600 each) peak at 0 px, while stacks at random offsets are flat: their
+  traces are at the predicted place too.
+- The simulated second roll with a borrowed catalog gives the same
+  (offset +0.1 ± 0.7 px, 84–85 % found).
+- In the track audit, 92 % of the track length in the image is matched to
+  a catalog source's model.
+
+The trace is offset across the dispersion from its source by −65 to +4 px
+depending on position (`dx` in `trace_<grism>.json`), and the zeroth order
+by −44 to +3 px (and −1384 rows); both are fitted per exposure from stars
+and applied.
+
+So on the test data the assignments are right. On other data the same
+script shows, per exposure, whether they are; a wrong geometry (few
+geometry stars, a misaligned borrowed catalog) shows as a non-zero or
+position-dependent offset. Bright tracks without a source there are mostly
+from sources outside the direct-image coverage ("no direct coverage" in
+the track audit).
