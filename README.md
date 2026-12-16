@@ -927,6 +927,14 @@ With the files present, the GUI uses them:
 - Each source card gives the predicted and measured values for the best
   exposure and for all exposures.
 
+**Waiting for forward models.** The 2D panels need each exposure's forward
+model, built the first time a source in that exposure is shown (about
+10–20 s per exposure, so minutes with many exposures). The window now
+appears first, and the status bar shows a progress bar with the exposure
+being built, the time elapsed and an estimate of the time left; the same
+line is printed in the terminal. The window does not respond while a
+model is being built. Later sources reuse the models.
+
 **2D stacks.** The Spectra panel starts with one **stack** panel per roll
 angle (button *stack*): the contamination-subtracted 2D cutouts of all the
 exposures at that roll, put on the first one's wavelength grid and averaged

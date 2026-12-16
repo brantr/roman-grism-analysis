@@ -35,6 +35,7 @@ Verdicts are written to <outdir>/inspection_<group>.fits and .csv.
 import argparse
 import datetime
 import os
+import time
 import sys
 
 import numpy as np
@@ -777,6 +778,7 @@ class Inspector(QtWidgets.QMainWindow):
         self.sliders = {}
         self._level_src = {}
         self.setWindowTitle("Roman Grism Inspector")
+        self._ready = False        # forward models wait for the window
         T = self.T
         pg.setConfigOptions(imageAxisOrder="row-major", antialias=True,
                             background=T["panel"], foreground=T["muted"])
@@ -1204,6 +1206,18 @@ class Inspector(QtWidgets.QMainWindow):
         self.status = QtWidgets.QStatusBar()
         self.setStatusBar(self.status)
         self.status.showMessage(self.HELP)
+        # progress of slow work (building forward models): text + bar at
+        # the right of the status bar, shown only while busy
+        self.busy_lab = QtWidgets.QLabel()
+        self.busy_bar = QtWidgets.QProgressBar()
+        self.busy_bar.setFixedWidth(220)
+        self.busy_bar.setFixedHeight(10)
+        self.busy_bar.setTextVisible(False)
+        self.status.addPermanentWidget(self.busy_lab)
+        self.status.addPermanentWidget(self.busy_bar)
+        self.busy_lab.hide()
+        self.busy_bar.hide()
+        self._fm_secs = []
 
         sc = {"Right": self.next, "n": self.next, "Left": self.prev,
               "p": self.prev, "g": lambda: self.set_verdict("good"),
@@ -1333,11 +1347,8 @@ class Inspector(QtWidgets.QMainWindow):
                 self.gr_exp.blockSignals(False)
                 e, k = e1, k1
         if self._gr_loaded != (e, kind) or reload:
-            if self.S._fm[e] is None:
-                self.status.showMessage(f"Building the forward model for "
-                                        f"exposure {e + 1} (first time "
-                                        f"only)…")
-                QtWidgets.QApplication.processEvents()
+            if not self._ensure_models([e]):
+                return
             img = self._grism_image(e, kind)
             ny, nx = img.shape
             # rotated view: x = detector y, y = detector x
@@ -1844,11 +1855,8 @@ class Inspector(QtWidgets.QMainWindow):
     def _fm_draw(self, reload=False):
         e = self.fm_exp.currentIndex()
         if reload or self._fm_loaded != e:
-            if self.S._fm[e] is None:
-                self.status.showMessage(f"Building the forward model for "
-                                        f"exposure {e + 1} (first time "
-                                        f"only)…")
-                QtWidgets.QApplication.processEvents()
+            if not self._ensure_models([e]):
+                return
             ims = [self._grism_image(e, k) for k in
                    ("data − background", "model", "residual")]
             ny, nx = ims[0].shape
@@ -2531,14 +2539,13 @@ class Inspector(QtWidgets.QMainWindow):
         vals = []
         nrolls = len(self.S.field_groups)
         seen = 0
+        if not self._ensure_models(
+                [v["e"] for v in self.roll_views
+                 if v["loaded"] != kind or reload]):
+            return
         for v in self.roll_views:
             e = v["e"]
             if v["loaded"] != kind or reload:
-                if self.S._fm[e] is None:
-                    self.status.showMessage(
-                        f"Building the forward model of {self.S.names[e]} "
-                        "(first time only)…")
-                    QtWidgets.QApplication.processEvents()
                 img = self._grism_image(e, kind)
                 ny, nx = img.shape
                 v["im"].setImage(np.nan_to_num(img.astype(np.float32)),
@@ -3910,18 +3917,76 @@ class Inspector(QtWidgets.QMainWindow):
         self.dc_mark.setData([x], [y])
         self.ov_sel.setData([x], [y])
 
+    def showEvent(self, ev):
+        """The first time the window is shown: draw what needs the forward
+        models only now, so that the window appears at once and their
+        progress can be seen."""
+        super().showEvent(ev)
+        if not self._ready:
+            self._ready = True
+            QtCore.QTimer.singleShot(0, self._start)
+
+    def _start(self):
+        if hasattr(self, "k"):
+            self._draw_2d()
+            self._draw_grism()
+
+    @staticmethod
+    def _mmss(sec):
+        sec = int(round(max(sec, 0)))
+        return f"{sec // 60}:{sec % 60:02d}"
+
+    def _ensure_models(self, exps):
+        """Build the forward models of the exposures that do not have one
+        yet, showing which one is being built, the time elapsed and an
+        estimate of the time left (from the models built so far in this
+        session). Returns False if nothing may be built yet."""
+        if not self._ready:
+            return False
+        need = [e for e in dict.fromkeys(exps) if self.S._fm[e] is None]
+        if not need:
+            return True
+        app = QtWidgets.QApplication
+        self.busy_bar.setRange(0, len(need))
+        self.busy_bar.setValue(0)
+        self.busy_lab.show()
+        self.busy_bar.show()
+        app.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
+        t0 = time.time()
+        try:
+            for i, e in enumerate(need):
+                left = len(need) - i
+                per = (float(np.median(self._fm_secs)) if self._fm_secs
+                       else None)
+                eta = (f"about {self._mmss(per * left)} left" if per
+                       else "estimating the time left…")
+                msg = (f"Building forward models (first time only): "
+                       f"{i + 1} of {len(need)} · {self.S.names[e]} · "
+                       f"{self._mmss(time.time() - t0)} elapsed · {eta}")
+                self.busy_lab.setText(msg)
+                self.status.showMessage("Working…  the window does not "
+                                        "respond while a model is built")
+                print("\r" + msg + "   ", end="", flush=True)
+                app.processEvents()
+                t1 = time.time()
+                self.S.model(e)
+                self._fm_secs.append(time.time() - t1)
+                self.busy_bar.setValue(i + 1)
+                app.processEvents()
+        finally:
+            app.restoreOverrideCursor()
+            self.busy_lab.hide()
+            self.busy_bar.hide()
+            self.status.showMessage(self.HELP)
+            print(f"\rforward models: {len(need)} built in "
+                  f"{self._mmss(time.time() - t0)}" + " " * 90, flush=True)
+        return True
+
     def _cut_for(self, e):
         k = self.S.row(e, int(self.S.ids[self.k]))
-        if k is None:
+        if k is None or not self._ensure_models([e]):
             return None, None
-        if self.S._fm[e] is None:
-            self.status.showMessage(f"Building the forward model for "
-                                    f"exposure {e + 1} (first time only)…")
-            QtWidgets.QApplication.processEvents()
-        c = self.S.cutout(e, k)
-        if self.status.currentMessage().startswith("Building"):
-            self.status.showMessage(self.HELP)
-        return c, k
+        return self.S.cutout(e, k), k
 
     def _draw_2d(self):
         self._cuts = {}
@@ -3948,6 +4013,11 @@ class Inspector(QtWidgets.QMainWindow):
             if ne < self.S.n_exp else
             (f"{ne} exposure(s) × {len(self.p2d_kinds)} = {nv} panels · "
              "scroll for more" if nv > 6 else ""))
+        self._ensure_models(
+            [e for e in range(self.S.n_exp)
+             if self.S.row(e, sid) is not None
+             and (any(e == q[2] for q in self.p2d)
+                  or any(e in st["exps"] for st in self.p2d_stack))])
         for p, im, e, j, lines in self.p2d:
             if e not in self._cuts:
                 self._cuts[e] = self._cut_for(e)
