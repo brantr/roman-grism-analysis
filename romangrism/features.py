@@ -34,7 +34,9 @@ masked. Per-exposure output `mask_<grism>.fits`:
 
   MASK     (uint8) bit 1: zeroth order fitted; bit 2: inside a fitted V
            pattern's footprint (symmetric about its axis); bit 4: masked
-           (fit residual too large) - treated as DO_NOT_USE downstream.
+           (fit residual too large) - treated as DO_NOT_USE downstream;
+           bit 8: diffuse light above 0.2 x the noise subtracted.
+  DIFFUSE  (float32) the diffuse-light part of FEATURE.
   FEATURE  (float32) image subtracted from the data.
   FITS     table: one row per fitted feature.
 """
@@ -42,7 +44,10 @@ import os
 
 import numpy as np
 
-FITTED_ZEROTH, FITTED_V, MASKED = 1, 2, 4
+FITTED_ZEROTH, FITTED_V, MASKED, DIFFUSE = 1, 2, 4, 8
+DIFFUSE_BLOCK = 16        # diffuse light: masked medians in 16x16 px blocks
+DIFFUSE_SMOOTH = 3        # ... smoothed over 3x3 blocks (~48 px)
+DIFFUSE_SIG = 0.2         # bit 8 where it exceeds 0.2 x the pixel noise
 MASK_SIGMA = 1.0          # mask where |3x3 mean residual| > 1 x noise
 MASK_GROW = 2             # ... grown by 2 px
 Z_ROWS = (-55, 20)        # zeroth-order cutout: rows around its position
@@ -524,6 +529,17 @@ def fit_exposure(p, name, outdir="outputs", log=print):
                           rows_out, offfield=True, places=zplaces)
     # 3. mask what the fits leave behind, as clean regions
     mask_leftovers(R, err, bad, mask, vplaces, zplaces, mean)
+    # 4. diffuse light: what is left on large scales once every source's
+    #    trace is masked (the arms and halo of bright-star patterns beyond
+    #    their fitted footprints, scattered light, dark wedges); the
+    #    background model follows only columns
+    vfoot = (mask & FITTED_V) > 0
+    L = diffuse_light(R, err, bad | ((mask & MASKED) > 0) | vfoot, fm.image)
+    L[vfoot] = 0.0          # the V patterns have their own model
+    feat += L
+    R -= L
+    mask[np.abs(L) > DIFFUSE_SIG * np.where(np.isfinite(err), err,
+                                            np.inf)] |= DIFFUSE
     T = Table(rows=rows_out) if rows_out else Table(
         names=("kind", "source", "x", "y", "flux_pred", "amplitude",
                "snr_pred"), dtype=(str, int, float, float, float, float,
@@ -534,7 +550,8 @@ def fit_exposure(p, name, outdir="outputs", log=print):
     hdr["NMODES"] = (0 if modes is None else len(modes), "zeroth NMF modes")
     hl = fits.HDUList([fits.PrimaryHDU(mask, header=hdr),
                        fits.ImageHDU(feat, name="FEATURE"),
-                       fits.BinTableHDU(T, name="FITS")])
+                       fits.BinTableHDU(T, name="FITS"),
+                       fits.ImageHDU(L.astype(np.float32), name="DIFFUSE")])
     if modes is not None:
         hl.append(fits.ImageHDU(modes.astype(np.float32), name="MODES"))
         hl.append(fits.ImageHDU(mean.astype(np.float32), name="ZTEMPLATE"))
@@ -592,6 +609,53 @@ def mask_leftovers(R, err, bad, mask, vplaces, zplaces, mean):
         sub = np.zeros(mask.shape, np.float32)
         _add(sub, (sup & ok).astype(np.float32), xc, yc, Z_ROWS, Z_COLS)
         mask[sub > 0] |= MASKED
+
+
+def diffuse_light(R, err, bad, model, block=DIFFUSE_BLOCK,
+                  smooth=DIFFUSE_SMOOTH):
+    """Smooth image of the light that neither the forward model nor the
+    column background explains, on scales of ~50 px. Pixels on any
+    source's trace (model > 0.3 x noise, grown by 3 px), bad and masked
+    pixels are left out; the rest is medianed in `block` x `block` boxes
+    (at least a quarter of each box unmasked; empty boxes filled from
+    their neighbours), smoothed over `smooth` x `smooth` boxes and
+    interpolated back to every pixel. Compact things (lines, faint traces
+    a few px wide) barely change a box's median."""
+    import warnings
+
+    from scipy.ndimage import binary_dilation, map_coordinates, median_filter
+    ny, nx = R.shape
+    on = model > 0.3 * np.where(np.isfinite(err), err, np.inf)
+    on = binary_dilation(on, iterations=3)
+    m = bad | on | ~np.isfinite(R)
+    nby, nbx = ny // block, nx // block
+    r = np.where(m, np.nan, R)[:nby * block, :nbx * block]
+    r = r.reshape(nby, block, nbx, block).swapaxes(1, 2).reshape(
+        nby, nbx, block * block)
+    frac = np.isfinite(r).mean(2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        med = np.nanmedian(r, axis=2)
+    med[frac < 0.25] = np.nan
+    # fill empty boxes from their neighbours (growing outwards)
+    for _ in range(8):
+        hole = ~np.isfinite(med)
+        if not hole.any():
+            break
+        pad = np.pad(med, 1, mode="edge")
+        nb = np.stack([pad[1 + dy:1 + dy + nby, 1 + dx:1 + dx + nbx]
+                       for dy in (-1, 0, 1) for dx in (-1, 0, 1)])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            fill = np.nanmedian(nb, axis=0)
+        med = np.where(hole, fill, med)
+    med = np.nan_to_num(med)
+    med = median_filter(med, size=smooth, mode="nearest")
+    yy = (np.arange(ny) + 0.5) / block - 0.5
+    xx = (np.arange(nx) + 0.5) / block - 0.5
+    Y, X = np.meshgrid(yy, xx, indexing="ij")
+    out = map_coordinates(med, [Y, X], order=1, mode="nearest")
+    return out.astype(np.float32)
 
 
 def apply(g, outdir, name):

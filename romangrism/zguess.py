@@ -204,6 +204,10 @@ def source_redshifts(C, specs, t0):
         res[sid] = dict(z=best["z"], line=best["name"], method=best["method"],
                         lam_primary=float(prim["wave"]),
                         snr_primary=float(prim[scol]),
+                        status=(str(prim["status"]) if "status" in
+                                rows.colnames else ""),
+                        all_conflict=bool("status" in rows.colnames and all(
+                            str(v) == "conflict" for v in rows["status"])),
                         alt_sources=sorted({int(v) for a in (
                             rows["alt_sources"] if "alt_sources"
                             in rows.colnames else []) for v in
@@ -302,7 +306,7 @@ def apply_photoz(res, photoz_of, dz=0.05, floor=1e-4):
 # ------------------------------------------------------------ ranking
 RANK_TIERS = ("line pair", "single line, confirmed", "single line, ambiguous",
               "source ambiguous (overlapping traces)", "single exposure",
-              "rejected")
+              "conflict between rolls", "rejected")
 
 
 def candidate_tier(info):
@@ -310,7 +314,11 @@ def candidate_tier(info):
     redshift; then a single line confirmed in >= 2 exposures with an
     unambiguous identification; then an ambiguous one; then a line on
     traces that overlap another source's (it may be that source's); then
-    a line seen in a single exposure only."""
+    a line seen in a single exposure only; last, a source whose lines
+    are all contradicted by another roll (`combine` status conflict: not
+    seen where the other roll should have seen it)."""
+    if info.get("all_conflict") or info.get("status") == "conflict":
+        return 5
     if info.get("single_exposure"):
         return 4
     if info.get("alt_sources"):

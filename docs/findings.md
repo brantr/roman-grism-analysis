@@ -944,3 +944,21 @@ geometry stars, a misaligned borrowed catalog) shows as a non-zero or
 position-dependent offset. Bright tracks without a source there are mostly
 from sources outside the direct-image coverage ("no direct coverage" in
 the track audit).
+
+## Diffuse light from bright-star patterns (December 2026)
+
+Source 4251 in the full data set (4257 in the test set, same position)
+lies on a faint trace crossed by the lower-left V pattern's arm beyond its
+fitted footprint, and by a dark wedge of background (~50 px across) at
+about (1230, 650). The background model follows columns only (medians in
+128-row blocks), so it cannot follow such diagonal or compact structure;
+the forward model knows nothing of it. Its steps and bumps entered the
+faint spectrum and the line search: the [SIII] identification there was
+contradicted by the other roll (`combine` status *conflict*).
+
+Now: (1) `features` also subtracts a diffuse-light model (masked medians
+in 16 px boxes, smoothed to ~50 px); (2) the line search rejects lines
+where that subtracted light changes along the trace by more than half the
+line's peak (`diffuse`): 214 of 958 candidates with S/N ≥ 5 on the test
+data, 2 of 400 injected lines; (3) sources whose lines the other roll
+contradicts rank last among the line sources.

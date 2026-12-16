@@ -347,9 +347,24 @@ with fitted ones:
   template's support, symmetric about its column) if at least 10 of its
   pixels are left over, and not at all otherwise.
 
+- **Diffuse light.** Last, what is left on scales of ~50 px once every
+  source's trace is masked: the arms and halo of bright-star patterns
+  beyond their fitted footprints, scattered light, dark wedges. The
+  column background cannot follow such diagonal structure, and it put
+  steps and bumps into faint spectra that cross it. The residual is
+  medianed in 16×16 px boxes (trace pixels, bad and masked pixels left
+  out), smoothed over 3×3 boxes and interpolated back (not inside the
+  fitted V footprints, which have their own model). The line search
+  rejects a line where this subtracted light changes along the trace,
+  within the line's rows ±(4σ + 10), by more than half the line's peak
+  (`diffuse`): its subtraction is only as good as a ~50 px smooth model.
+  On the test data this rejects 214 of 958 candidates with S/N ≥ 5, and 2
+  of 400 injected lines.
+
 Output: `mask_<grism>.fits`: `MASK` (bits: 1 zeroth order fitted, 2 inside
-a V pattern's footprint, 4 masked), `FEATURE` (the fitted images minus the
-modelled zeroth orders), `FITS` (one row per fitted feature), and the
+a V pattern's footprint, 4 masked, 8 diffuse light above 0.2σ subtracted),
+`FEATURE` (the fitted images minus the modelled zeroth orders, plus the
+diffuse light), `DIFFUSE` (the diffuse light alone), `FITS` (one row per fitted feature), and the
 zeroth-order template (`MODES`, `ZTEMPLATE`). `extract` and `lines`
 subtract `FEATURE` from the data and treat bit 4 as DO_NOT_USE. The step
 is optional: without the file they run as before. After `features`, rerun
@@ -914,10 +929,11 @@ those traces are at the right place.
 
 With the files present, the GUI uses them:
 
-- It opens on the **visible traces** list: the sources whose continuum
-  should be detectable with all exposures combined (predicted S/N > 10),
-  ranked by the trace signal measured. (`--subset lines` opens on the line
-  list as before.)
+- It opens on **lines + visible traces**: every ranked source (with an
+  entry in **#**) in rank order, then the sources whose continuum should
+  be detectable with all exposures combined (predicted S/N > 10), ranked
+  by the trace signal measured. (`--subset lines` opens on the line list
+  alone; *visible traces* lists only the latter.)
 - The source list has a **trace** column: the continuum S/N measured along
   the predicted trace, all exposures combined. Below ~5 the source shows
   no trace. A `c` marks a value far above what the source can supply (a
@@ -934,6 +950,11 @@ appears first, and the status bar shows a progress bar with the exposure
 being built, the time elapsed and an estimate of the time left; the same
 line is printed in the terminal. The window does not respond while a
 model is being built. Later sources reuse the models.
+
+The spectra open zoomed to the wavelength range the 2D images cover,
+with the stacks at the top. The Photo-z vs grism tab is a fixed figure
+(its toolbar only saves it); the other figure tabs zoom, but no further
+than 50× in or 4× out.
 
 **2D stacks.** The Spectra panel starts with one **stack** panel per roll
 angle (button *stack*): the contamination-subtracted 2D cutouts of all the
@@ -1319,7 +1340,9 @@ The **#** column is the candidate rank (1 = best), and the list is in rank
 order by default: line pairs first, then single lines confirmed in ≥ 2
 exposures, ambiguous identifications, lines whose source is ambiguous
 (overlapping traces; marked **?**, the card lists the other sources) and
-single-exposure lines, each by the S/N of the identifying line. The **S/N** column is that line's S/N
+single-exposure lines, and last the lines the other roll contradicts
+(`combine` status *conflict*: the other roll was deep enough to see the
+line and did not), each by the S/N of the identifying line. The **S/N** column is that line's S/N
 (`snr_line`). Sources whose line candidates were all rejected follow,
 flagged ✗ with the first failed test in the line column (the tooltip and
 the source card give all of them), those closest to passing first. The

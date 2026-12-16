@@ -250,6 +250,12 @@ def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0,
     # fitted zeroth orders / V patterns subtracted, their masked pixels bad
     from . import features as ft
     feat_img, feat_mask = ft.apply(g, outdir, name)
+    Ldiff = None
+    mp = os.path.join(outdir, f"mask_{name}.fits")
+    if os.path.exists(mp):
+        with fits.open(mp) as h_:
+            if "DIFFUSE" in h_:
+                Ldiff = np.asarray(h_["DIFFUSE"].data, np.float32)
     if suffix == "_mf":
         R = (np.nan_to_num(g.data) - fits.getdata(os.path.join(
             outdir, f"mfcont_{name}.fits"))).astype(np.float32)
@@ -327,7 +333,7 @@ def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0,
                      model=float(A["MODEL"][k][c["row"]]), sig=sg,
                      xdet=float(x), ydet=float(y))
             c.update(profile_test(Rm, bad, float(x), float(y), sg, wk,
-                                  err=g.err))
+                                  err=g.err, diffuse=Ldiff))
             c["coverage"] = line_coverage(A["COVERAGE"][k], c["row"], sg)
             c["halfwidth"] = wk
             c["artefact"] = art.get(int(A["ID"][k]), "")
@@ -383,7 +389,7 @@ def trace_halfwidth(t, i):
     return float(min(max(w, 2.0), 15.0))
 
 
-def profile_test(Rm, bad, x, y, sigma_rows, w, err=None):
+def profile_test(Rm, bad, x, y, sigma_rows, w, err=None, diffuse=None):
     """Where the line light sits across the dispersion.
 
     The forward-model residual (bad pixels zeroed) is summed over the
@@ -461,6 +467,14 @@ def profile_test(Rm, bad, x, y, sigma_rows, w, err=None):
             out["extent_rows"] = float(np.sqrt((seg * (yy - mu) ** 2).sum()
                                                / seg.sum()))
             out["extent_len"] = int(hi_ - lo_ + 1)
+            # diffuse light (subtracted) changing along the trace near the
+            # line: its subtraction is only as good as a ~50 px smooth
+            # model, so a line must dwarf the change. Range of the diffuse
+            # light summed over the source's window, over the same rows,
+            # against the line's peak (same units)
+            if diffuse is not None:
+                dcol = diffuse[ya2:yb2, xo0:xo1].sum(1)
+                out["diffuse_ratio"] = float(np.ptp(dcol) / py_[jp])
             # asymmetry of the run about its peak: a line image is roughly
             # symmetric; a zeroth order (slow rise, sharp cut-off) or a
             # trace edge is not
@@ -595,7 +609,7 @@ def passes(r, side_snr=3.0, side_ratio=0.3, struct=2.0, contam_feat=0.15):
 # where the dispersion direction (and so the contamination) differs
 CONTAM_TESTS = ("sideband", "structure", "contam_feature", "shared",
                 "fragment", "masked", "off_trace", "spike", "elongated",
-                "zeroth", "bright_feature")
+                "zeroth", "bright_feature", "diffuse")
 
 
 def failed_tests(r, side_snr=3.0, side_ratio=0.3, struct=2.0,
@@ -621,6 +635,8 @@ def failed_tests(r, side_snr=3.0, side_ratio=0.3, struct=2.0,
         out.append("spike")
     if r.get("artefact"):
         out.append("artefact")
+    if r.get("diffuse_ratio", 0.0) > MAX_DIFFUSE_RATIO:
+        out.append("diffuse")
     if r.get("near_zeroth") or (
             r.get("extent_len", 0) - r.get("src_h", np.inf) > MAX_EXTRA_LEN
             and r.get("zeroth_zone")):
@@ -645,6 +661,8 @@ MIN_COVERAGE = 0.5     # good-pixel fraction of the profile at the line
 MAX_BAD_NEAR_PEAK = 3  # masked pixels within 2 px of the line's peak
                        # (one of them touching it): a hot-pixel cluster
 FEATURE_NEAR_PX = 400  # zone around very bright unexplained features
+MAX_DIFFUSE_RATIO = 0.5  # change of the subtracted diffuse light along the
+                         # trace near the line / the line's peak
 ZEROTH_MIN_COUNTS = 5.0    # zeroth orders brighter than 5 DN/s are avoided
 ZEROTH_BELOW = (45, 8)     # from 45 rows below to 8 rows above the
                            # zeroth-order position (its spectrum and knot)
@@ -686,6 +704,7 @@ def candidates_table(res, A, name):
                          near_zeroth=bool(r.get("near_zeroth", False)),
                          zeroth_of=int(r.get("zeroth_of", 0)),
                          bad_near_peak=int(r.get("bad_near_peak", 0)),
+                         diffuse_ratio=float(r.get("diffuse_ratio", 0.0)),
                          feature_dist=float(r.get("feature_dist", np.inf)),
                          sharpness=float(r.get("sharpness", np.nan)),
                          feat_dx=float(r.get("feat_x", np.nan) - r["xdet"]),

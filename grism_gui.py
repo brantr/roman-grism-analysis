@@ -788,7 +788,7 @@ class Inspector(QtWidgets.QMainWindow):
         self.resize(1680, 1040)
         self.restore_layout()
         if subset is None:
-            subset = "visible traces" if S.tracecheck else "lines"
+            subset = "lines + visible traces" if S.tracecheck else "lines"
         self.subset_box.blockSignals(True)
         self.subset_box.setCurrentText(subset)
         self.subset_box.blockSignals(False)
@@ -903,10 +903,12 @@ class Inspector(QtWidgets.QMainWindow):
         # left: subset + table
         lw = QtWidgets.QVBoxLayout()
         self.subset_box = QtWidgets.QComboBox()
-        self.subset_box.addItems(["lines", "unvetted lines",
-                                  "visible traces", "galaxies", "stars",
-                                  "all"])
+        self.subset_box.addItems(["lines + visible traces", "lines",
+                                  "unvetted lines", "visible traces",
+                                  "galaxies", "stars", "all"])
         self.subset_box.setToolTip(
+            "lines + visible traces (default): every ranked source (an "
+            "entry in #) in rank order, then the visible traces. "
             "visible traces: sources whose continuum should be detectable "
             "with all exposures combined (predicted S/N > 10 over the "
             "trace), ranked by the trace signal measured; needs "
@@ -929,8 +931,9 @@ class Inspector(QtWidgets.QMainWindow):
         hdr.setToolTip("candidate rank (1 = best): line pairs, then single "
                        "lines confirmed in >= 2 exposures, ambiguous "
                        "identifications, lines whose source is ambiguous "
-                       "(overlapping traces, marked ?) and single-exposure "
-                       "lines, each by "
+                       "(overlapping traces, marked ?), single-exposure "
+                       "lines and lines the other roll contradicts "
+                       "(conflict), each by "
                        "the S/N of the identifying line; sources whose line "
                        "candidates were all rejected come last (flagged)")
         self.table.horizontalHeaderItem(6).setToolTip(
@@ -1543,7 +1546,8 @@ class Inspector(QtWidgets.QMainWindow):
             h = min(H, int(w / self.aspect))
             self.child.setGeometry((W - w) // 2, (H - h) // 2, w, h)
 
-    def _mpl_tab(self, make, caption, aspect=None, width_in=None):
+    def _mpl_tab(self, make, caption, aspect=None, width_in=None,
+                 zoomable=True):
         """A card holding a matplotlib figure (with the zoom/pan/save
         toolbar) drawn by `make(fig)` on a white page."""
         from matplotlib.backends.backend_qtagg import (FigureCanvasQTAgg,
@@ -1556,14 +1560,28 @@ class Inspector(QtWidgets.QMainWindow):
         dpi = 100.0 * self.fscale
         fig = Figure(figsize=(13, 9), dpi=dpi)
         make(fig)
+        home = {}
+
         def zoom(ax, xd, yd, f):
             """Zoom axes `ax` by factor f about data point (xd, yd), in
-            log space on log axes."""
-            for get, set_, scale, c in ((ax.get_xlim, ax.set_xlim,
-                                         ax.get_xscale(), xd),
-                                        (ax.get_ylim, ax.set_ylim,
-                                         ax.get_yscale(), yd)):
+            log space on log axes; never beyond 4x out or 50x in from the
+            figure's own view (trackpad momentum otherwise ran the limits
+            to 1e79)."""
+            if not np.isfinite(f) or f <= 0:
+                return
+            f = float(np.clip(f, 0.5, 2.0))
+            if ax not in home:
+                home[ax] = (ax.get_xlim(), ax.get_ylim())
+            for n_, (get, set_, scale, c) in enumerate((
+                    (ax.get_xlim, ax.set_xlim, ax.get_xscale(), xd),
+                    (ax.get_ylim, ax.set_ylim, ax.get_yscale(), yd))):
                 lo, hi = get()
+                h0, h1 = home[ax][n_]
+                if scale != "log":
+                    span, hspan = abs(hi - lo) / f, abs(h1 - h0)
+                    if not (hspan / 50 <= span <= 4 * hspan) or c is None \
+                            or not np.isfinite(c):
+                        continue
                 if scale == "log":
                     if lo <= 0 or hi <= 0 or c is None or c <= 0:
                         continue
@@ -1586,6 +1604,9 @@ class Inspector(QtWidgets.QMainWindow):
 
             def event(self_, ev):
                 # macOS trackpad pinch: zoom the panel under the fingers
+                if not zoomable and ev.type() == \
+                        QtCore.QEvent.Type.NativeGesture:
+                    return True
                 if ev.type() == QtCore.QEvent.Type.NativeGesture and \
                         ev.gestureType() == \
                         QtCore.Qt.NativeGestureType.ZoomNativeGesture:
@@ -1611,7 +1632,8 @@ class Inspector(QtWidgets.QMainWindow):
                 return
             zoom(ev.inaxes, ev.xdata, ev.ydata, 1.15 ** float(ev.step))
             canvas.draw_idle()
-        canvas.mpl_connect("scroll_event", on_scroll)
+        if zoomable:
+            canvas.mpl_connect("scroll_event", on_scroll)
         canvas.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding,
                              QtWidgets.QSizePolicy.Policy.Expanding)
         paper = QtWidgets.QFrame()
@@ -1626,12 +1648,19 @@ class Inspector(QtWidgets.QMainWindow):
         bar = QtWidgets.QHBoxLayout()
         tb = NavigationToolbar2QT(canvas, None)
         tb.setIconSize(QtCore.QSize(18, 18))
-        canvas.mpl_connect("button_press_event",
-                           lambda ev: tb.home() if ev.dblclick else None)
+        if zoomable:
+            canvas.mpl_connect("button_press_event",
+                               lambda ev: tb.home() if ev.dblclick else None)
+        else:
+            # a fixed figure: the toolbar only saves it
+            for a in tb.actions():
+                if a.text() not in ("Save", ""):
+                    a.setVisible(False)
         bar.addWidget(tb)
         bar.addStretch(1)
-        cap = QtWidgets.QLabel(caption + " · scroll or pinch to zoom, "
-                               "double-click to reset")
+        cap = QtWidgets.QLabel(caption + (" · scroll or pinch to zoom, "
+                                          "double-click to reset"
+                                          if zoomable else ""))
         cap.setObjectName("subtitle")
         bar.addWidget(cap)
         box.addLayout(bar)
@@ -1666,7 +1695,7 @@ class Inspector(QtWidgets.QMainWindow):
             fig.set_size_inches(14, 5.2)
             rf.photoz_specz_figure(self.S.outdir, g, fig)
         return self._mpl_tab(make, "from photoz_specz / photoz products · "
-                             "toolbar: zoom, pan, save")
+                             "toolbar: save", zoomable=False)
 
     def _tab_calibration(self):
         """The calibration figures written by `grism_extract.py
@@ -3169,6 +3198,14 @@ class Inspector(QtWidgets.QMainWindow):
             order = by_snr
         elif mode == "unvetted lines":
             order = [k for k in by_snr if int(S.ids[k]) not in S.verdicts]
+        elif mode == "lines + visible traces":
+            tc = S.tracecheck
+            have = set(by_snr)
+            vis = sorted((S.k_of[i] for i in tc if i in S.k_of
+                          and tc[i]["pred_all"] >= 10
+                          and S.k_of[i] not in have),
+                         key=lambda k: -tc[int(S.ids[k])]["score"])
+            order = by_snr + vis
         elif mode == "visible traces":
             # sources whose continuum should show when all exposures are
             # combined, ranked by the trace signal actually measured
@@ -3567,8 +3604,16 @@ class Inspector(QtWidgets.QMainWindow):
         return _robust_range(fl[inner])
 
     def _reset_view(self):
+        """Default view of the spectra: the wavelength range the 2D
+        images cover (else the whole bandpass), the stacks scrolled into
+        view."""
         f = 1.0 / (1 + self.z) if self.rest else 1.0
-        self.p1.setXRange(9950 * f, 19350 * f, padding=0)
+        ext = getattr(self, "_x_extent", None)
+        lo, hi = ext if ext else (9950.0, 19350.0)
+        pad = 0.01 * (hi - lo)
+        self.p1.setXRange((lo - pad) * f, (hi + pad) * f, padding=0)
+        if hasattr(self, "p2d_scroll"):
+            self.p2d_scroll.verticalScrollBar().setValue(0)
         self._yrange_base = self._robust_yrange()
         if self._yrange_base is not None:
             self._apply_y_stretch()
@@ -4116,31 +4161,43 @@ class Inspector(QtWidgets.QMainWindow):
                 den[rows0] += (1 - f) * wt[i0] + f * wt[i0 + 1]
             with np.errstate(invalid="ignore", divide="ignore"):
                 img = np.where(den > 0, num / den, 0.0)
+            # only the rows with data (no blank ends)
+            cov = np.where(den.sum(1) > 0)[0]
+            r0, r1 = (int(cov[0]), int(cov[-1]) + 1) if len(cov) else (0, 0)
+            img, den = img[r0:r1], den[r0:r1]
+            if not len(img):
+                st["im"].clear()
+                continue
             arr = img.T
             if self.smooth2d:
                 arr = gaussian_filter(arr, 0.8)
             st["im"].setImage(arr, autoLevels=False)
             self._register_levels(st["key"], st["im"], img[den > 0], 2)
-            st["ref"] = (e0, self._cuts[e0][1], half)
+            st["ref"] = (e0, self._cuts[e0][1], half, r0)
             if st["lab"] is not None:
                 st["lab"].setText(f"stack ×{len(cuts)}\n{st['roll']:.1f}°")
 
     def _place_2d(self):
         """Map each 2D image's row axis onto the current wavelength axis."""
+        # the wavelength range the 2D images cover (observed frame), for
+        # the default x-range of the spectra
+        ext = []
         for st in getattr(self, "p2d_stack", []):
             if st["ref"] is None or st["im"].image is None:
                 continue
-            e, k, half = st["ref"]
+            e, k, half, r0 = st["ref"]
             w = self.S.spec[e]["WAVE"][k].astype(float)
             ok = np.isfinite(w)
             i0, i1 = np.where(ok)[0][[0, -1]]
             dl = (w[i1] - w[i0]) / (i1 - i0)
-            l0 = w[i0] - i0 * dl
+            l0 = w[i0] - i0 * dl + r0 * dl
             f = 1.0 / (1 + self.z) if self.rest else 1.0
+            nr = st["im"].image.shape[1]
             st["im"].setRect(QtCore.QRectF(
-                (l0 - 0.5 * dl) * f, -half - 0.5,
-                st["im"].image.shape[1] * dl * f, 2 * half + 1))
+                (l0 - 0.5 * dl) * f, -half - 0.5, nr * dl * f,
+                2 * half + 1))
             st["p"].setYRange(-half - 0.5, half + 0.5, padding=0)
+            ext.append((l0 - 0.5 * dl, l0 + (nr - 0.5) * dl))
         for p, im, e, j, _ in self.p2d:
             c, k = self._cuts.get(e, (None, None))
             if c is None or im.image is None:
@@ -4158,6 +4215,14 @@ class Inspector(QtWidgets.QMainWindow):
             im.setRect(QtCore.QRectF((l0 - 0.5 * dl) * f, -half - 0.5,
                                      nr * dl * f, 2 * half + 1))
             p.setYRange(-half - 0.5, half + 0.5, padding=0)
+            # the part of this cutout with data
+            gd = np.where(np.asarray(c["good"]).any(1)
+                          & np.isfinite(w))[0]
+            if len(gd):
+                ext.append((l0 + (gd[0] - 0.5) * dl,
+                            l0 + (gd[-1] + 0.5) * dl))
+        self._x_extent = ((min(a for a, _ in ext), max(b for _, b in ext))
+                          if ext else None)
 
     def _draw_spectra(self):
         from romangrism import zguess as zg
@@ -4353,11 +4418,12 @@ def main():
                          "recursively; default data/L2)")
     ap.add_argument("-o", "--outdir", default="outputs")
     ap.add_argument("--subset", default=None,
-                    choices=["lines", "unvetted lines", "visible traces",
+                    choices=["lines + visible traces", "lines",
+                             "unvetted lines", "visible traces",
                              "galaxies", "stars", "all"],
-                    help="source list to open with (default: 'visible "
-                         "traces' if scripts/check_traces.py was run, else "
-                         "'lines')")
+                    help="source list to open with (default: 'lines + "
+                         "visible traces' if scripts/check_traces.py was "
+                         "run, else 'lines')")
     ap.add_argument("--start", type=int, default=None,
                     help="source ID to show first")
     ap.add_argument("--theme", default="dark", choices=list(THEMES))
