@@ -910,10 +910,31 @@ wfi01_g0007 [wfi01_pa164p9; 14 geometry stars, this exposure]: visible 589 of 48
 
 `tracecheck_<grism>.png` shows the evidence, including stacked profiles of
 sources far too faint to see one by one: a peak at 0 px shows that even
-those traces are at the right place. With the files present, the GUI's
-**visible traces** subset lists the sources that should show a trace,
-brightest first, and each source card says what was predicted and
-measured.
+those traces are at the right place.
+
+With the files present, the GUI uses them:
+
+- It opens on the **visible traces** list: the sources whose continuum
+  should be detectable with all exposures combined (predicted S/N > 10),
+  ranked by the trace signal measured. (`--subset lines` opens on the line
+  list as before.)
+- The source list has a **trace** column: the continuum S/N measured along
+  the predicted trace, all exposures combined. Below ~5 the source shows
+  no trace. A `c` marks a value far above what the source can supply (a
+  brighter neighbour's light on the same columns); sorting uses the
+  measured value capped at twice the prediction, so such sources do not
+  rise to the top.
+- Each source card gives the predicted and measured values for the best
+  exposure and for all exposures.
+
+**2D stacks.** The Spectra panel starts with one **stack** panel per roll
+angle (button *stack*): the contamination-subtracted 2D cutouts of all the
+exposures at that roll, put on the first one's wavelength grid and averaged
+with inverse-variance weights, bad pixels left out. With N exposures the
+noise is about √N lower, so a source too faint to show a trace in one
+exposure can show one here. Rolls are stacked separately because the
+source's shape across the dispersion, and its neighbours, differ between
+them.
 
 **Auditing the grism tracks.** `scripts/audit_tracks.py` finds every
 bright spectral track in each grism exposure and says which source makes

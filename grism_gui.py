@@ -393,10 +393,28 @@ class Session:
             for r in tt_:
                 i_ = int(r["id"])
                 b_ = self.tracecheck.get(i_)
-                if b_ is None or r["pred_snr"] > b_["pred"]:
-                    self.tracecheck[i_] = dict(
-                        pred=float(r["pred_snr"]), meas=float(r["meas_snr"]),
-                        off=float(r["offset"]), exposure=n_)
+                if b_ is None:
+                    b_ = self.tracecheck[i_] = dict(
+                        pred=-np.inf, meas=0.0, off=np.nan, exposure=n_,
+                        pred2=0.0, meas_sum=0.0, n=0)
+                # all exposures together: S/N adds in quadrature (the
+                # measured one as sum / sqrt(n), which keeps its sign)
+                b_["pred2"] += max(float(r["pred_snr"]), 0.0) ** 2
+                b_["meas_sum"] += float(r["meas_snr"])
+                b_["n"] += 1
+                if r["pred_snr"] > b_["pred"]:
+                    b_.update(pred=float(r["pred_snr"]),
+                              meas=float(r["meas_snr"]),
+                              off=float(r["offset"]), exposure=n_)
+        for b_ in self.tracecheck.values():
+            b_["pred_all"] = float(np.sqrt(b_["pred2"]))
+            b_["meas_all"] = b_["meas_sum"] / np.sqrt(max(b_["n"], 1))
+            # the source's own trace signal: what is measured, but not
+            # more than twice what the source can supply (more than that
+            # is a brighter neighbour's light on the same columns)
+            b_["score"] = min(b_["meas_all"], 2.0 * b_["pred_all"])
+            b_["contaminated"] = b_["meas_all"] > 3.0 * max(b_["pred_all"],
+                                                            3.0)
         # spurious catalog sources (streaks, saturated-star halos)
         self.artefact = {}
         if "artefact" in self.cat.colnames:
@@ -728,7 +746,7 @@ class Inspector(QtWidgets.QMainWindow):
             "d 2D smoothing · v reset image views · Ctrl+L link panels · "
             "Ctrl+S save")
 
-    def __init__(self, S, subset="lines", start=None, theme="dark"):
+    def __init__(self, S, subset=None, start=None, theme="dark"):
         super().__init__()
         from romangrism import zguess as zg
         self.zg = zg
@@ -767,6 +785,11 @@ class Inspector(QtWidgets.QMainWindow):
         self._build_menu()
         self.resize(1680, 1040)
         self.restore_layout()
+        if subset is None:
+            subset = "visible traces" if S.tracecheck else "lines"
+        self.subset_box.blockSignals(True)
+        self.subset_box.setCurrentText(subset)
+        self.subset_box.blockSignals(False)
         self.set_subset(subset)
         if start is not None:
             ids = [int(S.ids[k]) for k in self.order]
@@ -883,15 +906,23 @@ class Inspector(QtWidgets.QMainWindow):
                                   "all"])
         self.subset_box.setToolTip(
             "visible traces: sources whose continuum should be detectable "
-            "in one exposure (predicted S/N > 10 over the trace), "
-            "brightest first; needs scripts/check_traces.py. Most other "
-            "sources are too faint to show a trace in a single exposure.")
+            "with all exposures combined (predicted S/N > 10 over the "
+            "trace), ranked by the trace signal measured; needs "
+            "scripts/check_traces.py. Most other sources are too faint to "
+            "show a trace.")
         self.subset_box.currentTextChanged.connect(self.set_subset)
         lw.addWidget(self.subset_box)
-        self.table = QtWidgets.QTableWidget(0, 8)
+        self.table = QtWidgets.QTableWidget(0, 9)
         self.table.setHorizontalHeaderLabels(
             ["#", "ID", self.S.refband, "z", "z_phot", "line", "S/N",
-             "verdict"])
+             "verdict", "trace"])
+        self.table.horizontalHeaderItem(8).setToolTip(
+            "continuum S/N measured along the source's predicted trace, "
+            "all exposures combined (scripts/check_traces.py); below ~5 "
+            "the source shows no trace and only an emission line could "
+            "be seen. 'c': much more than the source can supply (a "
+            "neighbour's light). Sorting uses the measured value capped "
+            "at twice the prediction.")
         hdr = self.table.horizontalHeaderItem(0)
         hdr.setToolTip("candidate rank (1 = best): line pairs, then single "
                        "lines confirmed in >= 2 exposures, ambiguous "
@@ -1957,6 +1988,19 @@ class Inspector(QtWidgets.QMainWindow):
             b.toggled.connect(self._p2d_kinds_changed)
             self.p2d_btns[j] = b
             ctl.addWidget(b)
+        self.stack_btn = QtWidgets.QPushButton("stack")
+        self.stack_btn.setCheckable(True)
+        self.stack_btn.setChecked(str(self.settings.value(
+            "panels2d/stack", "true")).lower() == "true")
+        self.stack_btn.setToolTip(
+            "2D stack: the contamination-subtracted cutouts of all "
+            "exposures at one roll angle, put on a common wavelength grid "
+            "and averaged with inverse-variance weights (bad pixels left "
+            "out). With N exposures the noise is ~sqrt(N) lower, so "
+            "sources too faint to show a trace in one exposure can show "
+            "one here.")
+        self.stack_btn.toggled.connect(self._stack_toggled)
+        ctl.addWidget(self.stack_btn)
         self.win_btn = QtWidgets.QPushButton("extraction window")
         self.win_btn.setCheckable(True)
         self.win_btn.setChecked(str(self.settings.value(
@@ -1989,6 +2033,27 @@ class Inspector(QtWidgets.QMainWindow):
             self._draw_2d()
             self._place_2d()
 
+    def _stack_toggled(self, on):
+        self.settings.setValue("panels2d/stack", "true" if on else "false")
+        self._rebuild_2d()
+        if hasattr(self, "k"):
+            self._draw_2d()
+            self._place_2d()
+
+    def _roll_groups(self):
+        """Exposures grouped by roll angle (within 0.5 deg):
+        [(roll, [exposure indices])]."""
+        out = []
+        for e in range(self.S.n_exp):
+            roll = self.S.exposure_pa(e)[0]
+            for g_ in out:
+                if np.isfinite(roll) and abs(g_[0] - roll) < 0.5:
+                    g_[1].append(e)
+                    break
+            else:
+                out.append((roll, [e]))
+        return out
+
     def _win_toggled(self, on):
         self.settings.setValue("panels2d/window", "true" if on else "false")
         for row in self.p2d:
@@ -2009,7 +2074,43 @@ class Inspector(QtWidgets.QMainWindow):
         for lab in list(self._panel_labels):
             if getattr(lab, "is_p2d", False):
                 self._panel_labels.remove(lab)
+        for row in getattr(self, "p2d_stack_rows", []):
+            row.setParent(None)
+            row.deleteLater()
         self.p2d, self.p2d_rows = [], []
+        self.p2d_stack, self.p2d_stack_rows = [], []
+        if self.stack_btn.isChecked() and self.S.n_exp > 1:
+            for gi, (roll, exps) in enumerate(self._roll_groups()):
+                if len(exps) < 2:
+                    continue
+                pw = pg.PlotWidget()
+                pw.setBackground(T["panel"])
+                pw.setMinimumHeight(int(1.6 * self.P2D_MIN_H * self.fscale))
+                p = pw.getPlotItem()
+                self._style_plot(p, show_bottom=False)
+                p.getAxis("left").setWidth(int(self.AXW * self.fscale))
+                p.getAxis("left").setStyle(showValues=False)
+                p.setMouseEnabled(x=True, y=False)
+                p.setMenuEnabled(False)
+                im = pg.ImageItem()
+                im.setColorMap(self._cmap(T["cmap_2d"]))
+                p.addItem(im)
+                key = f"p2d_stack_{gi}"
+                row = self._panel_row(
+                    pw, f"stack ×{len(exps)}\n{roll:.1f}°", key=key,
+                    default=self._p2d_slider_vals.get(
+                        key, self._slider_from_pct(99.7)))
+                lab = row.findChild(QtWidgets.QLabel)
+                if lab is not None:
+                    lab.is_p2d = True
+                    lab.setToolTip(
+                        f"inverse-variance stack of the clean 2D cutouts of "
+                        f"the {len(exps)} exposures at roll {roll:.1f}°")
+                self.p2d_split.addWidget(row)
+                self.p2d_stack_rows.append(row)
+                self.p2d_stack.append(dict(p=p, im=im, exps=exps, key=key,
+                                           lab=lab, roll=roll, ref=None))
+                p.setXLink(self.p1)
         for e, name in enumerate(self.S.names):
             roll, pa_d = self.S.exposure_pa(e)
             for j in self.p2d_kinds:
@@ -2056,9 +2157,11 @@ class Inspector(QtWidgets.QMainWindow):
                 self.p2d.append((p, im, e, j, lines))
                 p.setXLink(self.p1)
         n = len(self.p2d)
+        ns = len(self.p2d_stack)
         self.p2d_split.setMinimumHeight(
-            n * int((self.P2D_MIN_H + 4) * self.fscale))
-        self.p2d_split.setSizes([100] * n)
+            n * int((self.P2D_MIN_H + 4) * self.fscale)
+            + ns * int((1.6 * self.P2D_MIN_H + 4) * self.fscale))
+        self.p2d_split.setSizes([160] * ns + [100] * n)
         self.p2d_note.setText(
             f"{self.S.n_exp} exposure(s) × {len(self.p2d_kinds)} = {n} "
             "panels · scroll for more" if n > 6 else "")
@@ -2864,7 +2967,8 @@ class Inspector(QtWidgets.QMainWindow):
                                  max(380, int(0.75 * W) - 860)])
         n2 = len(self.p2d)
         self.spec_split.setSizes([int(0.31 * H), int(0.22 * H)])
-        self.p2d_split.setSizes([100] * n2)
+        self.p2d_split.setSizes([160] * len(getattr(self, "p2d_stack", []))
+                                + [100] * n2)
 
     def restore_layout(self, geometry=True):
         st = self.settings
@@ -3059,10 +3163,13 @@ class Inspector(QtWidgets.QMainWindow):
         elif mode == "unvetted lines":
             order = [k for k in by_snr if int(S.ids[k]) not in S.verdicts]
         elif mode == "visible traces":
+            # sources whose continuum should show when all exposures are
+            # combined, ranked by the trace signal actually measured
+            # (capped at twice the prediction: see Session.tracecheck)
             tc = S.tracecheck
             order = sorted((S.k_of[i] for i in tc if i in S.k_of
-                            and tc[i]["pred"] >= 10),
-                           key=lambda k: -tc[int(S.ids[k])]["pred"])
+                            and tc[i]["pred_all"] >= 10),
+                           key=lambda k: -tc[int(S.ids[k])]["score"])
             if not tc:
                 self.status.showMessage(
                     "No trace check found: run scripts/check_traces.py "
@@ -3085,7 +3192,8 @@ class Inspector(QtWidgets.QMainWindow):
         return QtGui.QColor(self.T.get(v, self.T["muted"]))
 
     # ------------------------------------------------------- sorting
-    SORT_COLS = ("#", "ID", "flux", "z", "z_phot", "line", "S/N", "verdict")
+    SORT_COLS = ("#", "ID", "flux", "z", "z_phot", "line", "S/N", "verdict",
+                 "trace")
 
     def _sort_key(self, k, col):
         """(missing?, value) so that empty cells always sort last."""
@@ -3117,6 +3225,9 @@ class Inspector(QtWidgets.QMainWindow):
                 return (0, zi["snr_primary"])
             rj = S.rejected.get(ida)
             return (0, rj["snr"]) if rj else (1, 0.0)
+        if col == 7:
+            tc = S.tracecheck.get(ida)
+            return (0, tc["score"]) if tc else (1, 0.0)
         verdict = str(v.get("verdict", ""))
         rank = {"good": 0, "maybe": 1, "bad": 2}
         return (0, rank[verdict]) if verdict in rank else (1, 0)
@@ -3219,6 +3330,19 @@ class Inspector(QtWidgets.QMainWindow):
                 f.setBold(True)
                 it.setFont(f)
             self.table.setItem(r, c + 1, it)
+        tc = S.tracecheck.get(ida)
+        it = QtWidgets.QTableWidgetItem(f"{tc['meas_all']:.0f}" if tc
+                                        else "")
+        it.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignRight
+                            | QtCore.Qt.AlignmentFlag.AlignVCenter)
+        if tc and (tc["meas_all"] < 5 or tc["contaminated"]):
+            it.setForeground(QtGui.QColor(T["muted"]))
+        if tc and tc["contaminated"]:
+            it.setText(it.text() + " c")
+            it.setToolTip(f"measured {tc['meas_all']:.0f} but the source "
+                          f"should give only {tc['pred_all']:.0f}: a "
+                          "brighter neighbour's light lies on its trace")
+        self.table.setItem(r, 8, it)
 
     def _fill_table(self):
         self.table.setRowCount(len(self.order))
@@ -3636,9 +3760,14 @@ class Inspector(QtWidgets.QMainWindow):
                 msg = "trace NOT where predicted (blended, or check)"
             off_ = (f", offset {tcr['off']:+.1f} px"
                     if np.isfinite(tcr["off"]) and tcr["pred"] >= 10 else "")
-            rows.append(f"<span style='color:{mut}'>continuum trace: "
-                        f"predicted S/N {tcr['pred']:.0f}, measured "
-                        f"{tcr['meas']:.0f}{off_} — {msg}</span>")
+            rows.append(f"<span style='color:{mut}'>continuum trace, best "
+                        f"exposure: predicted S/N {tcr['pred']:.0f}, "
+                        f"measured {tcr['meas']:.0f}{off_} — {msg}; all "
+                        f"{tcr['n']} exposures: predicted "
+                        f"{tcr['pred_all']:.0f}, measured "
+                        f"{tcr['meas_all']:.0f}"
+                        + (" (mostly a neighbour's light)"
+                           if tcr["contaminated"] else "") + "</span>")
         if zi and zi.get("alt_sources"):
             rows.append(f"<span style='color:{mut}'>the line lies where this "
                         "source's trace overlaps those of "
@@ -3809,7 +3938,9 @@ class Inspector(QtWidgets.QMainWindow):
         nv = int(sum(on))
         if nv:
             self.p2d_split.setMinimumHeight(
-                nv * int((self.P2D_MIN_H + 4) * self.fscale))
+                nv * int((self.P2D_MIN_H + 4) * self.fscale)
+                + len(self.p2d_stack)
+                * int((1.6 * self.P2D_MIN_H + 4) * self.fscale))
         ne = len({e for (_, _, e, _, _), v in zip(self.p2d, on) if v})
         self.p2d_note.setText(
             f"{ne} of {self.S.n_exp} exposure(s) hold this source · "
@@ -3864,10 +3995,82 @@ class Inspector(QtWidgets.QMainWindow):
                 ln.setValue(v)
                 ln.property_ok = True
                 ln.setVisible(win_on)
+        self._draw_stacks()
         self._place_2d()
+
+    def _draw_stacks(self):
+        """Inverse-variance stacks of the clean cutouts, per roll angle."""
+        from scipy.ndimage import gaussian_filter
+        for st in self.p2d_stack:
+            cuts = []
+            for e in st["exps"]:
+                if e not in self._cuts:
+                    self._cuts[e] = self._cut_for(e)
+                c, k = self._cuts[e]
+                if c is None:
+                    continue
+                w = self.S.spec[e]["WAVE"][k].astype(float)
+                if np.isfinite(w).sum() > 2:
+                    cuts.append((e, c, w))
+            row = self.p2d_stack_rows[self.p2d_stack.index(st)]
+            row.setVisible(len(cuts) >= 2)
+            st["ref"] = None
+            if len(cuts) < 2:
+                st["im"].clear()
+                continue
+            e0, c0, w0 = cuts[0]
+            half = min(c["half"] for _, c, _ in cuts)
+            nr = c0["sci"].shape[0]
+            num = np.zeros((nr, 2 * half + 1))
+            den = np.zeros_like(num)
+            ok0 = np.isfinite(w0)
+            for e, c, w in cuts:
+                h = c["half"]
+                sl = slice(h - half, h + half + 1)
+                wt = np.where(c["good"][:, sl] & (c["var"][:, sl] > 0),
+                              1.0 / np.where(c["var"][:, sl] > 0,
+                                             c["var"][:, sl], 1.0), 0.0)
+                sw = np.where(wt > 0, c["sci"][:, sl], 0.0) * wt
+                # this exposure's rows at the reference rows' wavelengths
+                ok = np.isfinite(w)
+                o = np.argsort(w[ok])
+                pos = np.interp(w0[ok0], w[ok][o],
+                                np.where(ok)[0][o].astype(float),
+                                left=np.nan, right=np.nan)
+                good = np.isfinite(pos)
+                i0 = np.clip(np.floor(pos[good]).astype(int), 0,
+                             sw.shape[0] - 2)
+                f = (pos[good] - i0)[:, None]
+                rows0 = np.where(ok0)[0][good]
+                num[rows0] += (1 - f) * sw[i0] + f * sw[i0 + 1]
+                den[rows0] += (1 - f) * wt[i0] + f * wt[i0 + 1]
+            with np.errstate(invalid="ignore", divide="ignore"):
+                img = np.where(den > 0, num / den, 0.0)
+            arr = img.T
+            if self.smooth2d:
+                arr = gaussian_filter(arr, 0.8)
+            st["im"].setImage(arr, autoLevels=False)
+            self._register_levels(st["key"], st["im"], img[den > 0], 2)
+            st["ref"] = (e0, self._cuts[e0][1], half)
+            if st["lab"] is not None:
+                st["lab"].setText(f"stack ×{len(cuts)}\n{st['roll']:.1f}°")
 
     def _place_2d(self):
         """Map each 2D image's row axis onto the current wavelength axis."""
+        for st in getattr(self, "p2d_stack", []):
+            if st["ref"] is None or st["im"].image is None:
+                continue
+            e, k, half = st["ref"]
+            w = self.S.spec[e]["WAVE"][k].astype(float)
+            ok = np.isfinite(w)
+            i0, i1 = np.where(ok)[0][[0, -1]]
+            dl = (w[i1] - w[i0]) / (i1 - i0)
+            l0 = w[i0] - i0 * dl
+            f = 1.0 / (1 + self.z) if self.rest else 1.0
+            st["im"].setRect(QtCore.QRectF(
+                (l0 - 0.5 * dl) * f, -half - 0.5,
+                st["im"].image.shape[1] * dl * f, 2 * half + 1))
+            st["p"].setYRange(-half - 0.5, half + 0.5, padding=0)
         for p, im, e, j, _ in self.p2d:
             c, k = self._cuts.get(e, (None, None))
             if c is None or im.image is None:
@@ -4079,9 +4282,12 @@ def main():
                     help="directory of L2 *_cal.asdf files (searched "
                          "recursively; default data/L2)")
     ap.add_argument("-o", "--outdir", default="outputs")
-    ap.add_argument("--subset", default="lines",
-                    choices=["lines", "unvetted lines", "galaxies", "stars",
-                             "all"])
+    ap.add_argument("--subset", default=None,
+                    choices=["lines", "unvetted lines", "visible traces",
+                             "galaxies", "stars", "all"],
+                    help="source list to open with (default: 'visible "
+                         "traces' if scripts/check_traces.py was run, else "
+                         "'lines')")
     ap.add_argument("--start", type=int, default=None,
                     help="source ID to show first")
     ap.add_argument("--theme", default="dark", choices=list(THEMES))
