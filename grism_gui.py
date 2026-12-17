@@ -744,8 +744,8 @@ def hscroll(layout, height=None):
 class Inspector(QtWidgets.QMainWindow):
     HELP = ("←/→ navigate · g/m/b verdict · click a feature then "
             "h/o/2/l/e/s to identify it · r rest/observed · 1/3/5 smooth · "
-            "d 2D smoothing · v reset image views · Ctrl+L link panels · "
-            "Ctrl+S save")
+            "d 2D smoothing · c centre on the line · w whole spectrum · "
+            "v reset image views · Ctrl+L link panels · Ctrl+S save")
 
     def __init__(self, S, subset=None, start=None, theme="dark"):
         super().__init__()
@@ -1231,6 +1231,8 @@ class Inspector(QtWidgets.QMainWindow):
               "3": lambda: self._set_smooth(3),
               "5": lambda: self._set_smooth(5),
               "d": self._toggle_smooth2d,
+              "w": lambda: self._reset_view(whole=True),
+              "c": self._reset_view,
               "Ctrl+S": self.S.save_verdicts}
         for k in KEY_LINES:
             sc[k] = (lambda k=k: self._line_key(k))
@@ -3603,14 +3605,35 @@ class Inspector(QtWidgets.QMainWindow):
         inner = np.isfinite(w) & (w > 10250) & (w < 19050)
         return _robust_range(fl[inner])
 
-    def _reset_view(self):
-        """Default view of the spectra: the wavelength range the 2D
-        images cover (else the whole bandpass), the stacks scrolled into
-        view."""
+    LINE_HALF_SPAN = 1500.0     # Å (observed) either side of the line
+
+    def _line_centre(self):
+        """Observed wavelength of the line the source list identifies the
+        source by (for a source whose candidates were all rejected, its
+        best candidate), or None."""
+        ida = int(self.S.ids[self.k])
+        zi = self.S.zinfo.get(ida)
+        if zi and np.isfinite(zi.get("lam_primary", np.nan)):
+            return float(zi["lam_primary"])
+        rj = getattr(self.S, "rejected", {}).get(ida)
+        if rj and np.isfinite(rj.get("wave", np.nan)):
+            return float(rj["wave"])
+        return None
+
+    def _reset_view(self, whole=False):
+        """Default view of the spectra: centred on the source's identifying
+        line, +-LINE_HALF_SPAN Å (observed); for a source without a line,
+        or with `whole` (key w), the wavelength range the 2D images cover
+        (else the whole bandpass). The stacks are scrolled into view."""
         f = 1.0 / (1 + self.z) if self.rest else 1.0
         ext = getattr(self, "_x_extent", None)
         lo, hi = ext if ext else (9950.0, 19350.0)
-        pad = 0.01 * (hi - lo)
+        lam = None if whole else self._line_centre()
+        if lam is not None:
+            lo, hi = lam - self.LINE_HALF_SPAN, lam + self.LINE_HALF_SPAN
+            pad = 0.0
+        else:
+            pad = 0.01 * (hi - lo)
         self.p1.setXRange((lo - pad) * f, (hi + pad) * f, padding=0)
         if hasattr(self, "p2d_scroll"):
             self.p2d_scroll.verticalScrollBar().setValue(0)

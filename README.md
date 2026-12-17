@@ -951,8 +951,11 @@ being built, the time elapsed and an estimate of the time left; the same
 line is printed in the terminal. The window does not respond while a
 model is being built. Later sources reuse the models.
 
-The spectra open zoomed to the wavelength range the 2D images cover,
-with the stacks at the top. The Photo-z vs grism tab is a fixed figure
+The spectra open centred on the line the source list identifies the
+source by (for a rejected source, its best candidate), ±1500 Å observed,
+with the stacks at the top; key `w` shows the whole range the 2D images
+cover (the default for sources without a line), `c` centres on the line
+again. The Photo-z vs grism tab is a fixed figure
 (its toolbar only saves it); the other figure tabs zoom, but no further
 than 50× in or 4× out.
 
