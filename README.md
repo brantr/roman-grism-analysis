@@ -125,8 +125,9 @@ With fewer filters the steps degrade gracefully, and the outputs say so.
 For example, with only one filter there is no colour information, so the
 calibration falls back to the official tables and flags the result.
 
-`--ref` chooses the detection filter. The default is F106, then F129, F146,
-F158 and so on, whichever is present first.
+`--ref` chooses the reference filter, which sets the shapes and direct-image
+stamps (and is the detection filter with `--detect-bands ref`). The default
+is F106, then F129, F146, F158 and so on, whichever is present first.
 
 ---
 
@@ -181,11 +182,24 @@ summary of all the exposures: filters, detector, roll, pointing offsets.
    (from the DQ flags) leave holes instead of spreading.
 3. **Coadd each filter** with inverse-variance weights. Output:
    `direct_<group>_<filter>.fits`.
-4. **Detect sources** in the reference-band coadd. The background is
-   subtracted, the image is smoothed and thresholded at 2.5σ (`--nsigma`)
-   over at least 7 pixels (`--npixels`), and blended sources are deblended.
+4. **Detect sources** on a combination of all the filters (`--detect-bands
+   all`, the default). Each coadd is background-subtracted, converted to Jy
+   and weighted by its inverse variance, so a source bright in any filter is
+   found, including red sources that are faint in F106. The image is
+   smoothed, thresholded at 3.5σ (`--nsigma`) over at least 7 pixels
+   (`--npixels`), and blended sources are deblended (contrast 0.005,
+   `--deblend-contrast`; a lower contrast separates more neighbours but
+   splits more extended galaxies). `--detect-bands ref` detects on the
+   reference band alone, at 2.5σ by default. The two defaults give the same
+   purity: on the test field the combined image finds 7125 sources against
+   4816 for F106 alone, with about as many detections on the negated image
+   (11 against 7), and 9 confirmed line galaxies against 7. The combined image and its noise map
+   are saved as `detection_<group>.fits`; the catalog header records the
+   bands (`DETBANDS`). Changing the detection renumbers the catalog, so
+   verdicts saved in the GUI for an older catalog do not carry over.
 5. **Measure** position, shape and segment photometry (DN/s) for each source
-   in every available filter. Output: `catalog_<group>.fits` and
+   in every available filter, with the reference band for the shapes and
+   the direct-image stamps. Output: `catalog_<group>.fits` and
    `segm_<group>.fits`.
 6. **Map positions into each grism exposure** through the WCS. Output:
    `sources_<grism>.fits`, which keeps both the grism-frame `x`, `y` and the
@@ -1207,6 +1221,7 @@ exposure times. `--format png` or `pdf` writes just one of them. What it shows a
 |---|---|---|
 | `direct_<group>_<filter>.fits` | detect | resampled inverse-variance coadd + weight |
 | `catalog_<group>.fits`, `segm_<group>.fits` | detect | source catalog (reference frame) and segmentation map |
+| `detection_<group>.fits` | detect | the image sources were detected on (all filters combined, Jy) and its noise map (`RMS`) |
 | `sources_<grism>.fits` | detect | catalog mapped into one grism exposure |
 | `trace_<grism>.json`, `.png` | trace | trace polynomials and diagnostics |
 | `tracestars_<grism>.fits`, `traceprofs_<grism>.npz` | trace | stars used and their profiles |
