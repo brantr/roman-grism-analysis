@@ -1413,8 +1413,9 @@ def main():
     ap.add_argument("--median-params", choices=["default", "classic"],
                     default="default",
                     help="running-median parameters: 'default' (issue #20: "
-                         "+-40 rows, pass-1 hole +-12, pass-2 mask S/N > 2 "
-                         "after 1 px smoothing, filled with a +-100-row "
+                         "+-40 rows, pass-1 hole +-12, pass-2 mask: per-"
+                         "pixel S/N smoothed by 1 px > 2, filled with a "
+                         "+-100-row "
                          "median) or 'classic' (issue #9: 71 px, 10 px "
                          "hole, S/N > 3); for comparisons, in a separate "
                          "output directory")

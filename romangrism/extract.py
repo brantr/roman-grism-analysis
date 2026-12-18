@@ -177,14 +177,15 @@ def median_params(kw=None):
     ROMANGRISM_MEDIAN=classic, set by grism_extract.py --median-params)."""
     from . import medfilt as mf
     par = dict(size=mf.SIZE, hole=mf.HOLE, sn=mf.SN, smooth=mf.SMOOTH,
-               fill=mf.FILL, hole2=mf.HOLE2)
+               fill=mf.FILL, hole2=mf.HOLE2, alg=mf.ALG)
     if kw is None and os.environ.get("ROMANGRISM_MEDIAN") == "classic":
         kw = mf.CLASSIC
     par.update(kw or {})
     return par
 
 
-_MF_KEYS = dict(size="MFSIZE", hole="MFHOLE", sn="MFSN", smooth="MFSMOOTH",
+_MF_KEYS = dict(alg="MFALG", size="MFSIZE", hole="MFHOLE", sn="MFSN",
+                smooth="MFSMOOTH",
                 fill="MFFILL", hole2="MFHOLE2")
 
 
@@ -219,6 +220,7 @@ def median_background(p, name, outdir="outputs", g=None, verbose=True,
     h["MFSMOOTH"] = (par["smooth"], "Gaussian sigma before the S/N cut [px]")
     h["MFFILL"] = (par["fill"], "masked pixels filled: median length [px]")
     h["MFHOLE2"] = (par["hole2"], "pass-2 central hole [px]")
+    h["MFALG"] = (par["alg"], "pass-2 mask: 2 smoothed pixel S/N, 1 old")
     h["NMASK"] = (int(line.sum()), "pixels masked in the 2nd pass")
     fits.PrimaryHDU(cont.astype(np.float32), header=h).writeto(
         path, overwrite=True)

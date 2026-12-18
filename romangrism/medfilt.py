@@ -18,9 +18,10 @@ al. 2024; Meyer et al. 2024; the fengwusun/nircam_grism code):
      to lines.
 
 Defaults (issue #20, A. L. Danhaive): a +-40-row window (81 px, ~880 A);
-pass-1 hole +-12 rows; pass 2 masks pixels with S/N > 2 after smoothing
-the residual with a 1 px Gaussian, fills the masked pixels with a
-+-100-row median, and has no hole. The earlier defaults (issue #9, as
+pass-1 hole +-12 rows; pass 2 masks pixels where the per-pixel S/N map of
+the first-pass residual, (data - c1) / err, smoothed with a 1 px Gaussian,
+exceeds 2, fills the masked pixels with a +-100-row median, and has no
+hole. The earlier defaults (issue #9, as
 used for FRESCO: 71 px, a 10 px hole, pass-2 mask S/N > 3 grown by one row,
 the same hole in pass 2) are CLASSIC. Known limitation (EIGER): a long
 kernel over-smooths the continuum where it changes quickly, notably at the
@@ -36,7 +37,11 @@ SN = 2.0           # pass-2 mask: S/N of the smoothed residual
 SMOOTH = 1.0       # Gaussian sigma [px] of that smoothing
 FILL = 201         # masked pixels filled with a +-100-row median
 HOLE2 = 0          # pass-2 hole [px]
-CLASSIC = dict(size=71, hole=10, sn=3.0, smooth=0.0, fill=0, hole2=10)
+ALG = 2            # pass-2 mask: 2 = smoothed per-pixel S/N map (issue #20);
+                   # 1 = S/N of the smoothed residual (first version of #20,
+                   # kept for comparisons)
+CLASSIC = dict(size=71, hole=10, sn=3.0, smooth=0.0, fill=0, hole2=10,
+               alg=ALG)
 
 
 def _offsets(size, hole):
@@ -102,14 +107,18 @@ def _nanmedian0(stack):
 
 
 def median_continuum(data, err, bad, size=SIZE, hole=HOLE, sn=SN,
-                     smooth=SMOOTH, fill=FILL, hole2=HOLE2):
+                     smooth=SMOOTH, fill=FILL, hole2=HOLE2, alg=ALG):
     """Two-pass continuum estimate (see module docstring). Returns
     (continuum, line_mask) where line_mask flags the pixels excluded in the
     second pass.
 
-    smooth > 0: the first-pass residual and its variance are smoothed with
-    a Gaussian of that sigma before the S/N cut; smooth = 0: the cut is on
-    single pixels and the mask is grown by one row along the dispersion.
+    smooth > 0 (alg 2): the per-pixel S/N map of the first-pass residual,
+    (data - c1) / err, is smoothed with a Gaussian of that sigma and cut at
+    `sn` (A. L. Danhaive, PR #23; smoothing a unit-variance map lowers its
+    noise to ~0.28, so the cut picks out coherent features only); alg 1:
+    the cut is on the S/N of the smoothed residual itself (its own
+    variance); smooth = 0: the cut is on single pixels and the mask is
+    grown by one row along the dispersion.
     fill > 0: masked pixels are replaced by a running median of length
     `fill` (masked pixels excluded) before the second pass, instead of
     being left out of it."""
@@ -121,7 +130,14 @@ def median_continuum(data, err, bad, size=SIZE, hole=HOLE, sn=SN,
     with nan_ok():
         var = np.where(badm | ~np.isfinite(err), 0.0, err.astype(np.float64)
                        ** 2)
-    if smooth > 0:
+    if smooth > 0 and alg == 2:
+        from scipy.ndimage import gaussian_filter
+        with nan_ok():
+            s1 = np.where(badm | ~(var > 0), 0.0,
+                          res / np.sqrt(np.where(var > 0, var, 1.0)))
+        snr = gaussian_filter(s1, smooth, mode="constant")
+        line = (snr > sn) & ~badm
+    elif smooth > 0:
         from scipy.ndimage import gaussian_filter
         r = np.arange(-int(np.ceil(4 * smooth)), int(np.ceil(4 * smooth)) + 1)
         k = np.exp(-0.5 * (r / smooth) ** 2)

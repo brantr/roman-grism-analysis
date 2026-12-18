@@ -416,10 +416,14 @@ et al. 2024). The parameters are those proposed in issue #20:
 1. **First pass.** Along the dispersion, each pixel's continuum is the
    median of the pixels within ±40 rows, skipping the rows within ±12 so an
    emission line does not subtract itself.
-2. **Second pass.** The first-pass residual is smoothed with a 1 px
-   Gaussian; pixels where its S/N exceeds 2 (lines and other compact
-   features) are replaced by the median of the unmasked pixels within ±100
-   rows, and the ±40-row median is recomputed with no hole.
+2. **Second pass.** The per-pixel S/N map of the first-pass residual,
+   (data − continuum) / error, is smoothed with a 1 px Gaussian; pixels
+   where it exceeds 2 (lines and other coherent features; smoothing lowers
+   the noise of the map to about 0.28, so single noisy pixels are not
+   masked) are replaced by the median of the unmasked pixels within ±100
+   rows, and the ±40-row median is recomputed with no hole. This masks
+   0.8 % of the pixels of a test exposure, against 1.3 % for the classic
+   parameters.
 
 This removes every continuum, the source's own included, so the spectra
 contain emission lines only and no contamination model is needed. The
@@ -453,20 +457,30 @@ test data; same catalogue, same tests):
 
 | | forward model | median, classic (#9) | median, default (#20) |
 |---|---|---|---|
-| injected lines confirmed on their source | 188 | 187 | 187 |
-| confirmed at expected S/N 7–10 / 10–25 / > 25 | 57 / 62 / 65 % | 52 / 66 / 64 % | 52 / 65 / 63 % |
-| flux kept (measured / injected, median) | 1.035 | 1.041 | 1.039 |
-| 50 % completeness (`limits`, erg s⁻¹ cm⁻²) | 2.80e-16 | 2.99e-16 | 2.79e-16 |
-| confirmed lines without injections | 10 | 7 | 7 |
+| injected lines confirmed on their source | 188 | 187 | 190 |
+| confirmed at expected S/N 7–10 / 10–25 / > 25 | 57 / 62 / 65 % | 52 / 66 / 64 % | 56 / 65 / 65 % |
+| flux kept (measured / injected, median) | 1.035 | 1.041 | 1.036 |
+| 50 % completeness (`limits`, erg s⁻¹ cm⁻²) | 2.80e-16 | 2.99e-16 | 2.80e-16 |
+| confirmed lines without injections | 10 | 7 | 10 |
 
-The three methods recover injected lines equally well and keep their flux;
-the issue #20 parameters reach 7 % fainter than the classic ones. Without
-the `mf_residual` test the median modes also confirmed 2–4 "lines" at the
-blue ends of bright traces (stars and bright galaxies), which the test
-removes. The seven median-filter lines are all found by the forward model
-too; it confirms three more faint ones (S/N 5.3–6.7). Most injected lines
-that are missed fail the same tests in every mode (sources flagged as
-spurious, overlapping traces, masked pixels).
+On one test exposure, against the classic parameters, the default ones
+leave less scatter on bright traces (robust scatter of the residual over
+its error: 1.24 against 1.32 where the continuum is 1–10 DN/s, 4.3
+against 6.2 above 10 DN/s) and fewer compact > 5σ residual blobs (1051
+against 1701).
+
+The three methods recover injected lines about equally well and keep
+their flux; the default median parameters reach 6 % fainter than the
+classic ones. Without the `mf_residual` test the median modes also
+confirmed 2–4 "lines" at the blue ends of bright traces (stars and bright
+galaxies), which the test removes. Of the ten lines confirmed without
+injections, seven are found in both modes; the three found only with the
+median filter are seen at the same wavelength and S/N (5–7) in the
+forward-model spectra, where they fail other tests (`off_trace`, `zeroth`,
+`shared`), and the forward model confirms three faint ones (S/N 5.3–6.7)
+that the median filter does not. Most injected lines that are missed fail
+the same tests in every mode (sources flagged as spurious, overlapping
+traces, masked pixels).
 
 ### 6. `lines` – emission-line search and redshifts
 
