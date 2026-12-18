@@ -155,7 +155,10 @@ def main():
     from romangrism import extract as ex
     from romangrism import zguess as zg
     A = fits.getdata(os.path.join(a.outdir, f"spec1d_{name}.fits"))
-    C = Table.read(os.path.join(a.outdir, f"line_candidates_{group}.fits"))
+    from romangrism import reportfigs as rf_
+    lsfx = rf_.suffix_for(a.outdir, group, "line_candidates_")
+    C = Table.read(os.path.join(a.outdir,
+                                f"line_candidates_{group}{lsfx}.fits"))
     G = C[~C["is_star"]]
     sid = a.source if a.source else int(G["id"][np.argmax(
         G["snr_min"] * (G["flux_ref"] > 50))])
@@ -218,7 +221,8 @@ def main():
                    env=dict(os.environ, QT_QPA_PLATFORM="offscreen"))
 
     # 10. photo-z vs grism redshift (if `photoz` has been run)
-    if os.path.exists(os.path.join(a.outdir, f"photoz_specz_{group}.fits")):
+    if os.path.exists(os.path.join(a.outdir,
+                                   f"photoz_specz_{group}{lsfx}.fits")):
         subprocess.run([sys.executable, "scripts/plot_photoz_specz.py", "-o",
                         a.outdir, "--group", group, "--out",
                         os.path.join(a.dest, "10_photoz_specz.png")],
@@ -239,7 +243,8 @@ def main():
         os.remove(tmp + ".pdf")
 
     # 11. line-flux sensitivity (if `limits` has been run)
-    if os.path.exists(os.path.join(a.outdir, f"line_limits_{group}.fits")):
+    if os.path.exists(os.path.join(a.outdir,
+                                   f"line_limits_{group}{lsfx}.fits")):
         subprocess.run([sys.executable, "scripts/plot_line_limits.py", "-o",
                         a.outdir, "--group", group, "--out",
                         os.path.join(a.dest, "11_line_limits.png"),
