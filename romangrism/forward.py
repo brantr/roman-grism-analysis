@@ -239,7 +239,11 @@ class ForwardModel:
         self.ref_sub = ref_sub
         self.models = models
         self.shape = shape
-        self.sat = tr.saturated_any(t)
+        # the empirical PSF replaces a source's own stamp only where that
+        # stamp is clipped: saturated in the stamp (reference) band. A
+        # source saturated only in another band, such as a bright galaxy
+        # saturated in F146, keeps its own shape (issue #19)
+        self.sat = tr.saturated_in_stamp_band(t)
         self.psf, self.npsf = empirical_psf(ref_sub, t)
         self.rp, self.lam, self.R = row_response(lam_blue_A, thr, ratio)
         self.lam_kernel = np.where(np.isfinite(self.lam), self.lam,

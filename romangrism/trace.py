@@ -112,6 +112,13 @@ def saturated_any(t):
     return sat
 
 
+def saturated_in_stamp_band(t):
+    """Sources with saturated pixels in the band the direct-image stamps
+    are cut from (the reference band, column `nsat`). Only these have a
+    clipped stamp; saturation in other bands says nothing about it."""
+    return np.asarray(t["nsat"]) > 0
+
+
 def select_stars(t, conc=None, min_flux=20.0, allow_sat=True,
                  margin=40, ny=4088, nx=4088, exclude=None):
     """Point sources whose whole nominal trace lands on the detector.
