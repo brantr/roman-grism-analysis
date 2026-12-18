@@ -437,9 +437,36 @@ def each_exposure_guard(name, step):
     return g()
 
 
+def add_official_geometry(p, name, outdir):
+    """Evaluate the official in-flight optical model for every source of the
+    exposure (issue #14): focal-plane positions from RA/Dec and the
+    pointing, and per-source trace/wavelength coefficients, stored in
+    sources_<grism>.fits. Without the model package the pipeline keeps the
+    legacy empirical map, with a warning."""
+    from astropy.table import Table
+
+    from romangrism import optmodel
+    from romangrism.refdata import GRISM_EDGES_NM
+    path = os.path.join(outdir, f"sources_{name}.fits")
+    if not optmodel.available():
+        print(f"  WARNING: {name}: the official grism optical model is not "
+              f"installed ({optmodel.INSTALL}); using the legacy "
+              "wavelength map, which is off by up to ~150 A")
+        return False
+    t = Table.read(path)
+    lam_blue = 10.0 * GRISM_EDGES_NM[p["detector"]][0]
+    err = optmodel.add_geometry(t, p["grism"]["path"], p["detector"],
+                                lam_blue)
+    t.write(path, overwrite=True)
+    print(f"  {name}: official optical model {optmodel.CONFIG} evaluated "
+          f"for {len(t)} sources (polynomial error < {err:.2f} A)")
+    return True
+
+
 # --------------------------------------------- per-exposure work, parallel
 def _w_trace(p, name, outdir, prior=None, prior_from=None):
     from romangrism import trace as tr
+    add_official_geometry(p, name, outdir)
     res = tr.fit_from_files(p, os.path.join(outdir, f"sources_{name}.fits"),
                             outdir=outdir, name=name, prior=prior,
                             prior_from=prior_from)
@@ -455,7 +482,9 @@ def _w_calibrate(p, name, outdir):
     r = cal.run(p, name, outdir=outdir)
     zs = r["zero_point_scans"]
     print(f"{name}: {r['n_stars']} stars; "
-          + "; ".join(f"{k}: {v['best_A']:.0f} A" for k, v in zs.items())
+          + "; ".join(f"{k}: {v['best_rows']:+.1f} rows" if "best_rows" in v
+                      else f"{k}: {v['best_A']:.0f} A"
+                      for k, v in zs.items())
           + f"; throughput ratio "
           f"{r['median_throughput_ratio_1p2_1p8um']:.3f}")
     for n_ in r.get("notes", []):
