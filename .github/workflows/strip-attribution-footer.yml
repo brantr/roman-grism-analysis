@@ -17,6 +17,12 @@ on:
     types: [submitted, edited]
   pull_request_review_comment:
     types: [created, edited]
+  # a sweep over everything, in case an event did not trigger a run (PR
+  # descriptions edited through some integrations do not), and to clean
+  # older posts; it can also be started by hand from the Actions tab
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
 
 permissions:
   issues: write
@@ -24,6 +30,7 @@ permissions:
 
 jobs:
   strip:
+    if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - name: Remove the footer
@@ -71,3 +78,56 @@ jobs:
               await github.rest.pulls.updateReviewComment({ owner, repo, comment_id: target.id, body: clean });
             }
             core.info(`removed the footer from ${target.kind} ${target.id}`);
+
+  sweep:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Remove the footer from every issue, pull request and comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const FOOTER = /(?:\r?\n)*(?:[ \t]*-{3,}[ \t]*\r?\n)?[ \t]*_?(?:🤖[ \t]*)?Generated (?:by|with) \[Claude Code\]\(https:\/\/claude\.(?:ai|com)\/[^)\s]*\)_?[ \t]*\s*$/u;
+            const strip = (body) => {
+              if (!body) return null;
+              let out = body, prev;
+              do { prev = out; out = out.replace(FOOTER, ""); } while (out !== prev);
+              return out === body ? null : out.replace(/\s+$/, "") + "\n";
+            };
+            const { owner, repo } = context.repo;
+            let n = 0;
+            // issues and pull requests (state all)
+            for await (const { data } of github.paginate.iterator(
+                github.rest.issues.listForRepo, { owner, repo, state: "all", per_page: 100 })) {
+              for (const it of data) {
+                const clean = strip(it.body);
+                if (clean === null) continue;
+                if (it.pull_request) {
+                  await github.rest.pulls.update({ owner, repo, pull_number: it.number, body: clean });
+                } else {
+                  await github.rest.issues.update({ owner, repo, issue_number: it.number, body: clean });
+                }
+                core.info(`#${it.number}`); n++;
+              }
+            }
+            // issue and pull-request conversation comments
+            for await (const { data } of github.paginate.iterator(
+                github.rest.issues.listCommentsForRepo, { owner, repo, per_page: 100 })) {
+              for (const c of data) {
+                const clean = strip(c.body);
+                if (clean === null) continue;
+                await github.rest.issues.updateComment({ owner, repo, comment_id: c.id, body: clean });
+                core.info(`comment ${c.id}`); n++;
+              }
+            }
+            // pull-request review comments
+            for await (const { data } of github.paginate.iterator(
+                github.rest.pulls.listReviewCommentsForRepo, { owner, repo, per_page: 100 })) {
+              for (const c of data) {
+                const clean = strip(c.body);
+                if (clean === null) continue;
+                await github.rest.pulls.updateReviewComment({ owner, repo, comment_id: c.id, body: clean });
+                core.info(`review comment ${c.id}`); n++;
+              }
+            }
+            core.info(`removed the footer from ${n} item(s)`);
