@@ -330,7 +330,8 @@ def run_detect(args):
                 segm, dimg, drms, conv, per = det.detect_multi(
                     {el: imgs[el] for el in det_bands}, jy,
                     nsigma=(args.nsigma if args.nsigma is not None
-                            else NSIGMA_MULTI), npixels=args.npixels)
+                            else NSIGMA_MULTI), npixels=args.npixels,
+                    contrast=args.deblend_contrast)
                 sub, rms = per[g["ref_filter"]] if g["ref_filter"] in per \
                     else (None, None)
                 if sub is None:
@@ -343,7 +344,8 @@ def run_detect(args):
                 det_bands = [g["ref_filter"]]
                 segm, sub, rms, conv = det.detect(
                     ref, nsigma=(args.nsigma if args.nsigma is not None
-                                 else NSIGMA_REF), npixels=args.npixels)
+                                 else NSIGMA_REF), npixels=args.npixels,
+                    contrast=args.deblend_contrast)
             mask = segm.make_source_mask(size=11)
             others = {}
             for el in sorted(g["direct"]):
@@ -354,6 +356,7 @@ def run_detect(args):
                 others[el] = (img, np.nan_to_num(img.data - bkg), orms)
             cat = det.catalog(ref, segm, sub, rms, conv, others=others)
             cat.meta["DETBANDS"] = ",".join(det_bands)
+            cat.meta["DBCONTR"] = args.deblend_contrast
             print(f"{gname}: detection image from {', '.join(det_bands)}: "
                   f"{len(cat)} sources")
             segm_data = segm.data
@@ -1429,6 +1432,10 @@ def main():
                          "purity, about 7-11 spurious sources per "
                          "detector)")
     ap.add_argument("--npixels", type=int, default=7)
+    ap.add_argument("--deblend-contrast", type=float, default=0.005,
+                    help="detect: deblending contrast (default 0.005; lower "
+                         "separates more blended neighbours but splits "
+                         "more extended galaxies)")
     ap.add_argument("--refit-zeroth", action="store_true",
                     help="model: refit zeroth-order offsets")
     ap.add_argument("--group", default=None,

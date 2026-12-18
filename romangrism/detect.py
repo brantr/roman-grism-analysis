@@ -52,7 +52,12 @@ def background(img, box=64, filt=5, mask=None):
         np.float32)
 
 
-def detect(img, nsigma=2.5, npixels=7, fwhm=2.0, deblend=True):
+DEBLEND_CONTRAST = 0.005   # photutils default; a lower contrast splits more
+DEBLEND_LEVELS = 32        # extended galaxies (PR #22 review)
+
+
+def detect(img, nsigma=2.5, npixels=7, fwhm=2.0, deblend=True,
+           contrast=DEBLEND_CONTRAST):
     """Detect and deblend sources. Returns (segm, data_sub, rms, conv)."""
     bkg, rms = background(img)
     # second pass with detected sources masked gives a cleaner background
@@ -69,13 +74,14 @@ def detect(img, nsigma=2.5, npixels=7, fwhm=2.0, deblend=True):
     segm = detect_sources(conv, nsigma * rms, mask=img.bad,
                           **{_NPIX: npixels})
     if deblend:
-        segm = deblend_sources(conv, segm, contrast=0.005,
-                               **{_NPIX: npixels, _NLEV: 32},
+        segm = deblend_sources(conv, segm, contrast=contrast,
+                               **{_NPIX: npixels, _NLEV: DEBLEND_LEVELS},
                                **_DEBLEND_EXTRA)
     return segm, sub, rms, conv
 
 
-def detect_multi(images, jy, nsigma=2.5, npixels=7, fwhm=2.0, deblend=True):
+def detect_multi(images, jy, nsigma=2.5, npixels=7, fwhm=2.0, deblend=True,
+                 contrast=DEBLEND_CONTRAST):
     """Detect and deblend on a combination of every band (issue #16).
 
     images: {band: L2Image} on the same pixel grid; jy: {band: Jy per data
@@ -130,11 +136,14 @@ def detect_multi(images, jy, nsigma=2.5, npixels=7, fwhm=2.0, deblend=True):
     segm = detect_sources(conv, nsigma * rms_det, mask=allbad,
                           **{_NPIX: npixels})
     if deblend and segm is not None:
-        # the combined image is deeper, so neighbours join into one segment
-        # more often than on a single band; a finer deblend (64 levels,
-        # contrast 0.001) separates about 270 more of them on the test field
-        segm = deblend_sources(conv, segm, contrast=0.001,
-                               **{_NPIX: npixels, _NLEV: 64},
+        # Same deblending as for a single band. A lower contrast separates
+        # more neighbours that the deeper combined image joins (contrast
+        # 0.001, 64 levels: 136 more of the F106-only sources on the test
+        # field, 107 of them unflagged) but splits more extended galaxies
+        # into large pieces (32 against 21 of 643), so the default stays
+        # 0.005 (PR #22 review); --deblend-contrast changes it.
+        segm = deblend_sources(conv, segm, contrast=contrast,
+                               **{_NPIX: npixels, _NLEV: DEBLEND_LEVELS},
                                **_DEBLEND_EXTRA)
     return segm, det.astype(np.float32), rms_det.astype(np.float32), \
         conv.astype(np.float32), per

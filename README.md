@@ -187,11 +187,13 @@ summary of all the exposures: filters, detector, roll, pointing offsets.
    and weighted by its inverse variance, so a source bright in any filter is
    found, including red sources that are faint in F106. The image is
    smoothed, thresholded at 3.5σ (`--nsigma`) over at least 7 pixels
-   (`--npixels`), and blended sources are deblended. `--detect-bands ref`
-   detects on the reference band alone, at 2.5σ by default. The two defaults
-   give the same purity: on the test field the combined image finds 7393
-   sources against 4816 for F106 alone, with about as many detections on
-   the negated image (11 against 7). The combined image and its noise map
+   (`--npixels`), and blended sources are deblended (contrast 0.005,
+   `--deblend-contrast`; a lower contrast separates more neighbours but
+   splits more extended galaxies). `--detect-bands ref` detects on the
+   reference band alone, at 2.5σ by default. The two defaults give the same
+   purity: on the test field the combined image finds 7125 sources against
+   4816 for F106 alone, with about as many detections on the negated image
+   (11 against 7), and 9 confirmed line galaxies against 7. The combined image and its noise map
    are saved as `detection_<group>.fits`; the catalog header records the
    bands (`DETBANDS`). Changing the detection renumbers the catalog, so
    verdicts saved in the GUI for an older catalog do not carry over.
