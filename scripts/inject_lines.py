@@ -152,10 +152,16 @@ def score(a):
     groups = ge.groups_of(ge.plan(a.datadir))
     gname = a.group or next(iter(groups))
     names = [ge.tag(p["grism"], p) for p in groups[gname]]
-    C = Table.read(os.path.join(a.outdir, f"line_candidates_{gname}.fits"))
-    K = {n: Table.read(os.path.join(a.outdir, f"candidates_{n}.fits"))
+    from romangrism.extract import SUFFIX
+    sfx = SUFFIX[a.bkg]
+    C = Table.read(os.path.join(a.outdir,
+                                f"line_candidates_{gname}{sfx}.fits"))
+    K = {n: Table.read(os.path.join(a.outdir, f"candidates_{n}{sfx}.fits"))
          for n in names}
-    lim = Table.read(os.path.join(a.outdir, f"line_limits_{gname}.fits"))
+    lim = Table.read(os.path.join(a.outdir,
+                                  f"line_limits_{gname}{sfx}.fits"))
+    fpath = os.path.join(a.outdir, f"line_fluxes_{gname}{sfx}.fits")
+    FL = Table.read(fpath) if os.path.exists(fpath) else None
     grid = np.array([float(v) for v in lim.meta["WAVEGRID"].split(",")])
     lim_of = {int(r["id"]): r for r in lim}
     first = T[T["exposure"] == names[0]]
@@ -195,12 +201,43 @@ def score(a):
             s1 = np.asarray(lr["sig1_F"], float)
             sig = np.nanmax(np.array([np.interp(w, grid, s) for s in s1]))
             exp_snr = f / sig if np.isfinite(sig) and sig > 0 else np.nan
+        fmeas = np.nan
+        if conf and FL is not None and len(FL):
+            m = (FL["id"] == sid) & (np.abs(FL["wave"] - w) < tol)
+            if m.any():
+                fmeas = float(FL["flux"][m][0])
         rows.append(dict(id=sid, wave=w, flux=f, exp_snr=exp_snr,
+                         flux_meas=fmeas,
                          snr_found=min(snrs) if len(snrs) == len(names)
                          else np.nan, confirmed=conf, given_to=other,
                          failed=",".join(sorted(fails)) if not conf else ""))
     R = Table(rows=rows)
-    R.write(os.path.join(a.outdir, "injection_score.fits"), overwrite=True)
+    R.meta["BKGMODE"] = a.bkg
+    R.write(os.path.join(a.outdir, f"injection_score{sfx}.fits"),
+            overwrite=True)
+    # confirmed lines that are not injected ones: real lines of the field
+    # plus false detections (compare with the run without injections)
+    inj = {(int(r["id"]), round(float(r["wave"]))) for r in first}
+    other = [r for r in C if not any(
+        int(r["id"]) == i and abs(float(r["wave"]) - w) < 40
+        for i, w in inj)]
+    print(f"confirmed lines that were not injected: {len(other)}")
+    if a.baseline:
+        B = Table.read(os.path.join(a.baseline,
+                                    f"line_candidates_{gname}{sfx}.fits"))
+        print(f"  (the same mode without injections: {len(B)})")
+    fr = R["flux_meas"] / R["flux"]
+    ok = np.isfinite(fr)
+    if ok.any():
+        print(f"flux kept (measured / injected, confirmed lines): median "
+              f"{np.median(fr[ok]):.3f}, 16-84 % "
+              f"{np.percentile(fr[ok], 16):.3f}-"
+              f"{np.percentile(fr[ok], 84):.3f}")
+        for lo_, hi_ in ((0, 10), (10, 25), (25, 1e9)):
+            m = ok & (R["exp_snr"] >= lo_) & (R["exp_snr"] < hi_)
+            if m.any():
+                print(f"  expected S/N {lo_:.0f}-{hi_:.0f}: median "
+                      f"{np.median(fr[m]):.3f} ({m.sum()})")
     print(f"{len(R)} injected lines, {int(R['confirmed'].sum())} confirmed "
           f"on their source; {int((R['given_to'] == 'alternative').sum())} "
           "given to an overlapping trace with this source as the "
@@ -235,6 +272,13 @@ def main():
     ap.add_argument("--wave-min", type=float, default=10800.0)
     ap.add_argument("--wave-max", type=float, default=18800.0)
     ap.add_argument("--seed", type=int, default=11)
+    ap.add_argument("--bkg", choices=["model", "median"], default="median",
+                    help="--score: which products to score (median "
+                         "filter, the default, or forward model)")
+    ap.add_argument("--baseline", default=None,
+                    help="--score: output directory of the same run "
+                         "without injected lines, for the false-detection "
+                         "comparison")
     ap.add_argument("--score", action="store_true",
                     help="score a finished run (-i the injected data, "
                          "-o its products)")

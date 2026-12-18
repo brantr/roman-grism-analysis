@@ -16,14 +16,18 @@ Steps (run in order; each writes to the output directory):
               symmetric parts; mask what the fits leave behind
               (mask_<name>.fits, applied by extract and lines). Optional:
               without it, extract and lines run as before.
-    extract - contamination-subtracted optimal 1D spectra of all sources
+    extract - optimal 1D spectra of all sources: median-filtered,
+              emission-line-only (spec1d_<name>_mf.fits; --bkg median, the
+              default) and forward-model, contamination-subtracted
               (spec1d_<name>.fits).
     lines   - emission-line candidates, confirmed across exposures
-              (line_candidates.fits / .csv).
+              (line_candidates_mf.fits / .csv; without _mf with --bkg
+              model).
     limits  - emission-line flux sensitivity: 1-sigma line-flux errors of
               every source vs wavelength, the noise calibration of the
               line search, and its completeness from injected lines
-              (line_limits_<group>.fits, line_completeness_<group>.fits).
+              (line_limits_<group>_mf.fits, line_completeness_<group>_mf
+              .fits; without _mf with --bkg model).
     combine - several roll angles (exposure groups): associate sources on
               the sky, merge each roll's confirmed lines, re-measure them on
               the stack of all exposures, and stack the 1D spectra
@@ -44,6 +48,11 @@ Example:
     python grism_extract.py limits -i data/L2 -o outputs
     python grism_extract.py combine -i data/L2 -o outputs   # >1 roll
     python grism_extract.py photoz -i data/L2 -o outputs
+
+The line products come from the median-filtered spectra (suffix _mf) by
+default; --bkg model gives the forward-model ones (no suffix). The forward
+model (model, features) always runs: it supplies the extraction profiles,
+the contamination and zeroth-order flags, and the continuum spectra.
 """
 import argparse
 import json
@@ -691,6 +700,13 @@ def run_features(args):
 
 
 def run_extract(args):
+    """Extract every source. With --bkg median (the default, issue #20) the
+    forward-model spectra (spec1d_<name>.fits: continuum and lines) are
+    extracted too, since the trace check, the GUI's continuum and the
+    photo-z comparison use them; the line search uses the median-filtered
+    ones (spec1d_<name>_mf.fits)."""
+    if args.bkg == "median":
+        for_each_exposure(args, "extract", bkg="model")
     for_each_exposure(args, "extract", bkg=args.bkg)
 
 
@@ -766,7 +782,9 @@ def run_limits(args):
     from romangrism import lines as L
     from romangrism import linelimits as LL
     from romangrism import trace as tr
+    from romangrism.extract import SUFFIX
     from romangrism.util import load_json, nan_ok
+    sfx = SUFFIX[args.bkg]
     groups = groups_of(plan(args.datadir, args.ref))
     # three stages per group: limits, noise calibration, completeness
     bar = Progress("limits", 3 * len(groups))
@@ -774,7 +792,7 @@ def run_limits(args):
         t0 = time.time()
         names = [tag(p["grism"], p) for p in ps]
         have = [os.path.exists(os.path.join(args.outdir,
-                                            f"spec1d_{n}.fits"))
+                                            f"spec1d_{n}{sfx}.fits"))
                 for n in names]
         names = [n for n, h in zip(names, have) if h]
         if not names:
@@ -782,7 +800,7 @@ def run_limits(args):
             bar.update(3)
             continue
         specs = [Table(fits.getdata(os.path.join(args.outdir,
-                                                 f"spec1d_{n}.fits")))
+                                                 f"spec1d_{n}{sfx}.fits")))
                  for n in names]
         t = Table.read(os.path.join(args.outdir, f"sources_{names[0]}.fits"))
         cals = [load_json(os.path.join(args.outdir, f"calib_{n}.json"))
@@ -824,6 +842,7 @@ def run_limits(args):
                 rows_all.append((sid, rows, sg))
         T = Table(rows=[{k: v for k, v in r.items()} for r in recs])
         T.meta["GROUP"] = gname
+        T.meta["BKGMODE"] = args.bkg
         T.meta["WAVEGRID"] = ",".join(f"{g:.0f}" for g in grid)
         T.meta["NOTE"] = ("sig1_F: 1-sigma line flux [erg/s/cm2] per "
                           "exposure on WAVEGRID for a line with the source's "
@@ -833,7 +852,7 @@ def run_limits(args):
                           "exposure); lim5_combined = "
                           "5-sigma of the combined spectrum")
         # noise calibration of the matched-filter S/N
-        Cpath = os.path.join(args.outdir, f"line_candidates_{gname}.fits")
+        Cpath = os.path.join(args.outdir, f"line_candidates_{gname}{sfx}.fits")
         excl = {}
         if os.path.exists(Cpath):
             for r in Table.read(Cpath):
@@ -867,7 +886,7 @@ def run_limits(args):
         hy, hx = np.histogram(np.clip(v, -9.99, 9.99),
                               bins=np.arange(-10, 10.01, 0.25), density=True)
         T.meta["HISTY"] = ",".join(f"{y:.3e}" for y in hy)
-        T.write(os.path.join(args.outdir, f"line_limits_{gname}.fits"),
+        T.write(os.path.join(args.outdir, f"line_limits_{gname}{sfx}.fits"),
                 overwrite=True)
         # measured fluxes of the confirmed lines (same matched filter)
         if os.path.exists(Cpath):
@@ -895,7 +914,7 @@ def run_limits(args):
                               "variance mean of the exposures")
             for ext in ("fits", "csv"):
                 F.write(os.path.join(args.outdir,
-                                     f"line_fluxes_{gname}.{ext}"),
+                                     f"line_fluxes_{gname}{sfx}.{ext}"),
                         overwrite=True)
         # completeness from injected lines (needs >= 2 exposures for the
         # catalog's confirmation criterion; otherwise single exposure)
@@ -932,7 +951,7 @@ def run_limits(args):
         out.meta["XBINS"] = ",".join(str(b) for b in bins)
         out.meta["XREC"] = ",".join(f"{r:.4f}" for r in rec_x)
         out.write(os.path.join(args.outdir,
-                               f"line_completeness_{gname}.fits"),
+                               f"line_completeness_{gname}{sfx}.fits"),
                   overwrite=True)
         bar.update()
         gal = ~T["is_star"] & (T["n_exp"] >= min(2, nexp))
@@ -1247,6 +1266,8 @@ def run_photoz(args):
     from romangrism import forward as fw
     from romangrism import photoz as pzm
     from romangrism import zguess as zg
+    from romangrism.extract import SUFFIX
+    sfx = SUFFIX[args.bkg]
     groups = list(groups_of(plan(args.datadir, args.ref)).items())
     for gname, ps in Progress("photoz", len(groups)).iter(groups):
         t0 = time.time()
@@ -1282,7 +1303,7 @@ def run_photoz(args):
         say(f"photoz: {gname}: photo-z for {ok.sum()} of {len(res)} sources "
               f"({','.join(bands)}; {time.time() - t0:.0f}s) -> {out}")
         # comparison with the grism redshifts
-        lc = os.path.join(args.outdir, f"line_candidates_{gname}.fits")
+        lc = os.path.join(args.outdir, f"line_candidates_{gname}{sfx}.fits")
         if not os.path.exists(lc):
             continue
         C = Table.read(lc)
@@ -1291,10 +1312,10 @@ def run_photoz(args):
         C = C[~C["is_star"]]
         names = [tag(p["grism"], p) for p in ps]
         specs = [Table(fits.getdata(os.path.join(args.outdir,
-                                                 f"spec1d_{n}.fits")))
+                                                 f"spec1d_{n}{sfx}.fits")))
                  for n in names
                  if os.path.exists(os.path.join(args.outdir,
-                                                f"spec1d_{n}.fits"))]
+                                                f"spec1d_{n}{sfx}.fits"))]
         st = Table.read(os.path.join(args.outdir,
                                      f"sources_{names[0]}.fits"))
         zi = zg.source_redshifts(C, specs, st)
@@ -1343,7 +1364,7 @@ def run_photoz(args):
                           "line hypothesis the photo-z favours; "
                           "odds_current = p(current line)/p(favoured)")
         for ext in ("fits", "csv"):
-            T.write(os.path.join(args.outdir, f"photoz_specz_{gname}.{ext}"),
+            T.write(os.path.join(args.outdir, f"photoz_specz_{gname}{sfx}.{ext}"),
                     overwrite=True)
         dz = np.asarray(T["dz"])
         nmad = 1.48 * np.median(np.abs(dz - np.median(dz)))
@@ -1382,17 +1403,29 @@ def main():
                          "default: half "
                          "the CPUs (at most 8), limited by memory (about "
                          "3 GB per process in model/extract)")
-    ap.add_argument("--bkg", choices=["model", "median"], default="model",
-                    help="extract/lines: 'model' (default) subtracts the "
-                         "forward-model background and neighbours; "
-                         "'median' a two-pass running median along the "
-                         "dispersion (emission-line-only spectra, no "
-                         "contamination model; products with suffix _mf)")
+    ap.add_argument("--bkg", choices=["model", "median"], default="median",
+                    help="extract/lines/limits/combine/photoz: 'median' "
+                         "(default) subtracts a two-pass running median "
+                         "along the dispersion (emission-line-only spectra, "
+                         "products with suffix _mf; extract also writes the "
+                         "forward-model spectra); 'model' subtracts the "
+                         "forward-model background and neighbours")
+    ap.add_argument("--median-params", choices=["default", "classic"],
+                    default="default",
+                    help="running-median parameters: 'default' (issue #20: "
+                         "+-40 rows, pass-1 hole +-12, pass-2 mask: per-"
+                         "pixel S/N smoothed by 1 px > 2, filled with a "
+                         "+-100-row "
+                         "median) or 'classic' (issue #9: 71 px, 10 px "
+                         "hole, S/N > 3); for comparisons, in a separate "
+                         "output directory")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="print every message and warning; by default each "
                          "stage shows a progress bar and summary lines, and "
                          "the details go to <outdir>/logs/<step>.log")
     args = ap.parse_args()
+    if args.median_params == "classic":
+        os.environ["ROMANGRISM_MEDIAN"] = "classic"   # read by workers too
     global VERBOSE, _TERM
     VERBOSE = args.verbose
     _TERM = sys.stdout
@@ -1408,8 +1441,10 @@ def main():
         import warnings
         logdir = os.path.join(args.outdir, "logs")
         os.makedirs(logdir, exist_ok=True)
+        mf_step = args.step in ("extract", "lines", "limits", "combine",
+                                "photoz") and args.bkg == "median"
         logpath = os.path.join(logdir, f"{args.step}"
-                               f"{'_mf' if args.bkg == 'median' else ''}.log")
+                               f"{'_mf' if mf_step else ''}.log")
         out0, err0 = sys.stdout, sys.stderr
         t0 = time.time()
         with open(logpath, "w", buffering=1) as log:

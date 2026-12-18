@@ -21,7 +21,21 @@ ZCOL = {"Ha": "#e8590c", "[OIII]": "#2f9e44", "[OII]": "#7048e8",
 def find_group(outdir, prefix):
     """First group with a `<prefix><group>.fits` product, or None."""
     fs = sorted(glob.glob(os.path.join(outdir, f"{prefix}*.fits")))
-    return os.path.basename(fs[0])[len(prefix):-5] if fs else None
+    if not fs:
+        return None
+    g = os.path.basename(fs[0])[len(prefix):-5]
+    return g[:-3] if g.endswith("_mf") else g
+
+
+def suffix_for(outdir, group, prefix, bkg="auto"):
+    """Product suffix: '_mf' (median filter) or '' (forward model). 'auto'
+    takes '_mf' when <prefix><group>_mf.fits exists."""
+    if bkg == "median":
+        return "_mf"
+    if bkg == "model":
+        return ""
+    return ("_mf" if os.path.exists(os.path.join(
+        outdir, f"{prefix}{group}_mf.fits")) else "")
 
 
 def compact_files(names, maxlen=150):
@@ -58,15 +72,16 @@ def compact_files(names, maxlen=150):
     return out
 
 
-def line_limits_figure(outdir, group, fig=None):
+def line_limits_figure(outdir, group, fig=None, suffix=""):
     """Four-panel line-flux sensitivity figure. Returns (fig, info) where
-    info has the exposure-time summary (or is empty)."""
+    info has the exposure-time summary (or is empty). suffix: '_mf' for
+    the median-filter products."""
     from astropy.table import Table
     from scipy.stats import norm
-    T = Table.read(os.path.join(outdir, f"line_limits_{group}.fits"))
+    T = Table.read(os.path.join(outdir, f"line_limits_{group}{suffix}.fits"))
     Cm = Table.read(os.path.join(outdir,
-                                 f"line_completeness_{group}.fits"))
-    fpath = os.path.join(outdir, f"line_fluxes_{group}.fits")
+                                 f"line_completeness_{group}{suffix}.fits"))
+    fpath = os.path.join(outdir, f"line_fluxes_{group}{suffix}.fits")
     F = Table.read(fpath) if os.path.exists(fpath) else None
     grid = np.array([float(v) for v in T.meta["WAVEGRID"].split(",")])
     nexp = int(np.max(T["n_exp"]))
@@ -248,11 +263,12 @@ def line_limits_figure(outdir, group, fig=None):
     return fig, info
 
 
-def photoz_specz_figure(outdir, group, fig=None):
-    """Three-panel photo-z vs grism-redshift figure."""
+def photoz_specz_figure(outdir, group, fig=None, suffix=""):
+    """Three-panel photo-z vs grism-redshift figure. suffix: '_mf' for the
+    comparison made from the median-filter line catalogue."""
     from astropy.io import fits
     from astropy.table import Table
-    T = Table.read(os.path.join(outdir, f"photoz_specz_{group}.fits"))
+    T = Table.read(os.path.join(outdir, f"photoz_specz_{group}{suffix}.fits"))
     with fits.open(os.path.join(outdir, f"photoz_{group}.fits")) as h:
         R = Table(h["PHOTOZ"].data)
         zg = h["ZGRID"].data.astype(float)
