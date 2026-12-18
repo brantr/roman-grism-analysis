@@ -18,6 +18,7 @@ log of measurements, tests and caveats.
 
 ```bash
 pip install -r requirements.txt            # add --break-system-packages if pip asks
+                                           # (includes the SSC grism optical model, see step 2)
 gdown https://drive.google.com/drive/folders/1sSfilc91ETSQoactY-m1OcChG3Yq9gn_ -O data/
 
 python grism_extract.py detect    -i data/L2 -o outputs
@@ -194,11 +195,52 @@ summary of all the exposures: filters, detector, roll, pointing offsets.
 Dithers are handled here: the WCS takes care of offsets between exposures,
 and nothing downstream assumes the exposures are aligned.
 
-### 2. `trace` – where each spectrum falls (catalog-free)
+### 2. `trace` – where each spectrum falls
 
-(`romangrism/trace.py`)
+(`romangrism/trace.py`, `romangrism/optmodel.py`, `romangrism/geometry.py`)
 
-The trace geometry is measured from the data, without an instrument model:
+**The official in-flight optical model** (issue #14) sets each source's
+trace and wavelengths. The SSC grism optical model
+([GDPS_optical_model](https://github.com/RomanSpaceTelescope/GDPS_optical_model)
+at commit `7a5de6c`, config `roman_wfi_grism_optmodel_20261214.yaml`,
+pedigree INFLIGHT) is installed with the requirements. For every source of
+every exposure, `trace`:
+
+1. places the source in the focal plane from its RA/Dec and the exposure's
+   pointing (`xfpa`, `yfpa`; not from its detector pixels, since the grism
+   WCS and the model disagree by up to ~25 px on where a source sits);
+2. evaluates the model's first-order trace, curvature and per-detector
+   distortion included, and stores it compactly in `sources_<grism>.fits`
+   relative to the source's own grism-frame position: `om_lo` (row of the
+   per-SCA blue-edge wavelength, 996.8 nm on WFI01), `om_lam` (wavelength
+   against row, a degree-5 polynomial, within 0.1 Å of the model) and
+   `om_x` (trace centre against row, quadratic). This takes about 3 s for
+   5000 sources.
+
+Every later step reads the trace position, wavelength and dispersion of
+each source from these columns (`geometry.Geometry`). On WFI01 the model's
+dispersion varies from 10.78 to 11.03 Å/px over the detector; the
+previous map used the field-centre table everywhere and was off by +36 Å
+(median; −7 to +96 Å), up to Δz ≈ 0.015 for Hα.
+
+The stars then measure small **corrections** to the model:
+
+- **across the dispersion**, `dx`: the median offset of the stars'
+  measured trace centres from the model; +0.46 and +0.43 px on the two
+  test exposures, with 0.12–0.15 px scatter between stars (the model's
+  pixels are 1-based, crpix 2044.5; 1 is subtracted, and what remains is
+  this offset). A warning is printed above 1 px.
+- **the bandpass edges**, as a check: the model's wavelengths at the rows
+  where the stars' traces rise and fall are 9993 and 19170 Å, against the
+  per-SCA edge table's 9968 and 19231 Å (the previous map gave a red edge
+  of 19022 Å).
+
+Without the model package installed, `trace` prints a warning and the
+pipeline keeps the previous empirical map (below), which is also how
+outputs made before issue #14 are read.
+
+The **empirical trace geometry** is still measured from the stars, as a
+check on the model and for outputs without it:
 
 1. **Choose isolated, unsaturated stars.** Stars are found from an adaptive
    stellar locus in size–magnitude space.
@@ -231,26 +273,57 @@ left unmodelled.
 
 ![Zeroth-order stack](docs/images/04_zeroth_order.png)
 
-Output: `trace_<grism>.json`, `tracestars_<grism>.fits`, `zeroth_<grism>.json`.
+Output: `trace_<grism>.json` (empirical models; `optmodel`: the model
+version, the `dx` correction, its trend over the detector and the edge
+check), `tracestars_<grism>.fits` (per star, with its residual from the
+model, `om_dx_resid`), the official geometry columns in
+`sources_<grism>.fits`, and `zeroth_<grism>.json`.
 
 ### 3. `calibrate` – wavelength and flux scale
 
 (`romangrism/calibrate.py`, `romangrism/sensitivity.py`)
 
-The **wavelength solution** maps a pixel position *r* along the trace to a
-wavelength. It anchors the official per-detector blue-edge wavelength
-(996.8 nm for WFI01) to the measured blue edge, and uses the official
-dispersion table (about 1.08–1.09 nm per pixel) along the trace.
+The **wavelength solution** is the official optical model's, per source
+(step 2). The stars' spectra are fitted with BT-Settl templates whose
+photometry matches the direct images, and a row shift of the model's
+wavelengths is scanned (`dy`, with a jackknife over stars, by star type,
+and a dispersion-scale check). The result is reported but **not applied**:
+on the WFI01 test exposures the stars prefer +5 to +7 rows (~60 Å), but
+that depends on the wavelengths fitted (+7 rows from 1.04–1.35 µm, −2 from
+1.25–1.88 µm), so it follows the templates and the response shape rather
+than the zero point. Galaxies with two widely separated emission lines
+agree with the official map instead (see "Validation" below), and would be
+pushed apart by the stars' shift. `calibrate.ADOPT_STAR_SHIFT` turns the
+correction on.
 
-To check the zero point, the stars' spectra are fitted with BT-Settl
-templates whose photometry matches the direct images. The stellar features
-constrain the zero point only to ±400–500 Å, so the official edge is
-adopted (see the caveats below).
+The **flux calibration** is the in-flight absolute flux calibration from
+the same package (`roman_wfi_grism_absflux_20261214.asdf`, from GRW+70 5824
+and checked with AGK+81 266), per detector, 1003–1907 nm; beyond that range
+the pre-flight effective area is used, rescaled to match at the ends. It is
+0.91–1.08 times the pre-flight curve (with a 1.72 e/DN gain). Extracted
+`FLAM` uses it alone.
 
-The **flux scale** comes from the stars' grism counts, compared with their
-templates multiplied by the official effective area. The measured response
-is about 0.95 of the official curve. Combined with the photometric
-keywords, this implies a gain of about 1.72 e/DN.
+The stars' grism counts, compared with their templates through the
+in-flight response, give a ratio of 0.90–0.92 (1.2–1.8 µm), and bright
+sources' fitted amplitudes in the forward model agree. This ratio
+(`adopted.throughput_ratio`) scales only the forward model's spectra,
+which are predicted from the direct-image photometry, so that neighbours'
+contamination is not overestimated; it does not enter the flux
+calibration.
+
+**Validation** (WFI01 test exposures):
+
+| | official model | previous map |
+|---|---|---|
+| Δz between two lines of one galaxy: source 1719, [OIII] 5008 / Hα | −0.0001 | −0.0015 |
+| the same, the z ≈ 2.29 [OII] / [OIII] pair (two catalog entries) | −0.0008, −0.0024 | −0.0053, −0.0069 |
+| the same, source 1804, [OII] / Hβ | −0.0017 | −0.0028 |
+| stars' red edge vs the table (19231 Å) | 19165–19176 Å | 19022 Å |
+| forward-model residual rms (masked sky) | 0.171 | 0.174–0.175 |
+| trace check: visible traces found | 88 % | 81–93 % |
+
+The stars' preferred +6-row shift would make each two-line Δz worse (for
+example −0.0032 for source 1719). Lines injected with known wavelengths (`scripts/inject_lines.py`, 400 lines) are recovered at their injected wavelengths: median −0.3 Å, robust scatter 4.8 Å over the 217 confirmed.
 
 ![Calibration diagnostics](docs/images/03_calibration.png)
 
@@ -1211,7 +1284,7 @@ exposure times. `--format png` or `pdf` writes just one of them. What it shows a
 | `trace_<grism>.json`, `.png` | trace | trace polynomials and diagnostics |
 | `tracestars_<grism>.fits`, `traceprofs_<grism>.npz` | trace | stars used and their profiles |
 | `zeroth_<grism>.json`, `.fits` | model | zeroth-order offset, flux fraction, stars used |
-| `calib_<grism>.json`, `.png`, `sensitivity_<grism>.fits` | calibrate | wavelength zero point, response, gain, notes |
+| `calib_<grism>.json`, `.png`, `sensitivity_<grism>.fits` | calibrate | optical-model version and corrections, the stars' row-shift check, measured / in-flight response, gain, notes |
 | `fmodel_<grism>.fits` | model | model, residual, background images |
 | `unmodelled_<grism>.fits` | model | residual features not on any trace |
 | `spec1d_<grism>.fits` | extract | 1D spectra of every source |
@@ -1245,9 +1318,12 @@ detector + grism exposure (e.g. `wfi01_g0007`).
 
 ## Caveats
 
-- **Wavelength zero point.** It relies on the official edge table. The
-  stellar check is consistent with it but only to ±400–500 Å. A planetary
-  nebula or a line-calibrated source would pin it down.
+- **Wavelength zero point.** It is the official in-flight optical model's
+  (issue #14). Stellar templates do not pin it down (their preferred shift
+  depends on the wavelengths fitted); galaxies with two emission lines
+  agree with the model to Δz ≈ 0.001. More two-line galaxies, a second
+  roll (wavelength offsets between rolls) or a planetary nebula would
+  test it further.
 - **Only first and zeroth orders are modelled.** Other orders, and the
   ghosts of the brightest star, remain in the residual. The structure map
   masks them for the line search.
@@ -1274,7 +1350,10 @@ romangrism/                library: io, frames, detect, trace, sensitivity,
                            calibrate, forward, extract, lines, zguess,
                            linelimits, photoz, plotting, reportfigs,
                            combine (stacking, multi-roll association),
-                           medfilt (median-filter background)
+                           medfilt (median-filter background),
+                           optmodel (the SSC in-flight optical model and
+                           flux calibration), geometry (per-source trace
+                           and wavelength map used by every step)
                            (report figures shared by the scripts and the GUI)
 romangrism/refdata/        official effective areas, dispersion and edge tables,
                            BT-Settl dwarf templates

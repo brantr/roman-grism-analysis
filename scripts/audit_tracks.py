@@ -129,11 +129,11 @@ def predicted_traces(t, models, xshift):
     """Per source: (x0 at its source row, slope dx/dy, first row, last
     row) of its trace."""
     from romangrism.extract import RP_GRID
-    from romangrism.trace import eval_poly
+    from romangrism.geometry import Geometry
     x, y = np.asarray(t["x"], float), np.asarray(t["y"], float)
-    lo = eval_poly(models["lo"], x, y)
-    dx = eval_poly(models["dx"], x, y)
-    tl = eval_poly(models["tilt"], x, y)
+    geo = models if isinstance(models, Geometry) else Geometry(
+        t, models=models)
+    lo, dx, tl = geo.lo, geo.dx, geo.tilt
     ya = y + lo + RP_GRID[0]
     yb = y + lo + RP_GRID[-1]
     return x + dx + xshift, y, tl, ya, yb, lo, dx
@@ -165,7 +165,8 @@ def audit(p, name, gname, outdir, plot=True):
     ny, nx = D.shape
     tracks = find_tracks(D, g.err, bad)
     t = Table.read(os.path.join(outdir, f"sources_{name}.fits"))
-    tm = load_json(os.path.join(outdir, f"trace_{name}.json"))["models"]
+    from romangrism.geometry import load as load_geometry
+    tm = load_geometry(outdir, name, t)
     xt0, ys, tl, ya, yb, lo, dx = predicted_traces(
         t, tm, np.asarray(t["fm_xshift"], float))
     halfw = np.clip(0.5 * (np.asarray(t["bbox_xmax"], float)

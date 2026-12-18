@@ -213,15 +213,13 @@ def structure_map(resid, err, bad, box=31):
     return big / 0.6745          # ~1 for pure Gaussian noise
 
 
-def trace_xy(t, i, models, rprime, xshift=0.0):
-    """Detector (x, y) of row offset(s) r' on source i's trace."""
-    from .trace import eval_poly
+def trace_xy(t, i, geo, rprime, xshift=0.0):
+    """Detector (x, y) of row offset(s) r' on source i's trace (geo: the
+    exposure's geometry.Geometry)."""
     xs, ys = float(t["x"][i]), float(t["y"][i])
-    lo = float(eval_poly(models["lo"], [xs], [ys])[0])
-    dx = float(eval_poly(models["dx"], [xs], [ys])[0])
-    tl = float(eval_poly(models["tilt"], [xs], [ys])[0])
-    y = ys + lo + np.asarray(rprime)
-    x = xs + dx + xshift + tl * (y - ys)
+    rp = np.asarray(rprime, float)
+    y = ys + geo.lo[i] + rp
+    x = xs + geo.xoff(i, rp) + xshift
     return x, y
 
 
@@ -244,8 +242,8 @@ def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0,
     cal = load_json(os.path.join(outdir, f"calib_{name}.json"))
     lam_range = (float(cal["adopted"]["lam_blue_edge_A"]),
                  float(cal["adopted"]["lam_red_edge_predicted_A"]))
-    mdl = load_json(os.path.join(outdir, f"trace_{name}.json"))[
-        "models"]
+    from .geometry import load as load_geometry
+    mdl = load_geometry(outdir, name, t)
     g = rio.load(p["grism"]["path"])
     # fitted zeroth orders / V patterns subtracted, their masked pixels bad
     from . import features as ft
@@ -375,11 +373,9 @@ def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0,
     return res, A, t
 
 
-def _lo(t, i, models):
+def _lo(t, i, geo):
     """Row offset of the trace's r' = 0 from the source row."""
-    from .trace import eval_poly
-    return float(eval_poly(models["lo"], [float(t["x"][i])],
-                           [float(t["y"][i])])[0])
+    return float(geo.lo[i])
 
 
 def trace_halfwidth(t, i):

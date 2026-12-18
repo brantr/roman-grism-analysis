@@ -46,9 +46,13 @@ def load_model(p, name, outdir="outputs", features=True):
     jy = fw.band_conversions({b: d["path"] for b, d in p["direct"].items()})
     thr = sv.Throughputs(p["detector"])
     fmh = fits.getheader(os.path.join(outdir, f"fmodel_{name}.fits"))
+    from .geometry import load as load_geometry
+    geo = load_geometry(outdir, name, t)
     fm = fw.ForwardModel(t, segm, ref_sub, models, jy,
                          cal["adopted"]["lam_blue_edge_A"], thr,
-                         ratio=float(fmh.get("RATIO", 0.95)), zeroth=zeroth)
+                         ratio=float(fmh.get("RATIO", 1.0 if geo.official
+                                             else 0.95)),
+                         zeroth=zeroth, geo=geo)
     fm.scale = np.asarray(t["fm_scale"], float)
     fm.xshift = np.asarray(t["fm_xshift"], float)
     fm.build()
@@ -79,8 +83,7 @@ def cutout(fm, i, data, bkg, err, bad, half=None, col_offset=0,
     lo = fm.lo[i]
     rows = np.round(ys + lo + RP_GRID).astype(int)
     rprime = rows - ys - lo
-    xcen = (xs + fm.dx[i] + fm.xshift[i] + fm.tilt[i] * (rows - ys)
-            + col_offset)
+    xcen = (xs + fm.geo.xoff(i, rprime) + fm.xshift[i] + col_offset)
     if half is None:
         w = int(t["bbox_xmax"][i] - t["bbox_xmin"][i] + 1)
         half = int(np.clip(np.ceil(0.5 * w) + 3, 5, 25))
@@ -212,7 +215,6 @@ def run(p, name, outdir="outputs", idx=None, verbose=True, bkg_mode="model"):
     idx = np.arange(n) if idx is None else np.asarray(idx)
     nr = len(RP_GRID)
     lam_blue = cal["adopted"]["lam_blue_edge_A"]
-    resp_r = np.interp(RP_GRID, fm.rp, fm.R)              # DN/s per flam
     out = {k: np.full((len(idx), nr), np.nan, np.float32) for k in
            ("COUNTS", "COUNTS_ERR", "MODEL", "CONTAM", "COVERAGE", "WAVE",
             "FLAM", "FLAM_ERR", "FLAM_MODEL", "SIDEBAND", "SIDEBAND_ERR")}
@@ -222,10 +224,14 @@ def run(p, name, outdir="outputs", idx=None, verbose=True, bkg_mode="model"):
         if c is None:
             continue
         f, fe, mod, con, cov = optimal_1d(c)
-        lam = sv.lambda_of_rprime(np.clip(c["rprime"], 0, None), lam_blue)
+        lam = fm.geo.lam(i, c["rprime"])
         lam = np.where(c["rprime"] < 0, np.nan, lam)
-        R = np.interp(c["rprime"], fm.rp, fm.R)
-        R = np.where(R > 0.02 * fm.R.max(), R, np.nan)
+        R = np.interp(c["rprime"], fm.rp, fm.R[i])
+        R = np.where(R > 0.02 * fm.R[i].max(), R, np.nan)
+        if fm.geo.official:
+            # flux calibration: the in-flight response alone (fm.ratio
+            # only scales the photometry-predicted model spectra)
+            R = R / fm.ratio
         out["COUNTS"][k], out["COUNTS_ERR"][k] = f, fe
         out["MODEL"][k], out["CONTAM"][k] = mod, con
         out["COVERAGE"][k], out["WAVE"][k] = cov, lam
@@ -283,9 +289,15 @@ def run(p, name, outdir="outputs", idx=None, verbose=True, bkg_mode="model"):
     hdu.header["GRISM"] = os.path.basename(p["grism"]["path"])
     hdu.header["CONTAMF"] = (CONTAM_FRAC, "fractional contam-model error")
     hdu.header["LAMBLUE"] = (lam_blue, "adopted blue-edge wavelength [A]")
+    hdu.header["FLAMCAL"] = ("in-flight absflux" if fm.geo.official else
+                             f"pre-flight x {fm.ratio:.3f}",
+                             "flux calibration of FLAM")
+    hdu.header["WLMODEL"] = ("official" if fm.geo.official else "legacy",
+                             "wavelength map / trace geometry")
     hdu.header["COMMENT"] = ("Rows are r' = y - ys - LO(xs,ys) from "
-                             f"{RP_GRID[0]} to {RP_GRID[-1]}; FLAM uses the "
-                             "official grism response x global ratio")
+                             f"{RP_GRID[0]} to {RP_GRID[-1]}; WAVE is per "
+                             "source; FLAM uses the grism response "
+                             "(in-flight with the official model) x RATIO")
     fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(
         os.path.join(outdir, f"spec1d_{name}{SUFFIX[bkg_mode]}.fits"),
         overwrite=True)

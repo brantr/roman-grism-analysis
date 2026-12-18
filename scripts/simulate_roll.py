@@ -74,6 +74,31 @@ def new_wcs(old, dtheta):
     return w
 
 
+def rotate_pointing(m, old_wcs, dtheta):
+    """Rotate the exposure's pointing (WFI_CEN boresight, V1 and their
+    position angles) by dtheta about the sky position of the detector
+    centre, so that the official optical model, which places sources from
+    their sky positions and the pointing (issue #14), sees the same rigid
+    rotation as the rotated detector. (Checked on WFI01: the model's source
+    positions then differ from the new WCS by the same few to ~75 px as on
+    the original exposure; the opposite sign gives thousands.)"""
+    import astropy.units as u
+    from astropy.coordinates import SkyCoord
+    pt = m["pointing"]
+    ra_c, dec_c = old_wcs(CX, CY)
+    c = SkyCoord(ra_c, dec_c, unit="deg")
+    for ra_k, dec_k, pa_k in (("target_ra", "target_dec", "pa_aperture"),
+                              ("ra_v1", "dec_v1", "pa_v3")):
+        if ra_k not in pt or pt[ra_k] is None:
+            continue
+        b = SkyCoord(float(pt[ra_k]), float(pt[dec_k]), unit="deg")
+        nb = c.directional_offset_by(c.position_angle(b) + dtheta * u.deg,
+                                     c.separation(b))
+        pt[ra_k], pt[dec_k] = float(nb.ra.deg), float(nb.dec.deg)
+        if pt.get(pa_k) is not None:
+            pt[pa_k] = (float(pt[pa_k]) + dtheta) % 360.0
+
+
 def write_rotated(src, dst, dtheta, exposure, resample=True,
                   data=None, keep_detector_arrays=False):
     """Copy an L2 file with the detector rotated by dtheta. resample=True
@@ -102,6 +127,7 @@ def write_rotated(src, dst, dtheta, exposure, resample=True,
                                ).astype(np.uint32)
         else:
             r["data"] = np.asarray(data).astype(np.asarray(r["data"]).dtype)
+        rotate_pointing(m, m["wcs"], dtheta)
         m["wcs"] = new_wcs(m["wcs"], dtheta)
         m["wcsinfo"]["roll_ref"] = float(m["wcsinfo"]["roll_ref"]) + dtheta
         m["observation"]["exposure"] = int(exposure)
@@ -137,6 +163,7 @@ def main():
     import grism_extract as ge
     from romangrism import forward as fw
     from romangrism import io as rio
+    from romangrism import optmodel
     from romangrism import sensitivity as sv
     from romangrism.util import load_json
 
@@ -206,8 +233,19 @@ def main():
         jy = fw.band_conversions({b: d["path"] for b, d in
                                   p2["direct"].items()})
         thr = sv.Throughputs(p2["detector"])
+        from romangrism.geometry import Geometry, corrections
+        s1 = Table.read(os.path.join(a.outdir, f"sources_{name1}.fits"))
+        if "om_lam" in s1.colnames and optmodel.available():
+            # the official geometry of the new roll, from its own pointing
+            # (rotated in its metadata, see rotate_pointing)
+            optmodel.add_geometry(t, p2["grism"]["path"], p2["detector"],
+                                  float(s1.meta["OMLBLUE"]))
+        geo = Geometry(t, models=models, lam_blue_A=lam_blue,
+                       corr=corrections(a.outdir, name1))
         fm = fw.ForwardModel(t, segm, ref_sub, models, jy, lam_blue, thr,
-                             ratio=0.95, zeroth=zeroth)
+                             ratio=float(cal["adopted"].get(
+                                 "throughput_ratio", 0.95)),
+                             zeroth=zeroth, geo=geo)
         fm.build()
         img = fm.image.astype(np.float64)
         # emission lines
@@ -222,17 +260,18 @@ def main():
                 continue
             k2 = int(idx[k1])
             lam = float(r["wave"])
-            rp = inverse_rprime(lam, lam_blue)
+            rp = float(fm.geo.rp_of_lam(k2, lam))
             if not np.isfinite(rp):
                 continue
             xs, ys = float(t["x"][k2]), float(t["y"][k2])
             row = ys + fm.lo[k2] + rp
-            xc = xs + fm.dx[k2] + fm.tilt[k2] * (row - ys)
+            xc = xs + float(fm.geo.xoff(k2, rp))
             # count rate: f_lambda = counts_per_row / R(row) and the line
-            # spreads F over rows of width dl, so total = F * R / dl
-            Rr = float(np.interp(rp, fm.rp, fm.R))
-            dl = abs(float(np.diff(sv.lambda_of_rprime(
-                np.array([rp - 0.5, rp + 0.5]), lam_blue))[0]))
+            # spreads F over rows of width dl, so total = F * R / dl (R
+            # without the forward model's photometry scale)
+            Rr = float(np.interp(rp, fm.rp, fm.R[k2])) / (
+                fm.ratio if fm.geo.official else 1.0)
+            dl = abs(float(fm.geo.disp(k2, rp)))
             counts = float(r["flux"]) * Rr / dl
             # monochromatic image = the source's own (segment) stamp
             sid2 = int(t["id"][k2])

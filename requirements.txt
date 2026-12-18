@@ -46,6 +46,7 @@ PySocks==1.7.1
 python-dateutil==4.0.0
 PyYAML==6.0.4
 rad==1.2.1
+roman-gdps-optical-model @ git+https://github.com/RomanSpaceTelescope/GDPS_optical_model.git@7a5de6cacdc901854ad1e4aa601d0d63d72af7ee
 requests==2.34.2
 roman_datamodels==1.2.0
 scikit-learn==1.10.0

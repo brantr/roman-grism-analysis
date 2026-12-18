@@ -8,9 +8,11 @@ Each source:
     a fitted spectrum;
   * morphology from its F106 segmentation stamp (saturated stars: an
     empirical PSF built from bright unsaturated stars);
-  * dispersed with the empirical trace model (DX, TILT, LO) and the
-    adopted wavelength map lambda(r'), and the official grism response x a
-    global throughput ratio.
+  * dispersed along its own trace with its own wavelength map lambda(r')
+    (geometry.Geometry: the official in-flight optical model per source,
+    issue #14, or the legacy empirical trace and global map), through the
+    in-flight grism response (legacy: pre-flight effective area x a global
+    throughput ratio).
 """
 import os
 
@@ -76,17 +78,20 @@ def source_flam(t, jy_per_dn, wave_A, floor_frac=0.02):
     ref = np.clip(np.nan_to_num(ref), 1e-12, None)
     fnu = np.where(np.isfinite(fnu) & (fnu > floor_frac * ref[:, None]),
                    fnu, floor_frac * ref[:, None])
-    out = np.empty((len(t), len(wave_A)))
+    wave_A = np.asarray(wave_A, float)
+    w2 = wave_A if wave_A.ndim == 2 else np.broadcast_to(
+        wave_A, (len(t), len(wave_A)))
+    out = np.empty(w2.shape)
     if len(use) == 1:
         out[:] = fnu[:, :1]
     else:
         lnl = np.log(lc)
-        lnw = np.log(np.clip(wave_A, lc[0], lc[-1]))
+        lnw = np.log(np.clip(w2, lc[0], lc[-1]))
         lnf = np.log(fnu)
         for k in range(len(t)):
-            out[k] = np.exp(np.interp(lnw, lnl, lnf[k]))
+            out[k] = np.exp(np.interp(lnw[k], lnl, lnf[k]))
     # Jy -> erg/s/cm2/Hz -> erg/s/cm2/A
-    return out * 1e-23 * sv.C_ANG / wave_A[None, :] ** 2
+    return out * 1e-23 * sv.C_ANG / w2 ** 2
 
 
 def ref_xy(t):
@@ -175,10 +180,13 @@ SIGMA0_PX = 0.44
 LAMBDA_REF_A = 10600.0
 
 
-def dispersion_kernel(counts, dx, tilt, lo, lam=None, sigma0=SIGMA0_PX):
+def dispersion_kernel(counts, dx, tilt, lo, lam=None, sigma0=SIGMA0_PX,
+                      xgrid=None):
     """2D kernel placing the dispersed 1D spectrum relative to a direct-
     image pixel. counts[k] are DN/s for kernel row k, i.e. r' = k - RPAD;
-    lam[k] (Angstrom) sets the extra cross-dispersion blur.
+    lam[k] (Angstrom) sets the extra cross-dispersion blur. The trace
+    centre is dx + tilt * (row offset), or, with `xgrid` (the trace-centre
+    offset at each kernel row, curvature included), xgrid + dx.
 
     Returns (kernel, kx0, ky0): kernel[j, i] is added at detector offset
     (kx0 + i, ky0 + j) from the source pixel."""
@@ -188,7 +196,10 @@ def dispersion_kernel(counts, dx, tilt, lo, lam=None, sigma0=SIGMA0_PX):
     rp_needed = (ky0 + np.arange(nrow + 1)) - lo
     rp_grid = np.arange(nrow) - RPAD
     c = np.interp(rp_needed, rp_grid, counts, left=0, right=0)
-    xoff = dx + tilt * (ky0 + np.arange(nrow + 1))
+    if xgrid is not None:
+        xoff = dx + np.interp(rp_needed, rp_grid, xgrid)
+    else:
+        xoff = dx + tilt * (ky0 + np.arange(nrow + 1))
     if lam is not None and sigma0 > 0:
         lr = np.interp(rp_needed, rp_grid, lam)
         sig = sigma0 * np.sqrt(np.clip((lr / LAMBDA_REF_A) ** 2 - 1, 0,
@@ -233,7 +244,14 @@ def add_to_image(img, arr, x0, y0):
 
 class ForwardModel:
     def __init__(self, t, segm, ref_sub, models, jy_per_dn, lam_blue_A,
-                 thr, ratio=0.95, shape=(4088, 4088), zeroth=None):
+                 thr, ratio=None, shape=(4088, 4088), zeroth=None, geo=None,
+                 resp=None):
+        """geo: geometry.Geometry (default: legacy, from `models` and
+        `lam_blue_A`); resp: f(lambda) -> DN/s per A per flam (default: the
+        in-flight response with the official geometry, else pre-flight).
+        ratio: throughput ratio applied to it (default 1 with the in-flight
+        response, 0.95 with the pre-flight one)."""
+        from .geometry import Geometry
         self.t = t
         self.segm = segm
         self.ref_sub = ref_sub
@@ -241,12 +259,24 @@ class ForwardModel:
         self.shape = shape
         self.sat = tr.saturated_any(t)
         self.psf, self.npsf = empirical_psf(ref_sub, t)
-        self.rp, self.lam, self.R = row_response(lam_blue_A, thr, ratio)
-        self.lam_kernel = np.where(np.isfinite(self.lam), self.lam,
-                                   LAMBDA_REF_A)
-        self.flam = source_flam(t, jy_per_dn, np.where(
-            np.isfinite(self.lam), self.lam, 1e4))
-        self.counts = self.flam * self.R[None, :]   # DN/s per row (nsrc, nrow)
+        if geo is None:
+            geo = Geometry(t, models=models, lam_blue_A=lam_blue_A)
+        self.geo = geo
+        if resp is None:
+            resp = sv.response_function(getattr(thr, "detector", "WFI01"),
+                                        thr, official=geo.official)
+        if ratio is None:
+            ratio = 1.0 if geo.official else 0.95
+        self.ratio = float(ratio)
+        # per source, on the common kernel rows r' = k - RPAD
+        self.rp = np.arange(NROW, dtype=float) - RPAD
+        self.lam = geo.lam_grid(self.rp).astype(np.float32)      # (n, nrow)
+        D = geo.disp_grid(self.rp)
+        self.R = (resp(self.lam) * D * self.ratio).astype(np.float32)
+        self.R[~np.isfinite(self.R)] = 0.0
+        self.xgrid = geo.xoff_grid(self.rp).astype(np.float32)
+        self.flam = source_flam(t, jy_per_dn, self.lam).astype(np.float32)
+        self.counts = self.flam * self.R          # DN/s per row (nsrc, nrow)
         self.scale = np.ones(len(t))
         self.xshift = np.zeros(len(t))      # cross-dispersion re-centring
         x, y = np.asarray(t["x"]), np.asarray(t["y"])
@@ -258,9 +288,9 @@ class ForwardModel:
         self.oyi = np.round(y - yr).astype(int)
         self.ofx = (x - xr) - self.oxi
         self.ofy = (y - yr) - self.oyi
-        self.dx = tr.eval_poly(models["dx"], x, y)
-        self.tilt = tr.eval_poly(models["tilt"], x, y)
-        self.lo = tr.eval_poly(models["lo"], x, y)
+        self.dx = geo.dx
+        self.tilt = geo.tilt
+        self.lo = geo.lo
         self.cache = {}
         # zeroth order: dict(dx, dy polynomial models, frac) or None
         self.zeroth = zeroth
@@ -280,11 +310,17 @@ class ForwardModel:
         sy0 += int(self.oyi[i])
         # DX, LO, TILT are evaluated at the source centroid and applied to
         # every stamp pixel
-        K, kx0, ky0 = dispersion_kernel(self.counts[i],
-                                        self.dx[i] + self.xshift[i]
-                                        + self.ofx[i], self.tilt[i],
-                                        self.lo[i] + self.ofy[i],
-                                        lam=self.lam_kernel)
+        if self.geo.official:
+            K, kx0, ky0 = dispersion_kernel(
+                self.counts[i], self.xshift[i] + self.ofx[i], 0.0,
+                self.lo[i] + self.ofy[i], lam=self.lam[i],
+                xgrid=self.xgrid[i])
+        else:
+            K, kx0, ky0 = dispersion_kernel(self.counts[i],
+                                            self.dx[i] + self.xshift[i]
+                                            + self.ofx[i], self.tilt[i],
+                                            self.lo[i] + self.ofy[i],
+                                            lam=self.lam[i])
         arr = fftconvolve(stamp, K, mode="full")
         arr[np.abs(arr) < 1e-12] = 0.0
         pieces = [(arr.astype(np.float32), sx0 + kx0, sy0 + ky0)]
@@ -447,7 +483,7 @@ def column_background(resid, mask, block=128, xsmooth=3):
 
 
 # ---------------------------------------------------------------- driver
-def run(p, name, outdir="outputs", nrefine=400, ratio=0.95, niter=2,
+def run(p, name, outdir="outputs", nrefine=400, ratio=None, niter=2,
         use_zeroth=True, verbose=True):
     """Build the forward model for one grism exposure, fit the background
     and refine bright-source amplitudes. Writes model / background /
@@ -460,18 +496,25 @@ def run(p, name, outdir="outputs", nrefine=400, ratio=0.95, niter=2,
 
     t = Table.read(os.path.join(outdir, f"sources_{name}.fits"))
     ref, ref_sub, segm = load_reference(outdir, t)
+    from .geometry import load as load_geometry
     models = load_json(os.path.join(outdir, f"trace_{name}.json"))[
         "models"]
     cal = load_json(os.path.join(outdir, f"calib_{name}.json"))
     lam_blue = cal["adopted"]["lam_blue_edge_A"]
     jy = band_conversions({b: d["path"] for b, d in p["direct"].items()})
     thr = sv.Throughputs(p["detector"])
+    geo = load_geometry(outdir, name, t)
+    if verbose:
+        print(f"  geometry: {geo.describe()}")
 
     zfile = os.path.join(outdir, f"zeroth_{name}.json")
     zeroth = load_json(zfile) if (use_zeroth and os.path.exists(
         zfile)) else None
+    if ratio is None and geo.official:
+        ratio = float(cal["adopted"].get("throughput_ratio", 1.0))
     fm = ForwardModel(t, segm, ref_sub, models, jy, lam_blue, thr,
-                      ratio=ratio, zeroth=zeroth)
+                      ratio=ratio, zeroth=zeroth, geo=geo)
+    ratio = fm.ratio
     tot = fm.counts.sum(1)
     bright = np.argsort(-tot)[:nrefine]
     refine = np.union1d(bright, np.where(fm.sat)[0]).astype(int)
@@ -508,7 +551,14 @@ def run(p, name, outdir="outputs", nrefine=400, ratio=0.95, niter=2,
     hdr = fits.Header()
     hdr["CALVER"] = CALIB_VERSION
     hdr["GRISM"] = os.path.basename(p["grism"]["path"])
-    hdr["RATIO"] = (ratio, "global throughput ratio vs official")
+    hdr["RATIO"] = (ratio, "throughput ratio applied to the response")
+    hdr["WLMODEL"] = ("official" if geo.official else "legacy",
+                      "wavelength map / trace geometry")
+    if geo.official:
+        from . import optmodel
+        hdr["OPTMODEL"] = optmodel.CONFIG
+        hdr["OMCOMMIT"] = optmodel.COMMIT
+        hdr["ABSFLUX"] = optmodel.ABSFLUX
     hdr["NREFINE"] = len(refine)
     hdr["ZEROTH"] = (zeroth is not None, "zeroth orders modelled")
     hdul = fits.HDUList([
