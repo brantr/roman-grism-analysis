@@ -541,12 +541,12 @@ def _run_official(p, name, outdir, t, thr, tmpl, bands, notes, offsets,
             sensitivity=f"in-flight absolute flux calibration "
                         f"{optmodel.ABSFLUX} (pre-flight effective area, "
                         "rescaled, beyond 1003-1907 nm)",
-            throughput_ratio=(rmed if len(stars) >= 3 and np.isfinite(rmed)
-                              and 0.7 < rmed < 1.3 else 1.0),
+            throughput_ratio=1.0,
             throughput_ratio_note=(
-                "scale of the forward model's photometry-predicted spectra "
-                "(stars, 1.2-1.8 um: measured / in-flight); the flux "
-                "calibration (FLAM) uses the in-flight response alone")),
+                "no extra factor with the in-flight sensitivity (issue #14: "
+                "a VHS photometry check gives 0.95 +- 0.05); the stars' "
+                "measured / in-flight ratio is reported as "
+                "median_throughput_ratio_1p2_1p8um, a check only")),
         data_units=units,
         star_trace_snr_median=star_snr,
         median_throughput_ratio_1p2_1p8um=rmed,

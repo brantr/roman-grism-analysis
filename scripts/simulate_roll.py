@@ -243,8 +243,7 @@ def main():
         geo = Geometry(t, models=models, lam_blue_A=lam_blue,
                        corr=corrections(a.outdir, name1))
         fm = fw.ForwardModel(t, segm, ref_sub, models, jy, lam_blue, thr,
-                             ratio=float(cal["adopted"].get(
-                                 "throughput_ratio", 0.95)),
+                             ratio=None,
                              zeroth=zeroth, geo=geo)
         fm.build()
         img = fm.image.astype(np.float64)

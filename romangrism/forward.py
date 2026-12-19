@@ -250,7 +250,8 @@ class ForwardModel:
         `lam_blue_A`); resp: f(lambda) -> DN/s per A per flam (default: the
         in-flight response with the official geometry, else pre-flight).
         ratio: throughput ratio applied to it (default 1 with the in-flight
-        response, 0.95 with the pre-flight one)."""
+        response, which needs no extra factor; 0.95 with the pre-flight
+        one)."""
         from .geometry import Geometry
         self.t = t
         self.segm = segm
@@ -510,8 +511,6 @@ def run(p, name, outdir="outputs", nrefine=400, ratio=None, niter=2,
     zfile = os.path.join(outdir, f"zeroth_{name}.json")
     zeroth = load_json(zfile) if (use_zeroth and os.path.exists(
         zfile)) else None
-    if ratio is None and geo.official:
-        ratio = float(cal["adopted"].get("throughput_ratio", 1.0))
     fm = ForwardModel(t, segm, ref_sub, models, jy, lam_blue, thr,
                       ratio=ratio, zeroth=zeroth, geo=geo)
     ratio = fm.ratio

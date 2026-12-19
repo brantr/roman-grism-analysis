@@ -231,8 +231,15 @@ def response_function(detector, thr, official=True):
         return pre
     from . import optmodel
 
+    def shape(w):
+        # pre-flight curve shape only (rescaled to the in-flight one at the
+        # ends of its range, so no gain enters)
+        w = np.asarray(w, float)
+        return np.interp(w, thr.wave_A, thr.area["Grism_1stOrder"], left=0,
+                         right=0) * w
+
     def f(w):
-        return optmodel.response_per_A(detector, w, preflight=pre)
+        return optmodel.response_per_A(detector, w, preflight=shape)
     return f
 
 
