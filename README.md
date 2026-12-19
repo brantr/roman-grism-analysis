@@ -300,16 +300,13 @@ The **flux calibration** is the in-flight absolute flux calibration from
 the same package (`roman_wfi_grism_absflux_20261214.asdf`, from GRW+70 5824
 and checked with AGK+81 266), per detector, 1003–1907 nm; beyond that range
 the pre-flight effective area is used, rescaled to match at the ends. It is
-0.91–1.08 times the pre-flight curve (with a 1.72 e/DN gain). Extracted
-`FLAM` uses it alone.
-
-The stars' grism counts, compared with their templates through the
-in-flight response, give a ratio of 0.90–0.92 (1.2–1.8 µm), and bright
-sources' fitted amplitudes in the forward model agree. This ratio
-(`adopted.throughput_ratio`) scales only the forward model's spectra,
-which are predicted from the direct-image photometry, so that neighbours'
-contamination is not overestimated; it does not enter the flux
-calibration.
+0.91–1.08 times the pre-flight curve (with a 1.72 e/DN gain). Both
+extracted `FLAM` and the forward model use it as it is: no gain and no
+extra throughput factor (a VHS photometry check gives 0.95 ± 0.05, issue
+#14). The stars' grism counts, compared with their templates through the
+in-flight response, give 0.90–0.92 (1.2–1.8 µm), and bright sources'
+fitted amplitudes in the forward model 0.91–0.92; these are reported as
+checks (`median_throughput_ratio_1p2_1p8um`) and not applied.
 
 **Validation** (WFI01 test exposures):
 
@@ -319,8 +316,8 @@ calibration.
 | the same, the z ≈ 2.29 [OII] / [OIII] pair (two catalog entries) | −0.0008, −0.0024 | −0.0053, −0.0069 |
 | the same, source 1804, [OII] / Hβ | −0.0017 | −0.0028 |
 | stars' red edge vs the table (19231 Å) | 19165–19176 Å | 19022 Å |
-| forward-model residual rms (masked sky) | 0.171 | 0.174–0.175 |
-| trace check: visible traces found | 88 % | 81–93 % |
+| forward-model residual rms (masked sky) | 0.171–0.172 | 0.174–0.175 |
+| trace check: visible traces found | 87 % | 81–93 % |
 
 The stars' preferred +6-row shift would make each two-line Δz worse (for
 example −0.0032 for source 1719). Lines injected with known wavelengths (`scripts/inject_lines.py`, 400 lines) are recovered at their injected wavelengths: median −0.3 Å, robust scatter 4.8 Å over the 217 confirmed.
