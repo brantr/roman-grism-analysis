@@ -80,8 +80,11 @@ def main():
                          "every exposure's 2D track (all roll angles); "
                          "'auto' = when there are more than two exposures "
                          "or several rolls")
-    ap.add_argument("--bkg", choices=["model", "median"], default="model",
-                    help="forward-model or median-filter (_mf) products")
+    ap.add_argument("--bkg", choices=["auto", "model", "median"],
+                    default="auto",
+                    help="median-filter (_mf) or forward-model products; "
+                         "'auto' (default): median-filter ones when they "
+                         "exist")
     ap.add_argument("--single-roll", action="store_true",
                     help="only the chosen group, even after combine")
     ap.add_argument("--no-photoz-prior", action="store_true",
@@ -100,8 +103,10 @@ def main():
     import grism_gui as gg
     from romangrism import plotting as pl
 
+    from romangrism.extract import resolve_bkg
     S = gg.Session(a.datadir, a.outdir, group=a.group,
-                   photoz_prior=not a.no_photoz_prior, bkg_mode=a.bkg,
+                   photoz_prior=not a.no_photoz_prior,
+                   bkg_mode=resolve_bkg(a.outdir, a.bkg),
                    field=not a.single_roll)
     if a.ids:
         missing = [i for i in a.ids if i not in S.zinfo]

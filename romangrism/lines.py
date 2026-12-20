@@ -54,7 +54,7 @@ def matched_filter(flux, err, cont, sigma_rows):
 def find_lines(wave, flux, err, sigma_rows=1.5, nsig=5.0, edge_A=150.0,
                lam_range=(10000.0, 19300.0), min_sep_rows=6,
                side=None, side_err=None, broad_factor=4.0, contam=None,
-               empirical=True):
+               empirical=True, mfresid=None):
     """Line candidates. If sideband spectra are given, each candidate also
     gets the sideband S/N at its position (`side_snr`) and the ratio of
     sideband to line amplitude; `broad` marks features more significant
@@ -65,7 +65,11 @@ def find_lines(wave, flux, err, sigma_rows=1.5, nsig=5.0, edge_A=150.0,
     whose residuals (continuum mismatch, neighbours' light, detector
     structure) fluctuate more than its error array says cannot claim a
     high S/N from one of those fluctuations. `snr_formal` keeps the
-    error-array value."""
+    error-array value.
+
+    mfresid (median-filter mode): the running median's residual of the
+    forward model, extracted like the data; `mf_residual_ratio` is its
+    matched-filter amplitude near the candidate over the line's."""
     cont = continuum(flux)
     amp, snr = matched_filter(flux, err, cont, sigma_rows)
     scale = 1.0
@@ -84,6 +88,11 @@ def find_lines(wave, flux, err, sigma_rows=1.5, nsig=5.0, edge_A=150.0,
                                  sigma_rows)
         # a sharp step (trace edge) shows up as a large local gradient
         cgrad = np.abs(np.gradient(np.nan_to_num(contam)))
+    if mfresid is not None:
+        mr = np.nan_to_num(np.asarray(mfresid, float))
+        mamp, _ = matched_filter(mr, np.ones_like(mr), continuum(mr),
+                                 sigma_rows)
+        mamp = np.nan_to_num(mamp)
     ok = (np.isfinite(snr) & np.isfinite(wave)
           & (wave > lam_range[0] + edge_A) & (wave < lam_range[1] - edge_A))
     s = np.where(ok, snr, -np.inf)
@@ -133,6 +142,10 @@ def find_lines(wave, flux, err, sigma_rows=1.5, nsig=5.0, edge_A=150.0,
                     ce = 2.0 * (hi - lo)
             d["contam_feature_ratio"] = (float(max(ca, cg, ce) / amp[j])
                                          if amp[j] > 0 else np.inf)
+        if mfresid is not None:
+            lo_, hi_ = max(j - 4, 0), min(j + 5, len(mamp))
+            d["mf_residual_ratio"] = (float(np.max(mamp[lo_:hi_]) / amp[j])
+                                      if amp[j] > 0 else np.inf)
         if side is not None:
             d["side_snr"] = float(ssnr[j]) if np.isfinite(ssnr[j]) else 0.0
             d["side_ratio"] = (float(samp[j] / amp[j])
@@ -320,7 +333,9 @@ def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0,
                             side=A["SIDEBAND"][k],
                             side_err=A["SIDEBAND_ERR"][k],
                             contam=A["CONTAM"][k], lam_range=lam_range,
-                            edge_A=200.0):
+                            edge_A=200.0,
+                            mfresid=(A["MFRESID"][k] if "MFRESID" in
+                                     A.dtype.names else None)):
             x, y = trace_xy(t, k, mdl, c["row"] - 20,
                             float(t["fm_xshift"][k]))
             xi, yi = int(round(float(x))), int(round(float(y)))
@@ -620,6 +635,8 @@ def failed_tests(r, side_snr=3.0, side_ratio=0.3, struct=2.0,
         out.append("structure")
     if not r.get("contam_feature_ratio", 0.0) < contam_feat:
         out.append("contam_feature")
+    if r.get("mf_residual_ratio", 0.0) > MAX_MF_RESIDUAL:
+        out.append("mf_residual")
     if r.get("n_shared", 0) != 0:
         out.append("shared")
     if r.get("fragment_of", 0):
@@ -653,6 +670,10 @@ def failed_tests(r, side_snr=3.0, side_ratio=0.3, struct=2.0,
     return out
 
 
+MAX_MF_RESIDUAL = 0.3  # median-filter mode: the filter's residual of the
+                       # forward model (continua only) near the line / the
+                       # line's amplitude; larger = a filter artefact (trace
+                       # ends of bright sources)
 MIN_COVERAGE = 0.5     # good-pixel fraction of the profile at the line
 MAX_BAD_NEAR_PEAK = 3  # masked pixels within 2 px of the line's peak
                        # (one of them touching it): a hot-pixel cluster
@@ -685,6 +706,8 @@ def candidates_table(res, A, name):
                          structure=float(r["struct"]),
                          contam_feature_ratio=float(
                              r.get("contam_feature_ratio", 0.0)),
+                         mf_residual_ratio=float(
+                             r.get("mf_residual_ratio", 0.0)),
                          n_shared=int(r.get("n_shared", 0)),
                          snr_formal=float(r.get("snr_formal", r["snr"])),
                          noise_scale=float(r.get("noise_scale", 1.0)),
