@@ -355,15 +355,70 @@ Every source in the catalog is dispersed onto the detector:
   pixels inside its segment. Saturated stars use an empirical PSF instead.
 - **Its spectrum** is a smooth SED interpolated through its multi-band
   photometry.
-- **The dispersion** uses the measured trace and wavelength solution, with a
-  wavelength-dependent blur (σ₀ ≈ 0.44 px) for the grism PSF.
+- **The dispersion** uses the measured trace and wavelength solution, with
+  the grism PSF at each wavelength (below).
 - **The zeroth order** is added at its fitted offset.
+
+**Grism PSF** (issue #17; `romangrism/psfgrid.py`, `--psf`). The stamps
+are images in the reference band, so they carry its PSF, while the grism
+PSF grows with wavelength (STPSF on WFI01: FWHM 1.0 px at 1.0 µm, 1.65 px
+at 1.9 µm; 80 % of the light within 2.1 and 3.2 px). With an STPSF grid
+(`data/psf/stpsf_grid_<detector>.npz`, made once per detector by
+`scripts/build_psf_grid.py`; STPSF and its ~300 MB of data files are
+needed only for that), each stamp is convolved, at six basis wavelengths
+(0.95–2.00 µm, 0.25 µm apart), with a kernel that turns its PSF into the
+grism PSF there, and each version is dispersed over the rows of its
+wavelength, interpolating linearly between basis wavelengths. The
+kernels start from the reference-band PSF measured on the stars of the
+stamps' own image, which is broader than STPSF's (the combined image
+blurs it); starting from STPSF's own F106 PSF made the model worse. They
+reproduce STPSF's grism PSF to about 1 % and do not amplify noise. The
+nearest of 5 × 5 detector positions is used for each source.
+`--psf auto` (default) uses the grid when it is there, `--psf gaussian`
+the earlier approximation, a cross-dispersion Gaussian blur of σ₀ ≈ 0.44
+px × √((λ/1.06 µm)² − 1).
+
+On the test exposures, against the Gaussian approximation:
+
+| | Gaussian | STPSF |
+|---|---|---|
+| median \|residual\| / model on bright traces, 2–10 DN/s (g0007, g0008) | 0.153, 0.143 | 0.142, 0.134 |
+| the same, > 10 DN/s | 0.172, 0.165 | 0.159, 0.167 |
+| r.m.s. difference from 12 stars' cross-dispersion profiles, 1.0–1.15 / 1.25–1.4 / 1.5–1.65 / 1.75–1.9 µm | 0.032 / 0.027 / 0.046 / 0.034 | 0.023 / 0.028 / 0.040 / 0.020 |
+| confirmed lines (no injections) | 11 | 10 |
+| injected lines confirmed (of 400) | 215 | 212 |
+| `model` run time, both exposures | 1.6 min | 3.6 min |
+
+The stars' cores at 1.5–1.65 µm are sharper than STPSF predicts (profile
+peak 0.389 against 0.342), so the PSF model is better but not yet right
+there.
 
 The amplitude of each source is then refit to the grism data with a few
 Gauss–Seidel passes, together with:
 
 - a slowly varying column background;
-- small cross-dispersion re-centring for each source.
+- small cross-dispersion re-centring for each source;
+- for the bright sources (the 400 brightest and every saturated one), a
+  smooth correction to the shape of the model spectrum (issue #18), as in
+  grizli's refine step: the spectrum is multiplied by 1 + c₁x + c₂x² +
+  c₃x³, with x the wavelength scaled to ±1 over 0.98–1.93 µm, and the
+  amplitude and coefficients are fitted by weighted least squares against
+  the data minus the background and every other source. The order drops to
+  1 for sources whose amplitude S/N is below 100, and to 0 (amplitude
+  only) below 30 or when the correction would leave 0.3–3 over the
+  bandpass. On the test exposures about 105 sources take order 3 and 165
+  order 1. The coefficients are kept in `sources_<grism>.fits`
+  (`fm_shape`, `fm_shape_order`), so extraction and the GUI rebuild the
+  same model.
+
+  It absorbs what is left of the SED and flux-calibration shape error: on
+  the ~48 bright traces per exposure (above 5 DN/s per row), the smooth part
+  of the 1D residual summed across the trace drops from 5.0–5.5 % of the
+  model (median; 80th percentile ~17 %) to 3.8–4.2 % (~10 %), and improves
+  for 85–89 % of them. Pixel by pixel the residuals of bright traces
+  change little (15–18 % of the model), since they are dominated by the
+  morphology and PSF of the direct-image stamp (issue #17). The line search
+  is little affected, as it removes a local continuum anyway: with the correction, 215 of 400 injected lines are confirmed (217 without) and one more real line passes its tests on a heavily contaminated trace.
 
 ![Forward model, full frame](docs/images/05_forward_model.png)
 

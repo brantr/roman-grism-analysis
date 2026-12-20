@@ -48,13 +48,27 @@ def load_model(p, name, outdir="outputs", features=True):
     fmh = fits.getheader(os.path.join(outdir, f"fmodel_{name}.fits"))
     from .geometry import load as load_geometry
     geo = load_geometry(outdir, name, t)
+    psf_grid = None
+    if fmh.get("PSFMODEL", "gaussian") == "stpsf":
+        from . import psfgrid
+        psf_grid = psfgrid.find_grid(p["detector"])
+        if psf_grid is None:
+            raise FileNotFoundError(
+                f"the forward model of {name} used the STPSF grid "
+                f"{fmh.get('PSFGRID')}, which is not found now; put it in "
+                "data/psf/ or rerun `model`")
     fm = fw.ForwardModel(t, segm, ref_sub, models, jy,
                          cal["adopted"]["lam_blue_edge_A"], thr,
                          ratio=float(fmh.get("RATIO", 1.0 if geo.official
                                              else 0.95)),
-                         zeroth=zeroth, geo=geo)
+                         zeroth=zeroth, geo=geo, psf_grid=psf_grid,
+                         psf_ref=fmh.get("PSFREF", "measured"))
     fm.scale = np.asarray(t["fm_scale"], float)
     fm.xshift = np.asarray(t["fm_xshift"], float)
+    if "fm_shape" in t.colnames:          # bright-source shape fits (#18)
+        sh = np.asarray(t["fm_shape"], float)
+        for i in np.where(np.any(sh != 0, axis=1))[0]:
+            fm.set_shape(i, sh[i])
     fm.build()
     g = rio.load(p["grism"]["path"])
     if features:

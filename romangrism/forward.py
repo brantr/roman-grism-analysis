@@ -242,16 +242,30 @@ def add_to_image(img, arr, x0, y0):
     return True
 
 
+# Smooth spectral-shape correction of the bright (refined) sources, issue
+# #18: up to a 3rd-order polynomial in wavelength (scaled to [-1, 1] over
+# SHAPE_LAM_A), as grizli's refine step (poly_order=3). The order drops for
+# sources whose amplitude S/N cannot support it.
+SHAPE_ORDER = 3
+SHAPE_LAM_A = (9800.0, 19300.0)
+SHAPE_SNR_MIN = {1: 30.0, 3: 100.0}
+
+
 class ForwardModel:
     def __init__(self, t, segm, ref_sub, models, jy_per_dn, lam_blue_A,
                  thr, ratio=None, shape=(4088, 4088), zeroth=None, geo=None,
-                 resp=None):
+                 resp=None, psf_grid=None, psf_ref="measured"):
         """geo: geometry.Geometry (default: legacy, from `models` and
         `lam_blue_A`); resp: f(lambda) -> DN/s per A per flam (default: the
         in-flight response with the official geometry, else pre-flight).
         ratio: throughput ratio applied to it (default 1 with the in-flight
         response, which needs no extra factor; 0.95 with the pre-flight
-        one)."""
+        one). psf_grid: path of an STPSF grid (psfgrid.py, issue #17); the
+        grism PSF at each wavelength then replaces the Gaussian
+        cross-dispersion blur. psf_ref: the reference-band PSF the
+        matching kernels start from, 'measured' (default: the stars of the
+        stamps' own image, which is broader than STPSF's ideal PSF) or
+        'stpsf'."""
         from .geometry import Geometry
         self.t = t
         self.segm = segm
@@ -264,6 +278,15 @@ class ForwardModel:
         # saturated in F146, keeps its own shape (issue #19)
         self.sat = tr.saturated_in_stamp_band(t)
         self.psf, self.npsf = empirical_psf(ref_sub, t)
+        self.pk = None
+        if psf_grid is not None:
+            from . import psfgrid
+            self.pk = psfgrid.kernels(psf_grid, tr.ref_band(t))
+            if psf_ref == "measured":
+                self.pk = psfgrid.with_reference(self.pk, self.psf)
+            self.kpos = psfgrid.nearest_position(
+                self.pk["pos"], np.asarray(t["x"], float),
+                np.asarray(t["y"], float))
         if geo is None:
             geo = Geometry(t, models=models, lam_blue_A=lam_blue_A)
         self.geo = geo
@@ -282,6 +305,15 @@ class ForwardModel:
         self.xgrid = geo.xoff_grid(self.rp).astype(np.float32)
         self.flam = source_flam(t, jy_per_dn, self.lam).astype(np.float32)
         self.counts = self.flam * self.R          # DN/s per row (nsrc, nrow)
+        # smooth spectral-shape correction of bright sources (issue #18):
+        # counts = counts0 * (1 + sum_k shape[k-1] * x^k), x the wavelength
+        # scaled to [-1, 1] over SHAPE_LAM_A
+        self.counts0 = self.counts.copy()
+        self.xlam = np.clip((self.lam - 0.5 * (SHAPE_LAM_A[0] + SHAPE_LAM_A[1]))
+                            / (0.5 * (SHAPE_LAM_A[1] - SHAPE_LAM_A[0])),
+                            -1.0, 1.0).astype(np.float32)
+        self.shape_coef = np.zeros((len(t), SHAPE_ORDER), np.float32)
+        self.shape_order = np.zeros(len(t), np.int16)
         self.scale = np.ones(len(t))
         self.xshift = np.zeros(len(t))      # cross-dispersion re-centring
         x, y = np.asarray(t["x"]), np.asarray(t["y"])
@@ -315,6 +347,11 @@ class ForwardModel:
         sy0 += int(self.oyi[i])
         # DX, LO, TILT are evaluated at the source centroid and applied to
         # every stamp pixel
+        if self.pk is not None:
+            arr, ox, oy = self._dispersed_psf(i, stamp)
+            pieces = [(arr, sx0 + ox, sy0 + oy)]
+            self._add_zeroth(i, stamp, sx0, sy0, pieces)
+            return pieces
         if self.geo.official:
             K, kx0, ky0 = dispersion_kernel(
                 self.counts[i], self.xshift[i] + self.ofx[i], 0.0,
@@ -329,6 +366,42 @@ class ForwardModel:
         arr = fftconvolve(stamp, K, mode="full")
         arr[np.abs(arr) < 1e-12] = 0.0
         pieces = [(arr.astype(np.float32), sx0 + kx0, sy0 + ky0)]
+        self._add_zeroth(i, stamp, sx0, sy0, pieces)
+        return pieces
+
+    def _dispersed_psf(self, i, stamp):
+        """First-order image of source i with the STPSF grism PSF: the stamp
+        convolved with the matching kernel of each basis wavelength,
+        dispersed over the rows weighted to that wavelength (linear
+        interpolation between basis wavelengths). Returns (array, x0, y0)
+        offsets relative to the stamp origin."""
+        from . import psfgrid
+        pk = self.pk
+        W = psfgrid.hat_weights(self.lam[i], pk["waves_A"])
+        M = pk["K"][self.kpos[i]]
+        h = M.shape[-1] // 2
+        arr = None
+        for b in range(len(pk["waves_A"])):
+            if not np.any(W[b] > 0):
+                continue
+            cb = self.counts[i] * W[b]
+            if self.geo.official:
+                K, kx0, ky0 = dispersion_kernel(
+                    cb, self.xshift[i] + self.ofx[i], 0.0,
+                    self.lo[i] + self.ofy[i], lam=None, sigma0=0.0,
+                    xgrid=self.xgrid[i])
+            else:
+                K, kx0, ky0 = dispersion_kernel(
+                    cb, self.dx[i] + self.xshift[i] + self.ofx[i],
+                    self.tilt[i], self.lo[i] + self.ofy[i], lam=None,
+                    sigma0=0.0)
+            sb = fftconvolve(stamp, M[b], mode="full")
+            a = fftconvolve(sb, K, mode="full")
+            arr = a if arr is None else arr + a
+        arr[np.abs(arr) < 1e-12] = 0.0
+        return arr.astype(np.float32), kx0 - h, ky0 - h
+
+    def _add_zeroth(self, i, stamp, sx0, sy0, pieces):
         if self.zeroth is not None:
             f0 = self.zeroth["frac"] * self.counts[i].sum()
             zx = self.z_dx[i] + self.xshift[i] + self.ofx[i]
@@ -341,7 +414,125 @@ class ForwardModel:
             z[1:, :-1] += stamp * (1 - fx) * fy
             z[1:, 1:] += stamp * fx * fy
             pieces.append(((f0 * z).astype(np.float32), sx0 + ix, sy0 + iy))
-        return pieces
+
+    def shape_factor(self, i, coef=None):
+        """1 + sum_k coef[k-1] x^k on source i's kernel rows."""
+        c = self.shape_coef[i] if coef is None else coef
+        x = self.xlam[i]
+        f = np.ones_like(x)
+        for k, ck in enumerate(c, start=1):
+            f = f + ck * x ** k
+        return f
+
+    def set_shape(self, i, coef, order=None):
+        """Apply a shape correction to source i's model spectrum (the cached
+        image, if any, must be rebuilt by the caller)."""
+        c = np.zeros(SHAPE_ORDER, np.float32)
+        c[:len(coef)] = coef
+        self.shape_coef[i] = c
+        self.shape_order[i] = (int(np.max(np.nonzero(c)[0]) + 1)
+                               if np.any(c) else 0) if order is None else order
+        self.counts[i] = self.counts0[i] * self.shape_factor(i)
+
+    def _basis(self, i, order):
+        """Unit-scale images of source i for counts0 * x^k, k = 0..order:
+        list over k of pieces [(array, x0, y0), ...] (first order, then the
+        zeroth order if modelled)."""
+        keep = self.counts[i].copy()
+        out = []
+        try:
+            for k in range(order + 1):
+                self.counts[i] = self.counts0[i] * self.xlam[i] ** k
+                out.append(self.source_image(i))
+        finally:
+            self.counts[i] = keep
+        return out
+
+    def refine_shapes(self, data, bkg, ivar, idx, order=None,
+                      snr_min=None, fmin=0.3, fmax=3.0):
+        """Fit each source's amplitude and a smooth correction to its model
+        spectrum, a polynomial in wavelength of up to `order` (grizli's
+        refine step with poly_order=3; issue #18), by weighted least squares
+        against the data minus background and all other sources. The order
+        drops (3 -> 1 -> 0) for sources whose amplitude S/N is below
+        snr_min[order], or whose correction leaves [fmin, fmax] over the
+        bandpass. Sources `idx` must be cached. Returns the order used per
+        source in idx."""
+        order = SHAPE_ORDER if order is None else order
+        snr_min = SHAPE_SNR_MIN if snr_min is None else snr_min
+        img = self.image
+        ny, nx = self.shape
+        used = np.zeros(len(idx), int)
+        for n_, i in enumerate(idx):
+            if not self.cache.get(i):
+                continue
+            B = self._basis(i, order)
+            if not B or not B[0]:
+                continue
+            # pixel sets: each piece's footprint on the detector
+            regs = []
+            for (arr, x0, y0) in B[0]:
+                h, w = arr.shape
+                xa, ya = max(x0, 0), max(y0, 0)
+                xb, yb = min(x0 + w, nx), min(y0 + h, ny)
+                regs.append(None if xa >= xb or ya >= yb else
+                            ((slice(ya, yb), slice(xa, xb)),
+                             (slice(ya - y0, yb - y0), slice(xa - x0, xb - x0))))
+            # current contribution of source i
+            cur = [self.scale[i] * a for (a, _, _) in self.cache[i]]
+            cols, rhs_parts, w_parts, others = [], [], [], []
+            for p_, reg in enumerate(regs):
+                if reg is None or p_ >= len(cur):
+                    continue
+                sl, ls = reg
+                o = img[sl] - cur[p_][ls]
+                others.append((p_, sl, ls, o))
+                m0 = B[0][p_][0][ls]
+                wv = ivar[sl] * (m0 > 1e-3 * max(float(m0.max()), 1e-30))
+                w_parts.append(wv.ravel())
+                rhs_parts.append((data[sl] - bkg[sl] - o).ravel())
+                cols.append(np.stack([B[k][p_][0][ls].ravel()
+                                      for k in range(order + 1)], 1))
+            if not cols:
+                continue
+            A = np.concatenate(cols, 0).astype(np.float64)
+            r = np.concatenate(rhs_parts).astype(np.float64)
+            w = np.concatenate(w_parts).astype(np.float64)
+            sel = w > 0
+            A, r, w = A[sel], r[sel], w[sel]
+            if len(r) < 50:
+                continue
+            for o_ in [o_ for o_ in (order, 1, 0) if o_ <= order]:
+                Ao = A[:, :o_ + 1]
+                N = Ao.T @ (Ao * w[:, None])
+                try:
+                    cov = np.linalg.inv(N)
+                except np.linalg.LinAlgError:
+                    continue
+                a = cov @ (Ao.T @ (w * r))
+                if not a[0] > 0:
+                    continue
+                snr = a[0] / np.sqrt(cov[0, 0])
+                if o_ > 0 and snr < snr_min.get(o_, np.inf):
+                    continue
+                c = a[1:] / a[0]
+                f = self.shape_factor(i, np.pad(c, (0, SHAPE_ORDER - len(c))))
+                inband = self.R[i] > 0.05 * self.R[i].max()
+                if o_ > 0 and (f[inband].min() < fmin
+                               or f[inband].max() > fmax):
+                    continue
+                break
+            else:
+                continue
+            a0 = float(np.clip(a[0], 0.05, 20.0))
+            self.set_shape(i, c, order=o_)
+            new = self.source_image(i)
+            for p_, sl, ls, o in others:
+                img[sl] = o + a0 * new[p_][0][ls]
+            self.cache[i] = new
+            self.scale[i] = a0
+            used[n_] = o_
+        return used
 
     def build(self, keep=None, progress=False):
         """Sum all sources. `keep`: indices whose images are cached for
@@ -489,6 +680,7 @@ def column_background(resid, mask, block=128, xsmooth=3):
 
 # ---------------------------------------------------------------- driver
 def run(p, name, outdir="outputs", nrefine=400, ratio=None, niter=2,
+        shape_order=None, psf="auto",
         use_zeroth=True, verbose=True):
     """Build the forward model for one grism exposure, fit the background
     and refine bright-source amplitudes. Writes model / background /
@@ -499,6 +691,8 @@ def run(p, name, outdir="outputs", nrefine=400, ratio=None, niter=2,
     from . import detect as det
     from . import io as rio
 
+    if shape_order is None:
+        shape_order = SHAPE_ORDER
     t = Table.read(os.path.join(outdir, f"sources_{name}.fits"))
     ref, ref_sub, segm = load_reference(outdir, t)
     from .geometry import load as load_geometry
@@ -515,8 +709,26 @@ def run(p, name, outdir="outputs", nrefine=400, ratio=None, niter=2,
     zfile = os.path.join(outdir, f"zeroth_{name}.json")
     zeroth = load_json(zfile) if (use_zeroth and os.path.exists(
         zfile)) else None
+    from . import psfgrid
+    if psf in ("auto", "stpsf"):
+        psf_grid = psfgrid.find_grid(p["detector"])
+        if psf_grid is None and psf == "stpsf":
+            raise FileNotFoundError(
+                f"no STPSF grid for {p['detector']} in "
+                f"{', '.join(psfgrid.search_dirs())}; run "
+                "scripts/build_psf_grid.py")
+    elif psf == "gaussian":
+        psf_grid = None
+    else:
+        psf_grid = psf
+    if verbose:
+        print("  grism PSF: " + (f"STPSF grid {psf_grid}" if psf_grid else
+                                 "Gaussian approximation (no STPSF grid "
+                                 "found; scripts/build_psf_grid.py)"))
+    psf_ref = os.environ.get("ROMANGRISM_PSF_REF", "measured")
     fm = ForwardModel(t, segm, ref_sub, models, jy, lam_blue, thr,
-                      ratio=ratio, zeroth=zeroth, geo=geo)
+                      ratio=ratio, zeroth=zeroth, geo=geo,
+                      psf_grid=psf_grid, psf_ref=psf_ref)
     ratio = fm.ratio
     tot = fm.counts.sum(1)
     bright = np.argsort(-tot)[:nrefine]
@@ -539,6 +751,14 @@ def run(p, name, outdir="outputs", nrefine=400, ratio=None, niter=2,
             fm.refine_scales(data, bkg, ivar, refine)
             sh = fm.recentre(data, bkg, refine)
             fm.refine_scales(data, bkg, ivar, refine)
+            if shape_order > 0:
+                used = fm.refine_shapes(data, bkg, ivar, refine,
+                                        order=shape_order)
+                if verbose:
+                    print(f"  iter {it}: spectral-shape correction: order "
+                          f"3 for {np.sum(used == 3)}, 1 for "
+                          f"{np.sum(used == 1)}, amplitude only for "
+                          f"{np.sum(used == 0)} of {len(refine)} sources")
             if verbose:
                 print(f"  iter {it}: recentred {np.sum(sh != 0)} sources, "
                       f"median |shift| {np.median(np.abs(sh[sh != 0])):.2f}"
@@ -555,6 +775,13 @@ def run(p, name, outdir="outputs", nrefine=400, ratio=None, niter=2,
     hdr["CALVER"] = CALIB_VERSION
     hdr["GRISM"] = os.path.basename(p["grism"]["path"])
     hdr["RATIO"] = (ratio, "throughput ratio applied to the response")
+    hdr["PSFMODEL"] = ("stpsf" if psf_grid else "gaussian",
+                       "grism PSF in the forward model")
+    if psf_grid:
+        hdr["PSFGRID"] = (os.path.basename(psf_grid), "STPSF grid file")
+        hdr["PSFVERS"] = (fm.pk["meta"].get("stpsf_version", ""),
+                          "STPSF version")
+        hdr["PSFREF"] = (psf_ref, "reference-band PSF of the kernels")
     hdr["WLMODEL"] = ("official" if geo.official else "legacy",
                       "wavelength map / trace geometry")
     if geo.official:
@@ -563,6 +790,7 @@ def run(p, name, outdir="outputs", nrefine=400, ratio=None, niter=2,
         hdr["OMCOMMIT"] = optmodel.COMMIT
         hdr["ABSFLUX"] = optmodel.ABSFLUX
     hdr["NREFINE"] = len(refine)
+    hdr["SHAPEORD"] = (shape_order, "max order of the bright-source shape fit")
     hdr["ZEROTH"] = (zeroth is not None, "zeroth orders modelled")
     hdul = fits.HDUList([
         fits.PrimaryHDU(header=hdr),
@@ -573,6 +801,8 @@ def run(p, name, outdir="outputs", nrefine=400, ratio=None, niter=2,
     ])
     hdul.writeto(os.path.join(outdir, f"fmodel_{name}.fits"), overwrite=True)
     t["fm_scale"] = fm.scale
+    t["fm_shape"] = fm.shape_coef
+    t["fm_shape_order"] = fm.shape_order
     t["fm_refined"] = np.isin(np.arange(len(t)), refine)
     t["fm_counts_total"] = tot * fm.scale
     t["fm_xshift"] = fm.xshift
