@@ -26,7 +26,8 @@ def star_spectra(t, g, bad, models, grid, tmpl, offsets=None,
     model's per-source geometry)."""
     sat = tr.saturated_any(t)
     pt = np.where(tr.point_like(t, include_saturated=False)
-                  & ~sat & (t["flux_" + tr.ref_band(t)] > min_flux))[0]
+                  & ~sat & (t["flux_" + tr.ref_band(t)] > min_flux)
+                  & tr.is_science(t))[0]
     c = tr.isolation(t, pt)
     pt, c = pt[c < max_contam], c[c < max_contam]
     obs = np.vstack([np.asarray(t["flux_" + b])[pt] for b in bands]).T

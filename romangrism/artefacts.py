@@ -253,3 +253,51 @@ def zeroth_suspects(R, err, bad, feat, dy0=-1384.0, nsig=8.0, M=None):
                      if o else "zeroth-order shape; no source predicted"
                      for o in Z["out_of_field"]]
     return Z
+
+
+def parent_covered(p, x, y, outdir, zeroth=None, dy0=-1384.0):
+    """For zeroth-order-like features at grism pixels (x, y): whether the
+    position of the source that would put its zeroth order there is
+    covered by direct imaging (issue #15). Such a source is in the
+    catalogue (in the padded reference frame) and its zeroth order is
+    modelled, so a residual there is not from an uncatalogued source
+    outside the field. Returns all False when the coverage map is not
+    available."""
+    import asdf
+    from . import frames as fr
+    from .trace import eval_poly
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    try:
+        own, ctx, _ = fr.load_coverage(outdir, p["group"], p["ref"])
+        ref = fr.load_direct(outdir, p["group"], p["ref"])
+    except (OSError, KeyError):
+        return np.zeros(len(x), bool)
+    # the parent's grism position: invert x_z = x_s + dx(x_s, y_s) by a
+    # fixed-point iteration from the constant offset
+    if zeroth is not None:
+        xs, ys = x.copy(), y - dy0
+        for _ in range(3):
+            xs = x - eval_poly(zeroth["dx"], xs, ys)
+            ys = y - eval_poly(zeroth["dy"], xs, ys)
+    else:
+        xs, ys = x, y - dy0
+    with asdf.open(p["grism"]["path"], lazy_load=True) as af:
+        gw = af.tree["roman"]["meta"]["wcs"]
+        xr, yr = fr.map_positions(xs, ys, gw, ref.wcs)
+    return fr.coverage_label(own, ctx, xr, yr) != "none"
+
+
+def mark_covered_parents(Zs, p, outdir, zeroth=None, dy0=-1384.0):
+    """Clear `out_of_field` for suspects whose parent position is covered
+    by direct imaging (see parent_covered); notes say why."""
+    if not len(Zs) or "out_of_field" not in Zs.colnames:
+        return Zs
+    cov = parent_covered(p, Zs["x"], Zs["y"], outdir, zeroth, dy0)
+    hit = np.asarray(Zs["out_of_field"], bool) & cov
+    if hit.any():
+        Zs["out_of_field"] = np.asarray(Zs["out_of_field"], bool) & ~cov
+        Zs["note"] = [("zeroth-order shape; parent position covered by "
+                       "direct imaging" if h else n)
+                      for h, n in zip(hit, Zs["note"])]
+    return Zs
+

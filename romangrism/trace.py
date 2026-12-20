@@ -119,6 +119,17 @@ def saturated_in_stamp_band(t):
     return np.asarray(t["nsat"]) > 0
 
 
+def is_science(t):
+    """Science targets (issue #15): sources covered by the group's own
+    direct imaging. Sources found only in context imaging (the padding
+    around the detector, or gaps the context exposures fill) are modelled
+    as contaminants but never used for calibration, extracted or searched
+    for lines."""
+    if "coverage" not in t.colnames:
+        return np.ones(len(t), bool)
+    return np.char.strip(np.asarray(t["coverage"]).astype(str)) == "own"
+
+
 def select_stars(t, conc=None, min_flux=20.0, allow_sat=True,
                  margin=40, ny=4088, nx=4088, exclude=None):
     """Point sources whose whole nominal trace lands on the detector.
@@ -137,7 +148,7 @@ def select_stars(t, conc=None, min_flux=20.0, allow_sat=True,
                   & (t["ellipticity"] < 0.3))
     else:
         point &= ~sat
-    ok = point & ((f > min_flux) | sat) & (f > 0)
+    ok = point & ((f > min_flux) | sat) & (f > 0) & is_science(t)
     cb = colour_bands(t)
     if cb is not None:
         for b in cb:

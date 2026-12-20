@@ -309,6 +309,11 @@ def run_detect(args):
     from romangrism import frames as fr
     os.makedirs(args.outdir, exist_ok=True)
     groups = list(groups_of(plan(args.datadir, args.ref)).items())
+    pad = fr.parse_pad(getattr(args, "pad", "none"))
+    all_groups = (fr.make_groups(args.datadir, args.ref, direct_only=True)
+                  if pad else [])
+    extra = (fr.make_groups(args.context, args.ref, direct_only=True)
+             if pad and getattr(args, "context", None) else [])
     for gname, ps in Progress("detect", len(groups)).iter(groups):
         g = ps[0]["groupobj"]
         t0 = time.time()
@@ -325,7 +330,8 @@ def run_detect(args):
             print(f"{gname}: reference frame "
                   f"{os.path.basename(g['ref_meta']['path'])}; detection "
                   f"filter {g['ref_filter']}; filters {sorted(g['direct'])}")
-            fr.build_direct(g, args.outdir)
+            ctx = (fr.context_metas(g, all_groups, extra) if pad else {})
+            fr.build_direct(g, args.outdir, pad=pad, context=ctx)
             ref = fr.load_direct(args.outdir, gname, g["ref_filter"])
             imgs = {el: (ref if el == g["ref_filter"] else
                          fr.load_direct(args.outdir, gname, el))
@@ -364,6 +370,19 @@ def run_detect(args):
                 bkg, orms = det.background(img, mask=mask)
                 others[el] = (img, np.nan_to_num(img.data - bkg), orms)
             cat = det.catalog(ref, segm, sub, rms, conv, others=others)
+            # issue #15: where each source's position is covered - by the
+            # group's own imaging (science target) or only by context
+            # imaging in the padding (modelled as a contaminant only)
+            own, ctxm, (px0, py0, _) = fr.load_coverage(
+                args.outdir, gname, g["ref_filter"])
+            cat["coverage"] = fr.coverage_label(own, ctxm, cat["x"],
+                                                cat["y"])
+            cat.meta["PADX0"], cat.meta["PADY0"] = px0, py0
+            nctx_src = int((cat["coverage"] == "context").sum())
+            if nctx_src:
+                say(f"detect: {gname}: {nctx_src} source(s) in the "
+                    "padding (context imaging only), modelled as "
+                    "contaminants")
             cat.meta["DETBANDS"] = ",".join(det_bands)
             cat.meta["DBCONTR"] = args.deblend_contrast
             print(f"{gname}: detection image from {', '.join(det_bands)}: "
@@ -1522,6 +1541,23 @@ def main():
                          "median) or 'classic' (issue #9: 71 px, 10 px "
                          "hole, S/N > 3); for comparisons, in a separate "
                          "output directory")
+    ap.add_argument("--pad", default="auto",
+                    help="detect (issue #15): pad the reference frame so "
+                         "that sources off the detector whose spectra or "
+                         "zeroth orders land on it are catalogued (as "
+                         "contaminants) wherever direct imaging covers "
+                         "them: 'auto' (default; up to 1444 px above, 479 "
+                         "below, 45 left and 138 right of the detector, "
+                         "trimmed to the imaging there is), 'none', or "
+                         "'T,B,L,R' pixels (append '!' to keep the full "
+                         "pad even where nothing covers it)")
+    ap.add_argument("--context", default=None,
+                    help="detect: folder of further direct exposures "
+                         "(e.g. neighbouring detectors or pointings) used "
+                         "only to fill the padding and any gaps of the "
+                         "group's own imaging; direct exposures of other "
+                         "detectors at the same roll in --input are used "
+                         "the same way")
     ap.add_argument("--detect-bands", choices=["all", "ref"], default="all",
                     help="detect: on a noise-weighted combination of all "
                          "direct-image filters (default), or on the "

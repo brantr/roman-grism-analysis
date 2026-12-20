@@ -305,6 +305,8 @@ def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0,
     Mfm = (fits.getdata(os.path.join(outdir, f"fmodel_{name}.fits"),
                         "MODEL") if suffix != "_mf" else None)
     Zs = af.zeroth_suspects(R, g.err, bad, feat, dy0, M=Mfm)
+    Zs = af.mark_covered_parents(
+        Zs, p, outdir, load_json(zf) if os.path.exists(zf) else None, dy0)
     if len(Zs):
         Zs = Zs[np.asarray(Zs["out_of_field"], bool)]
     zxy = (np.c_[Zs["x"], Zs["y"]] if len(Zs) else np.zeros((0, 2)))
