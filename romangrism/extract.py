@@ -161,31 +161,118 @@ def optimal_1d(c, min_profile_frac=0.5):
 SUFFIX = {"model": "", "median": "_mf"}
 
 
+def resolve_bkg(outdir, bkg="auto"):
+    """'auto': 'median' when median-filter spectra (spec1d_*_mf.fits) exist
+    in outdir (the pipeline's default since issue #20), else 'model'."""
+    if bkg != "auto":
+        return bkg
+    import glob
+    return ("median" if glob.glob(os.path.join(outdir, "spec1d_*_mf.fits"))
+            else "model")
+
+
+def median_params(kw=None):
+    """The running-median parameters in use: the medfilt defaults updated
+    with `kw` (or, if kw is None, with the environment variable
+    ROMANGRISM_MEDIAN=classic, set by grism_extract.py --median-params)."""
+    from . import medfilt as mf
+    par = dict(size=mf.SIZE, hole=mf.HOLE, sn=mf.SN, smooth=mf.SMOOTH,
+               fill=mf.FILL, hole2=mf.HOLE2, alg=mf.ALG)
+    if kw is None and os.environ.get("ROMANGRISM_MEDIAN") == "classic":
+        kw = mf.CLASSIC
+    par.update(kw or {})
+    return par
+
+
+_MF_KEYS = dict(alg="MFALG", size="MFSIZE", hole="MFHOLE", sn="MFSN",
+                smooth="MFSMOOTH",
+                fill="MFFILL", hole2="MFHOLE2")
+
+
 def median_background(p, name, outdir="outputs", g=None, verbose=True,
                       **kw):
-    """Running-median continuum image of a grism exposure (issue #9),
-    cached as mfcont_<name>.fits. Returns float32 image."""
+    """Running-median continuum image of a grism exposure (issues #9, #20),
+    cached as mfcont_<name>.fits (recomputed when the cached image was made
+    with other parameters). Returns float32 image."""
     from astropy.io import fits
 
     from . import medfilt as mf
+    par = median_params(kw or None)
     path = os.path.join(outdir, f"mfcont_{name}.fits")
-    if os.path.exists(path) and not kw:
-        return fits.getdata(path).astype(np.float32)
+    if os.path.exists(path):
+        h = fits.getheader(path)
+        if all(k in h and float(h[k]) == float(par[n])
+               for n, k in _MF_KEYS.items()):
+            return fits.getdata(path).astype(np.float32)
     if g is None:
         g = rio.load(p["grism"]["path"])
     if verbose:
-        print(f"  {name}: two-pass running median ({mf.SIZE} px, hole "
-              f"{mf.HOLE} px, mask S/N > {mf.SN})...")
+        print(f"  {name}: two-pass running median ({par['size']} px, hole "
+              f"{par['hole']} px; pass 2: S/N > {par['sn']} after "
+              f"{par['smooth']} px smoothing, fill {par['fill']} px, hole "
+              f"{par['hole2']} px)...")
     cont, line = mf.median_continuum(g.data, g.err,
-                                     g.bad | ~np.isfinite(g.data), **kw)
+                                     g.bad | ~np.isfinite(g.data), **par)
     h = fits.Header()
-    h["MFSIZE"] = (kw.get("size", mf.SIZE), "running-median length [px]")
-    h["MFHOLE"] = (kw.get("hole", mf.HOLE), "central hole [px]")
-    h["MFSN"] = (kw.get("sn", mf.SN), "2nd-pass mask threshold (S/N)")
+    h["MFSIZE"] = (par["size"], "running-median length [px]")
+    h["MFHOLE"] = (par["hole"], "pass-1 central hole [px]")
+    h["MFSN"] = (par["sn"], "pass-2 mask threshold (S/N)")
+    h["MFSMOOTH"] = (par["smooth"], "Gaussian sigma before the S/N cut [px]")
+    h["MFFILL"] = (par["fill"], "masked pixels filled: median length [px]")
+    h["MFHOLE2"] = (par["hole2"], "pass-2 central hole [px]")
+    h["MFALG"] = (par["alg"], "pass-2 mask: 2 smoothed pixel S/N, 1 old")
     h["NMASK"] = (int(line.sum()), "pixels masked in the 2nd pass")
     fits.PrimaryHDU(cont.astype(np.float32), header=h).writeto(
         path, overwrite=True)
     return cont
+
+
+def median_model_residual(p, name, fm, g, outdir="outputs", verbose=True):
+    """What the running median leaves of the forward model: model -
+    running_median(model), with the same parameters (and the data's error
+    array for the pass-2 mask). The model holds only continua (no lines),
+    so this is the median filter's own artefact: chiefly the ends of bright
+    traces, which a +-40-row median cannot follow. Cached as
+    mfmodel_<name>.fits. Returns float32 image."""
+    from astropy.io import fits
+
+    from . import medfilt as mf
+    par = median_params()
+    path = os.path.join(outdir, f"mfmodel_{name}.fits")
+    if os.path.exists(path):
+        h = fits.getheader(path)
+        if all(k in h and float(h[k]) == float(par[n])
+               for n, k in _MF_KEYS.items()):
+            return fits.getdata(path).astype(np.float32)
+    if verbose:
+        print(f"  {name}: running median of the forward model...")
+    M = np.asarray(fm.image, np.float32)
+    bad = g.bad | ~np.isfinite(g.data)
+    cont, _ = mf.median_continuum(M, g.err, bad, **par)
+    R = np.where(bad, 0.0, M - np.nan_to_num(cont)).astype(np.float32)
+    h = fits.Header()
+    for n, k in _MF_KEYS.items():
+        h[k] = par[n]
+    fits.PrimaryHDU(R, header=h).writeto(path, overwrite=True)
+    return R
+
+
+def _sample_1d(c, img):
+    """Optimal-weighted (as optimal_1d) value per row of image `img` in
+    the cutout `c`."""
+    ny, nx = img.shape
+    rr = np.repeat(c["rows"][:, None], c["cols"].shape[1], axis=1)
+    cc = c["cols"]
+    inside = (rr >= 0) & (rr < ny) & (cc >= 0) & (cc < nx)
+    v = np.where(inside, img[np.clip(rr, 0, ny - 1), np.clip(cc, 0, nx - 1)],
+                 0.0)
+    own = np.clip(c["own"], 0, None)
+    tot = own.sum(1)
+    P = np.where(tot[:, None] > 0, own / np.maximum(tot[:, None], 1e-30), 0)
+    wv = np.where(c["good"], 1.0 / c["var"], 0.0)
+    den = np.sum(P * P * wv, 1)
+    return np.where(den > 0, np.sum(P * v * wv, 1) / np.maximum(den, 1e-30),
+                    np.nan)
 
 
 def run(p, name, outdir="outputs", idx=None, verbose=True, bkg_mode="model"):
@@ -195,8 +282,11 @@ def run(p, name, outdir="outputs", idx=None, verbose=True, bkg_mode="model"):
     the neighbours' modelled spectra subtracted. "median" (issue #9): a
     two-pass running median along the dispersion is subtracted instead
     (removing every continuum, so the spectra are emission-line-only), no
-    contamination model is used, and the output is spec1d_<name>_mf.fits.
-    The optimal-extraction profile is the source's model in both modes."""
+    contamination model is used, and the output is spec1d_<name>_mf.fits,
+    with a column MFRESID: what the running median leaves of the forward
+    model (its artefacts, e.g. at bright trace ends), extracted the same
+    way. The optimal-extraction profile is the source's model in both
+    modes."""
     from astropy.io import fits
     fm, g, bkg, cal = load_model(p, name, outdir)
     data = np.nan_to_num(g.data).astype(np.float32)
@@ -207,6 +297,7 @@ def run(p, name, outdir="outputs", idx=None, verbose=True, bkg_mode="model"):
     if median:
         bkg = np.nan_to_num(median_background(p, name, outdir, g=g,
                                               verbose=verbose))
+        mfres = median_model_residual(p, name, fm, g, outdir, verbose)
     t = fm.t
     n = len(t)
     idx = np.arange(n) if idx is None else np.asarray(idx)
@@ -215,7 +306,8 @@ def run(p, name, outdir="outputs", idx=None, verbose=True, bkg_mode="model"):
     resp_r = np.interp(RP_GRID, fm.rp, fm.R)              # DN/s per flam
     out = {k: np.full((len(idx), nr), np.nan, np.float32) for k in
            ("COUNTS", "COUNTS_ERR", "MODEL", "CONTAM", "COVERAGE", "WAVE",
-            "FLAM", "FLAM_ERR", "FLAM_MODEL", "SIDEBAND", "SIDEBAND_ERR")}
+            "FLAM", "FLAM_ERR", "FLAM_MODEL", "SIDEBAND", "SIDEBAND_ERR")
+           + (("MFRESID",) if median else ())}
     halfw = np.zeros(len(idx), int)
     for k, i in enumerate(idx):
         c = cutout(fm, i, data, bkg, err, bad, subtract_contam=not median)
@@ -228,6 +320,8 @@ def run(p, name, outdir="outputs", idx=None, verbose=True, bkg_mode="model"):
         R = np.where(R > 0.02 * fm.R.max(), R, np.nan)
         out["COUNTS"][k], out["COUNTS_ERR"][k] = f, fe
         out["MODEL"][k], out["CONTAM"][k] = mod, con
+        if median:
+            out["MFRESID"][k] = _sample_1d(c, mfres)
         out["COVERAGE"][k], out["WAVE"][k] = cov, lam
         out["FLAM"][k] = f / R
         out["FLAM_ERR"][k] = fe / R
@@ -271,6 +365,7 @@ def run(p, name, outdir="outputs", idx=None, verbose=True, bkg_mode="model"):
     for key, arr in out.items():
         unit = {"COUNTS": "DN/s/row", "COUNTS_ERR": "DN/s/row",
                 "MODEL": "DN/s/row", "CONTAM": "DN/s/row",
+                "MFRESID": "DN/s/row",
                 "SIDEBAND": "DN/s/row", "SIDEBAND_ERR": "DN/s/row",
                 "WAVE": "Angstrom", "FLAM": "erg/s/cm2/A",
                 "FLAM_ERR": "erg/s/cm2/A", "FLAM_MODEL": "erg/s/cm2/A"}.get(

@@ -27,14 +27,20 @@ def main():
     ap.add_argument("--group", default=None)
     ap.add_argument("--out", default=None)
     ap.add_argument("--dpi", type=int, default=110)
+    ap.add_argument("--bkg", choices=["auto", "model", "median"],
+                    default="auto",
+                    help="median-filter (_mf) or forward-model products; "
+                         "'auto' (default): median-filter ones when they "
+                         "exist")
     a = ap.parse_args()
     from romangrism import reportfigs as rf
     if a.group is None:
         a.group = rf.find_group(a.outdir, "photoz_specz_")
         if a.group is None:
             sys.exit("no photoz_specz_*.fits; run grism_extract.py photoz")
-    fig = rf.photoz_specz_figure(a.outdir, a.group)
-    out = a.out or os.path.join(a.outdir, f"photoz_specz_{a.group}.png")
+    sfx = rf.suffix_for(a.outdir, a.group, "photoz_specz_", a.bkg)
+    fig = rf.photoz_specz_figure(a.outdir, a.group, suffix=sfx)
+    out = a.out or os.path.join(a.outdir, f"photoz_specz_{a.group}{sfx}.png")
     fig.savefig(out, dpi=a.dpi)
     print("wrote", out)
 
