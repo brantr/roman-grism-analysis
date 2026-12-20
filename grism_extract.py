@@ -491,14 +491,14 @@ def _w_calibrate(p, name, outdir):
         print(f"  note: {n_}")
 
 
-def _w_model(p, name, outdir, refit_zeroth=False):
+def _w_model(p, name, outdir, refit_zeroth=False, psf="auto"):
     from romangrism import forward as fw
     from romangrism import trace as tr
     zfile = os.path.join(outdir, f"zeroth_{name}.json")
     if refit_zeroth or not os.path.exists(zfile):
         print(f"{name}: first pass (first order only)")
         fm, data, bkg, resid, mask, refine = fw.run(
-            p, name, outdir=outdir, use_zeroth=False)
+            p, name, outdir=outdir, use_zeroth=False, psf=psf)
         z, ztab = tr.fit_zeroth_order(resid, fm.t,
                                       fm.counts.sum(1) * fm.scale)
         z["calib_version"] = CALIB_VERSION
@@ -510,7 +510,7 @@ def _w_model(p, name, outdir, refit_zeroth=False):
               f"dx0={z['dx']['coef'][0]:.1f} dy0={z['dy']['coef'][0]:.1f}"
               f" (rms {z['dx']['rms']:.2f}, {z['dy']['rms']:.2f} px)")
     print(f"{name}: full model")
-    fw.run(p, name, outdir=outdir, use_zeroth=True)
+    fw.run(p, name, outdir=outdir, use_zeroth=True, psf=psf)
 
 
 def _w_extract(p, name, outdir, bkg="model"):
@@ -709,7 +709,8 @@ def run_calibrate(args):
 
 
 def run_model(args):
-    for_each_exposure(args, "model", refit_zeroth=args.refit_zeroth)
+    for_each_exposure(args, "model", refit_zeroth=args.refit_zeroth,
+                      psf=args.psf)
 
 
 def run_features(args):
@@ -1411,6 +1412,13 @@ def main():
                          "default: half "
                          "the CPUs (at most 8), limited by memory (about "
                          "3 GB per process in model/extract)")
+    ap.add_argument("--psf", choices=["auto", "stpsf", "gaussian"],
+                    default="auto",
+                    help="model: grism PSF. 'stpsf' uses the STPSF grid "
+                         "(data/psf/stpsf_grid_<detector>.npz, from "
+                         "scripts/build_psf_grid.py), 'gaussian' the "
+                         "earlier approximation; 'auto' (default): STPSF "
+                         "when its grid is there")
     ap.add_argument("--bkg", choices=["model", "median"], default="model",
                     help="extract/lines: 'model' (default) subtracts the "
                          "forward-model background and neighbours; "
