@@ -363,7 +363,28 @@ The amplitude of each source is then refit to the grism data with a few
 Gauss–Seidel passes, together with:
 
 - a slowly varying column background;
-- small cross-dispersion re-centring for each source.
+- small cross-dispersion re-centring for each source;
+- for the bright sources (the 400 brightest and every saturated one), a
+  smooth correction to the shape of the model spectrum (issue #18), as in
+  grizli's refine step: the spectrum is multiplied by 1 + c₁x + c₂x² +
+  c₃x³, with x the wavelength scaled to ±1 over 0.98–1.93 µm, and the
+  amplitude and coefficients are fitted by weighted least squares against
+  the data minus the background and every other source. The order drops to
+  1 for sources whose amplitude S/N is below 100, and to 0 (amplitude
+  only) below 30 or when the correction would leave 0.3–3 over the
+  bandpass. On the test exposures about 105 sources take order 3 and 165
+  order 1. The coefficients are kept in `sources_<grism>.fits`
+  (`fm_shape`, `fm_shape_order`), so extraction and the GUI rebuild the
+  same model.
+
+  It absorbs what is left of the SED and flux-calibration shape error: on
+  the ~48 bright traces per exposure (above 5 DN/s per row), the smooth part
+  of the 1D residual summed across the trace drops from 5.0–5.5 % of the
+  model (median; 80th percentile ~17 %) to 3.8–4.2 % (~10 %), and improves
+  for 85–89 % of them. Pixel by pixel the residuals of bright traces
+  change little (15–18 % of the model), since they are dominated by the
+  morphology and PSF of the direct-image stamp (issue #17). The line search
+  is little affected, as it removes a local continuum anyway: with the correction, 215 of 400 injected lines are confirmed (217 without) and one more real line passes its tests on a heavily contaminated trace.
 
 ![Forward model, full frame](docs/images/05_forward_model.png)
 

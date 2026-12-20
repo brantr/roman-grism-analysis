@@ -55,6 +55,10 @@ def load_model(p, name, outdir="outputs", features=True):
                          zeroth=zeroth, geo=geo)
     fm.scale = np.asarray(t["fm_scale"], float)
     fm.xshift = np.asarray(t["fm_xshift"], float)
+    if "fm_shape" in t.colnames:          # bright-source shape fits (#18)
+        sh = np.asarray(t["fm_shape"], float)
+        for i in np.where(np.any(sh != 0, axis=1))[0]:
+            fm.set_shape(i, sh[i])
     fm.build()
     g = rio.load(p["grism"]["path"])
     if features:
