@@ -52,7 +52,12 @@ def background(img, box=64, filt=5, mask=None):
         np.float32)
 
 
-def detect(img, nsigma=2.5, npixels=7, fwhm=2.0, deblend=True):
+DEBLEND_CONTRAST = 0.005   # photutils default; a lower contrast splits more
+DEBLEND_LEVELS = 32        # extended galaxies (PR #22 review)
+
+
+def detect(img, nsigma=2.5, npixels=7, fwhm=2.0, deblend=True,
+           contrast=DEBLEND_CONTRAST):
     """Detect and deblend sources. Returns (segm, data_sub, rms, conv)."""
     bkg, rms = background(img)
     # second pass with detected sources masked gives a cleaner background
@@ -69,10 +74,79 @@ def detect(img, nsigma=2.5, npixels=7, fwhm=2.0, deblend=True):
     segm = detect_sources(conv, nsigma * rms, mask=img.bad,
                           **{_NPIX: npixels})
     if deblend:
-        segm = deblend_sources(conv, segm, contrast=0.005,
-                               **{_NPIX: npixels, _NLEV: 32},
+        segm = deblend_sources(conv, segm, contrast=contrast,
+                               **{_NPIX: npixels, _NLEV: DEBLEND_LEVELS},
                                **_DEBLEND_EXTRA)
     return segm, sub, rms, conv
+
+
+def detect_multi(images, jy, nsigma=2.5, npixels=7, fwhm=2.0, deblend=True,
+                 contrast=DEBLEND_CONTRAST):
+    """Detect and deblend on a combination of every band (issue #16).
+
+    images: {band: L2Image} on the same pixel grid; jy: {band: Jy per data
+    unit}. Each band's background is removed as in `detect` (two passes,
+    sources masked in the second), and the bands are added in flux units
+    (f_nu) with weights c_b / rms_b^2, where c_b = 1 / jy[b] converts f_nu
+    to the band's data units: the optimal weighting for a flat-f_nu source,
+    as grizli's detection image does with inverse-variance weights. A
+    pixel that is bad in a band gets no weight from it; it is bad in the
+    detection image only where it is bad in every band.
+
+    Returns (segm, det, rms_det, conv, per_band) where det is the
+    combined image (f_nu units, Jy), rms_det its noise, and per_band
+    {band: (sub, rms)} the background-subtracted band images and their
+    noise, reused for the photometry."""
+    kern = make_2dgaussian_kernel(fwhm, size=5)
+    per = {}
+    num = den = var = None
+    allbad = None
+    for b, img in images.items():
+        if b not in jy:
+            continue
+        bkg, rms = background(img)
+        sub = np.nan_to_num(img.data - bkg)
+        conv = _smooth(sub, kern, img.bad)
+        s0 = detect_sources(conv, nsigma * rms, mask=img.bad,
+                            **{_NPIX: npixels})
+        if s0 is not None:
+            bkg, rms = background(img, mask=s0.make_source_mask(size=11))
+            sub = np.nan_to_num(img.data - bkg)
+        per[b] = (sub, rms)
+        c = 1.0 / jy[b]                       # data units per Jy
+        good = ~(img.bad | ~np.isfinite(img.data)) & (rms > 0)
+        w = np.where(good, c / np.where(rms > 0, rms, np.inf) ** 2, 0.0)
+        if num is None:
+            num = np.zeros(sub.shape)
+            den = np.zeros(sub.shape)
+            var = np.zeros(sub.shape)
+            allbad = np.ones(sub.shape, bool)
+        num += w * sub
+        den += w * c
+        var += w ** 2 * rms ** 2
+        allbad &= ~good
+    if num is None:
+        raise ValueError("no band with a flux conversion to detect on")
+    with np.errstate(invalid="ignore", divide="ignore"):
+        det = np.where(den > 0, num / den, 0.0)
+        rms_det = np.where(den > 0, np.sqrt(var) / den, np.inf)
+    rms_det = np.where(np.isfinite(rms_det), rms_det,
+                       np.nanmax(rms_det[np.isfinite(rms_det)]))
+    conv = _smooth(det, kern, allbad)
+    segm = detect_sources(conv, nsigma * rms_det, mask=allbad,
+                          **{_NPIX: npixels})
+    if deblend and segm is not None:
+        # Same deblending as for a single band. A lower contrast separates
+        # more neighbours that the deeper combined image joins (contrast
+        # 0.001, 64 levels: 136 more of the F106-only sources on the test
+        # field, 107 of them unflagged) but splits more extended galaxies
+        # into large pieces (32 against 21 of 643), so the default stays
+        # 0.005 (PR #22 review); --deblend-contrast changes it.
+        segm = deblend_sources(conv, segm, contrast=contrast,
+                               **{_NPIX: npixels, _NLEV: DEBLEND_LEVELS},
+                               **_DEBLEND_EXTRA)
+    return segm, det.astype(np.float32), rms_det.astype(np.float32), \
+        conv.astype(np.float32), per
 
 
 def catalog(ref, segm, sub, rms, conv, others=None, radii=(2.0, 4.0)):

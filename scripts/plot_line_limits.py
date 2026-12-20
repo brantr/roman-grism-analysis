@@ -30,14 +30,20 @@ def main():
     ap.add_argument("--dpi", type=int, default=150)
     ap.add_argument("--format", default="png,pdf",
                     help="comma-separated output formats (default png,pdf)")
+    ap.add_argument("--bkg", choices=["auto", "model", "median"],
+                    default="auto",
+                    help="median-filter (_mf) or forward-model products; "
+                         "'auto' (default): median-filter ones when they "
+                         "exist")
     a = ap.parse_args()
     from romangrism import reportfigs as rf
     if a.group is None:
         a.group = rf.find_group(a.outdir, "line_limits_")
         if a.group is None:
             sys.exit("no line_limits_*.fits; run grism_extract.py limits")
-    fig, info = rf.line_limits_figure(a.outdir, a.group)
-    stem = a.out or os.path.join(a.outdir, f"line_limits_{a.group}.png")
+    sfx = rf.suffix_for(a.outdir, a.group, "line_limits_", a.bkg)
+    fig, info = rf.line_limits_figure(a.outdir, a.group, suffix=sfx)
+    stem = a.out or os.path.join(a.outdir, f"line_limits_{a.group}{sfx}.png")
     if stem.endswith((".png", ".pdf")):
         fmts = [stem[-3:]] if a.out else [f.strip() for f in
                                           a.format.split(",")]

@@ -26,15 +26,14 @@ python grism_extract.py trace     -i data/L2 -o outputs
 python grism_extract.py calibrate -i data/L2 -o outputs
 python grism_extract.py model     -i data/L2 -o outputs
 python grism_extract.py features  -i data/L2 -o outputs   # zeroth orders / V patterns
-python grism_extract.py extract   -i data/L2 -o outputs
+python grism_extract.py extract   -i data/L2 -o outputs   # median-filter (_mf) and forward-model spectra
 python grism_extract.py lines     -i data/L2 -o outputs
 python grism_extract.py limits    -i data/L2 -o outputs   # optional: line-flux sensitivity
 python grism_extract.py combine   -i data/L2 -o outputs   # only with several roll angles
 python grism_extract.py photoz    -i data/L2 -o outputs   # optional: EAZY photo-z
 
-# optional: median-filter background instead of the forward model (products *_mf)
-python grism_extract.py extract   -i data/L2 -o outputs --bkg median
-python grism_extract.py lines     -i data/L2 -o outputs --bkg median
+# optional: line search on the forward-model spectra instead (products without _mf)
+python grism_extract.py lines     -i data/L2 -o outputs --bkg model
 
 python grism_gui.py -i data/L2 -o outputs                    # inspect and vet
 
@@ -72,7 +71,7 @@ calibrate: finished in 1m54s · details in outputs/logs/calibrate.log
 ```
 
 Everything else (per-exposure messages, warnings) goes to
-`<outdir>/logs/<step>.log` (`<step>_mf.log` with `--bkg median`). `-v` /
+`<outdir>/logs/<step>.log` (`<step>_mf.log` for the median-filter steps). `-v` /
 `--verbose` prints it all on the terminal instead.
 
 **When an exposure fails or lacks inputs.** These steps carry on with the
@@ -126,8 +125,9 @@ With fewer filters the steps degrade gracefully, and the outputs say so.
 For example, with only one filter there is no colour information, so the
 calibration falls back to the official tables and flags the result.
 
-`--ref` chooses the detection filter. The default is F106, then F129, F146,
-F158 and so on, whichever is present first.
+`--ref` chooses the reference filter, which sets the shapes and direct-image
+stamps (and is the detection filter with `--detect-bands ref`). The default
+is F106, then F129, F146, F158 and so on, whichever is present first.
 
 ---
 
@@ -182,11 +182,24 @@ summary of all the exposures: filters, detector, roll, pointing offsets.
    (from the DQ flags) leave holes instead of spreading.
 3. **Coadd each filter** with inverse-variance weights. Output:
    `direct_<group>_<filter>.fits`.
-4. **Detect sources** in the reference-band coadd. The background is
-   subtracted, the image is smoothed and thresholded at 2.5σ (`--nsigma`)
-   over at least 7 pixels (`--npixels`), and blended sources are deblended.
+4. **Detect sources** on a combination of all the filters (`--detect-bands
+   all`, the default). Each coadd is background-subtracted, converted to Jy
+   and weighted by its inverse variance, so a source bright in any filter is
+   found, including red sources that are faint in F106. The image is
+   smoothed, thresholded at 3.5σ (`--nsigma`) over at least 7 pixels
+   (`--npixels`), and blended sources are deblended (contrast 0.005,
+   `--deblend-contrast`; a lower contrast separates more neighbours but
+   splits more extended galaxies). `--detect-bands ref` detects on the
+   reference band alone, at 2.5σ by default. The two defaults give the same
+   purity: on the test field the combined image finds 7125 sources against
+   4816 for F106 alone, with about as many detections on the negated image
+   (11 against 7), and 9 confirmed line galaxies against 7. The combined image and its noise map
+   are saved as `detection_<group>.fits`; the catalog header records the
+   bands (`DETBANDS`). Changing the detection renumbers the catalog, so
+   verdicts saved in the GUI for an older catalog do not carry over.
 5. **Measure** position, shape and segment photometry (DN/s) for each source
-   in every available filter. Output: `catalog_<group>.fits` and
+   in every available filter, with the reference band for the shapes and
+   the direct-image stamps. Output: `catalog_<group>.fits` and
    `segm_<group>.fits`.
 6. **Map positions into each grism exposure** through the WCS. Output:
    `sources_<grism>.fits`, which keeps both the grism-frame `x`, `y` and the
@@ -529,41 +542,84 @@ cross-dispersion range holding 90 % of the source's model profile, which
 carries the optimal-extraction weight. Anything else inside the window (an
 interloper) affects the 1D spectrum.
 
-#### Background modes: forward model or median filter
+#### Background modes: median filter (default) or forward model
 
-(`romangrism/medfilt.py`; `--bkg median` for `extract`, `lines`, the GUI
-and the report)
+(`romangrism/medfilt.py`; `--bkg median|model` for `extract`, `lines`,
+`limits`, `combine`, `photoz`, the GUI and the reports)
 
-The default subtracts the forward model's background and every
-neighbour's modelled spectrum, as above. `--bkg median` uses instead the
-running-median continuum subtraction common in JWST/NIRCam slitless surveys
-(EIGER, FRESCO; Kashino et al. 2023, Matthee et al. 2024):
+The line search runs by default on spectra from which a running median
+along the dispersion has been subtracted (issue #20), the method common in
+JWST/NIRCam slitless surveys (EIGER, FRESCO; Kashino et al. 2023, Matthee
+et al. 2024). The parameters are those proposed in issue #20:
 
 1. **First pass.** Along the dispersion, each pixel's continuum is the
-   median of the pixels within ±35 px, excluding a central hole of 10 px so
-   an emission line does not subtract itself.
-2. **Second pass.** Residual pixels with S/N > 3 (lines and other compact
-   features, grown by one pixel along the dispersion) are masked, and the
-   median is recomputed without them. This improves the continuum next to
-   lines.
+   median of the pixels within ±40 rows, skipping the rows within ±12 so an
+   emission line does not subtract itself.
+2. **Second pass.** The per-pixel S/N map of the first-pass residual,
+   (data − continuum) / error, is smoothed with a 1 px Gaussian; pixels
+   where it exceeds 2 (lines and other coherent features; smoothing lowers
+   the noise of the map to about 0.28, so single noisy pixels are not
+   masked) are replaced by the median of the unmasked pixels within ±100
+   rows, and the ±40-row median is recomputed with no hole. This masks
+   0.8 % of the pixels of a test exposure, against 1.3 % for the classic
+   parameters.
 
 This removes every continuum, the source's own included, so the spectra
 contain emission lines only and no contamination model is needed. The
-source's model profile still sets the optimal weights. It is more robust
-where the model is poor and less powerful elsewhere. As the EIGER paper
-notes, a long kernel over-smooths continua that change quickly, notably at
-the ends of each trace.
+source's model profile still sets the optimal weights.
 
-The median filter takes about 35 s per exposure and is cached in
-`mfcont_<grism>.fits`. Its products have the suffix `_mf`
-(`spec1d_<grism>_mf.fits`, `line_candidates_<group>_mf.fits`), so both modes
-can be kept side by side.
+The forward model (`model`, `features`) still runs: it supplies the
+extraction profiles, the zeroth-order and bright-star fits, the trace
+check and the contamination flags, and `extract` also writes the
+forward-model spectra (`spec1d_<grism>.fits`, continuum and lines) beside
+the median-filtered ones (`spec1d_<grism>_mf.fits`). `--bkg model` runs the
+line search on the forward-model spectra instead.
 
-On the test data the median mode confirms lines in 57 sources and the
-forward model in 52; 39 are found by both, with line wavelengths agreeing
-to 0.1 Å (median). The differences are mostly near bright contaminating
-traces, where the two methods fail in different ways. Sources found by
-only one method deserve a closer look in the GUI.
+A ±40-row median cannot follow a sharp change in a continuum, notably at
+the ends of bright traces, where it leaves line-like residuals. `extract`
+therefore runs the same filter on the forward model (continua only, no
+lines) and extracts what it leaves (`MFRESID`, cached image
+`mfmodel_<grism>.fits`); `lines` rejects a candidate whose `MFRESID`
+amplitude exceeds 0.3 of the line's (test `mf_residual`).
+
+The filter takes about 25 s per exposure (twice: data and model) and is
+cached in `mfcont_<grism>.fits` (recomputed when the parameters change).
+Its products have the suffix `_mf` (`spec1d_<grism>_mf.fits`,
+`line_candidates_<group>_mf.fits`, `line_limits_<group>_mf.fits`, …), so
+both modes can be kept side by side. `--median-params classic` gives the
+earlier parameters (±35 px, 10 px hole, S/N > 3 mask; issue #9) for
+comparisons, in a separate output directory.
+
+**Comparison** (issue #20; `scripts/inject_lines.py`, 400 lines of known
+flux with their sources' own shapes injected into both exposures of the
+test data; same catalogue, same tests):
+
+| | forward model | median, classic (#9) | median, default (#20) |
+|---|---|---|---|
+| injected lines confirmed on their source | 188 | 187 | 190 |
+| confirmed at expected S/N 7–10 / 10–25 / > 25 | 57 / 62 / 65 % | 52 / 66 / 64 % | 56 / 65 / 65 % |
+| flux kept (measured / injected, median) | 1.035 | 1.041 | 1.036 |
+| 50 % completeness (`limits`, erg s⁻¹ cm⁻²) | 2.80e-16 | 2.99e-16 | 2.80e-16 |
+| confirmed lines without injections | 10 | 7 | 10 |
+
+On one test exposure, against the classic parameters, the default ones
+leave less scatter on bright traces (robust scatter of the residual over
+its error: 1.24 against 1.32 where the continuum is 1–10 DN/s, 4.3
+against 6.2 above 10 DN/s) and fewer compact > 5σ residual blobs (1051
+against 1701).
+
+The three methods recover injected lines about equally well and keep
+their flux; the default median parameters reach 6 % fainter than the
+classic ones. Without the `mf_residual` test the median modes also
+confirmed 2–4 "lines" at the blue ends of bright traces (stars and bright
+galaxies), which the test removes. Of the ten lines confirmed without
+injections, seven are found in both modes; the three found only with the
+median filter are seen at the same wavelength and S/N (5–7) in the
+forward-model spectra, where they fail other tests (`off_trace`, `zeroth`,
+`shared`), and the forward model confirms three faint ones (S/N 5.3–6.7)
+that the median filter does not. Most injected lines that are missed fail
+the same tests in every mode (sources flagged as spurious, overlapping
+traces, masked pixels).
 
 ### 6. `lines` – emission-line search and redshifts
 
@@ -578,6 +634,7 @@ must pass every one of these tests:
 | clean sideband | not a neighbour's line leaking into the aperture |
 | structure map < 2 at the detector position | not on a bright-star ghost or spike |
 | contamination-feature ratio < 0.15, including a neighbour's trace switching on or off within a line width + 6 rows | not a residual of a neighbour's model, in particular of its sharp trace ends |
+| **not a filter artefact** (`mf_residual`, median-filter mode): what the running median leaves of the forward model near the line is < 0.3 of the line's amplitude | a ±40-row median cannot follow the sharp ends of bright traces |
 | **on this source's trace** (`off_trace`): the feature's centre across the dispersion is within max(1.5 px, 0.4 × the source's half-width) of the trace, and the source's own window holds at least as much line light as either window beside it | the line belongs to this source, not to blank sky or a neighbour's trace |
 | **attributable** (`shared`): where other sources' traces overlap the feature, it goes to the trace it is centred on if that trace is ≥ 1 px closer than any other; if several traces are within 1 px, it is kept once (closest trace, then highest S/N) with the other sources in `alt_sources` | a real line lies on every trace that crosses it; with one roll angle, traces closer than ~1 px cannot be told apart |
 | **not a fragment** (`fragment`): on a source whose segment touches a brighter one with an overlapping trace, the line must be on the piece's own trace (as above) and ≥ 1 px farther from the parent's; it is then kept with `in_parent` | a piece of a large galaxy cannot claim the galaxy's lines |
@@ -1286,7 +1343,7 @@ python scripts/plot_line_candidates.py -i data/L2 -o outputs
 | `--font-size` | from the layout | base font size in pt: 11 for one per page, 9.5 for two, 8 for three or more, 10.5 for the tall figure |
 | `--panels` | `all` | 2D panels per exposure: `all` (data, contam, cleaned) or a comma list of `raw`, `data`, `contam`, `cleaned` (`raw` = no subtraction, asinh stretch). Without a tracks page and with more than two exposures, `all` becomes `data,cleaned` |
 | `--tracks-page` | `auto` | with `--per-page 1`: a second page with every exposure's 2D tracks (`auto`: when there are more than two exposures or several rolls) |
-| `--bkg` | `model` | forward-model or median-filter (`median`, `_mf` products) extraction |
+| `--bkg` | `auto` | median-filter (`median`, `_mf` products) or forward-model extraction; `auto`: median when its products exist |
 | `--single-roll` | all rolls | only the `--group` roll, even after `combine` |
 | `--no-photoz-prior` | photo-z used | choose single-line identifications without the photo-z |
 | `--observed` | rest frame | observed instead of rest wavelength |
@@ -1332,6 +1389,7 @@ exposure times. `--format png` or `pdf` writes just one of them. What it shows a
 |---|---|---|
 | `direct_<group>_<filter>.fits` | detect | resampled inverse-variance coadd + weight |
 | `catalog_<group>.fits`, `segm_<group>.fits` | detect | source catalog (reference frame) and segmentation map |
+| `detection_<group>.fits` | detect | the image sources were detected on (all filters combined, Jy) and its noise map (`RMS`) |
 | `sources_<grism>.fits` | detect | catalog mapped into one grism exposure |
 | `trace_<grism>.json`, `.png` | trace | trace polynomials and diagnostics |
 | `tracestars_<grism>.fits`, `traceprofs_<grism>.npz` | trace | stars used and their profiles |
@@ -1344,8 +1402,9 @@ exposure times. `--format png` or `pdf` writes just one of them. What it shows a
 | `line_candidates_<group>.pdf` (or `_pNNN.png`) | report | line-candidate report pages |
 | `line_candidates_rest_<group>.png` | report | line-candidate report, one tall figure |
 | `line_limits_<group>.png`, `.pdf` | report | line-flux sensitivity figure, titled with the grism files and exposure times |
-| `mfcont_<grism>.fits` | extract `--bkg median` | running-median continuum image |
-| `spec1d_<grism>_mf.fits`, `line_candidates_<group>_mf.fits`, `.csv` | extract/lines `--bkg median` | median-filter spectra and lines |
+| `mfcont_<grism>.fits`, `mfmodel_<grism>.fits` | extract | running-median continuum image; what the filter leaves of the forward model |
+| `spec1d_<grism>_mf.fits`, `line_candidates_<group>_mf.fits`, `.csv` | extract/lines | median-filter spectra (with `MFRESID`) and lines (the default; without `_mf`: `--bkg model`) |
+| `line_limits_<group>_mf.fits`, `line_completeness_<group>_mf.fits`, `line_fluxes_<group>_mf.fits`, `photoz_specz_<group>_mf.fits` | limits, photoz | as without `_mf`, for the median-filter lines |
 | `candidates_<grism>.fits` (`_mf`) | lines | every S/N ≥ 5 candidate and the tests it failed |
 | `rejected_<group>.fits` (`_mf`) | lines | sources whose candidates all failed: best candidate and why |
 | `tracks_<grism>.fits`, `.png` | `scripts/audit_tracks.py` | every bright track in the grism exposure, its source, how much of it the model explains, or why no source |
@@ -1653,7 +1712,7 @@ on the next start. Each row holds:
 | `--subset` | starting source list |
 | `--start ID` | open at this source |
 | `--theme dark\|light` | colour theme |
-| `--bkg model\|median` | show the forward-model (default) or median-filter extraction |
+| `--bkg auto\|median\|model` | show the median-filter or forward-model extraction (`auto`, the default: median when its products exist) |
 | `--single-roll` | show only the `--group` roll even after `combine` |
 | `--no-photoz-prior` | choose single-line identifications without the photo-z |
 | `--screenshot FILE` | render one view to a PNG and exit |

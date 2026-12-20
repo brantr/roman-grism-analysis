@@ -1676,22 +1676,24 @@ class Inspector(QtWidgets.QMainWindow):
     def _tab_line_limits(self):
         from romangrism import reportfigs as rf
         g = self.S.group
+        sfx = self.S.sfx
         if not os.path.exists(os.path.join(self.S.outdir,
-                                           f"line_limits_{g}.fits")):
+                                           f"line_limits_{g}{sfx}.fits")):
             return self._tab_message(
                 "No line-flux sensitivity products for this group.\n\n"
                 "Run:  python grism_extract.py limits -i <input> -o "
                 f"{self.S.outdir}")
         return self._mpl_tab(lambda fig: rf.line_limits_figure(
-            self.S.outdir, g, fig), "from line_limits / line_completeness "
+            self.S.outdir, g, fig, suffix=sfx), "from line_limits / line_completeness "
             "/ line_fluxes products · toolbar: zoom, pan, save",
             aspect=13 / 11.2, width_in=10.5)
 
     def _tab_photoz(self):
         from romangrism import reportfigs as rf
         g = self.S.group
+        sfx = self.S.sfx
         if not os.path.exists(os.path.join(self.S.outdir,
-                                           f"photoz_specz_{g}.fits")):
+                                           f"photoz_specz_{g}{sfx}.fits")):
             return self._tab_message(
                 "No photo-z comparison for this group.\n\n"
                 "Run:  python grism_extract.py photoz -i <input> -o "
@@ -1699,7 +1701,7 @@ class Inspector(QtWidgets.QMainWindow):
 
         def make(fig):
             fig.set_size_inches(14, 5.2)
-            rf.photoz_specz_figure(self.S.outdir, g, fig)
+            rf.photoz_specz_figure(self.S.outdir, g, fig, suffix=sfx)
         return self._mpl_tab(make, "from photoz_specz / photoz products · "
                              "toolbar: save", zoomable=False)
 
@@ -4457,10 +4459,12 @@ def main():
     ap.add_argument("--group", default=None,
                     help="exposure group (detector + roll, e.g. "
                          "wfi01_pa164p9); default: the first")
-    ap.add_argument("--bkg", choices=["model", "median"], default="model",
-                    help="which extraction to show: forward-model ('model', "
-                         "default) or median-filter background ('median', "
-                         "products with suffix _mf)")
+    ap.add_argument("--bkg", choices=["auto", "model", "median"],
+                    default="auto",
+                    help="which extraction to show: median-filter "
+                         "background ('median', products with suffix _mf) "
+                         "or forward model ('model'); 'auto' (default): "
+                         "median when its products exist")
     ap.add_argument("--single-roll", action="store_true",
                     help="show only the chosen group even when "
                          "field_assoc.fits (from combine) exists")
@@ -4475,8 +4479,10 @@ def main():
     app.setFont(pick_font(10 * DEFAULT_FONT_SCALE))
     app.setStyle("Fusion")
     print("loading pipeline products...")
+    from romangrism import extract as ex_
     S = Session(args.datadir, args.outdir, group=args.group,
-                photoz_prior=not args.no_photoz_prior, bkg_mode=args.bkg,
+                photoz_prior=not args.no_photoz_prior,
+                bkg_mode=ex_.resolve_bkg(args.outdir, args.bkg),
                 field=not args.single_roll)
     if len(S.groups) > 1:
         print(f"groups: {', '.join(S.groups)}; showing {S.group} "
