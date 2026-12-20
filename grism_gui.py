@@ -1304,8 +1304,12 @@ class Inspector(QtWidgets.QMainWindow):
         fm, _ = self.S.model(e)
         t = self.S.t[e]
         xs, ys = np.asarray(t["x"], float), np.asarray(t["y"], float)
-        good = fm.R > 0.02 * fm.R.max()
-        r0, r1 = fm.rp[good][[0, -1]]
+        R = np.atleast_2d(fm.R)
+        good = R > 0.02 * R.max(axis=1, keepdims=True)
+        anyg = good.any(1)
+        r0 = np.where(anyg, fm.rp[np.argmax(good, 1)], fm.rp[0])
+        r1 = np.where(anyg, fm.rp[len(fm.rp) - 1 - np.argmax(
+            good[:, ::-1], 1)], fm.rp[-1])
         ystart = ys + fm.lo + fm.ofy + r0
         yend = ys + fm.lo + fm.ofy + r1
         xc = xs + fm.dx + fm.xshift + fm.ofx

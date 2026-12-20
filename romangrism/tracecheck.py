@@ -42,8 +42,6 @@ def check_exposure(p, name, outdir="outputs", write=True):
     from . import io as rio
     from . import trace as tr
     from .extract import RP_GRID
-    from .trace import eval_poly
-    from .util import load_json
     g = rio.load(p["grism"]["path"])
     ft.apply(g, outdir, name)
     bkg = fits.getdata(os.path.join(outdir, f"fmodel_{name}.fits"),
@@ -51,11 +49,10 @@ def check_exposure(p, name, outdir="outputs", write=True):
     bad = g.bad | ~np.isfinite(g.data)
     D = np.where(bad, np.nan, np.nan_to_num(g.data) - bkg)
     t = Table.read(os.path.join(outdir, f"sources_{name}.fits"))
-    m = load_json(os.path.join(outdir, f"trace_{name}.json"))["models"]
+    from .geometry import load as load_geometry
+    geo = load_geometry(outdir, name, t)
     x, y = np.asarray(t["x"], float), np.asarray(t["y"], float)
-    lo = eval_poly(m["lo"], x, y)
-    dx = eval_poly(m["dx"], x, y)
-    tl = eval_poly(m["tilt"], x, y)
+    lo, dx, tl = geo.lo, geo.dx, geo.tilt
     xsh = (np.nan_to_num(np.asarray(t["fm_xshift"], float))
            if "fm_xshift" in t.colnames else np.zeros(len(t)))
     ya, yb = y + lo + RP_GRID[0], y + lo + RP_GRID[-1]

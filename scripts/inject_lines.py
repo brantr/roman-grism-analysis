@@ -80,7 +80,6 @@ def inject(a):
     for p, name, t in zip(ps, names, ts):
         print(f"{name}: injecting {len(lines)} lines")
         fm, g, _, cal = ex.load_model(p, name, a.outdir)
-        lam_blue = cal["adopted"]["lam_blue_edge_A"]
         ref_sub, segm = fm.ref_sub, fm.segm
         k_of = {int(v): k for k, v in enumerate(t["id"])}
         img = np.zeros(g.data.shape, np.float64)
@@ -89,15 +88,18 @@ def inject(a):
             k = k_of.get(L["id"])
             if k is None:
                 continue
-            rp = inverse_rprime(L["wave"], lam_blue)
+            rp = float(fm.geo.rp_of_lam(k, L["wave"]))
             if not np.isfinite(rp):
                 continue
             xs, ys = float(t["x"][k]), float(t["y"][k])
             row = ys + fm.lo[k] + rp
-            xc = xs + fm.dx[k] + fm.xshift[k] + fm.tilt[k] * (row - ys)
-            Rr = float(np.interp(rp, fm.rp, fm.R))
-            dl = abs(float(np.diff(sv.lambda_of_rprime(
-                np.array([rp - 0.5, rp + 0.5]), lam_blue))[0]))
+            xc = xs + float(fm.geo.xoff(k, rp)) + fm.xshift[k]
+            # counts per unit line flux: the instrument response (the
+            # forward model's throughput ratio scales its photometry-based
+            # spectra only)
+            Rr = float(np.interp(rp, fm.rp, fm.R[k])) / (
+                fm.ratio if fm.geo.official else 1.0)
+            dl = abs(float(fm.geo.disp(k, rp)))
             counts = L["flux"] * Rr / dl
             xr, yr = float(t["x_ref"][k]), float(t["y_ref"][k])
             h = 15
@@ -169,8 +171,11 @@ def score(a):
     for r in first:
         sid, w, f = int(r["id"]), float(r["wave"]), float(r["flux"])
         tol = 40.0
-        conf = bool(len(C) and ((C["id"] == sid)
-                                & (np.abs(C["wave"] - w) < tol)).any())
+        mc = ((C["id"] == sid) & (np.abs(C["wave"] - w) < tol)) if len(
+            C) else np.zeros(0, bool)
+        conf = bool(np.any(mc))
+        wmeas = (float(np.asarray(C["wave"])[mc][np.argmin(np.abs(
+            np.asarray(C["wave"])[mc] - w))]) if conf else np.nan)
         # a line at the injected detector position, given to another
         # source: listing this one as an alternative (ambiguous), or not
         other = ""
@@ -207,6 +212,7 @@ def score(a):
             if m.any():
                 fmeas = float(FL["flux"][m][0])
         rows.append(dict(id=sid, wave=w, flux=f, exp_snr=exp_snr,
+                         wave_meas=wmeas,
                          flux_meas=fmeas,
                          snr_found=min(snrs) if len(snrs) == len(names)
                          else np.nan, confirmed=conf, given_to=other,
@@ -243,6 +249,13 @@ def score(a):
           "given to an overlapping trace with this source as the "
           f"alternative; {int((R['given_to'] == 'wrong source').sum())} "
           "given to another source")
+    dw = np.asarray(R["wave_meas"], float) - np.asarray(R["wave"], float)
+    ok = np.isfinite(dw)
+    if ok.any():
+        print(f"recovered - injected wavelength (confirmed lines): median "
+              f"{np.median(dw[ok]):+.1f} A, robust scatter "
+              f"{1.4826 * np.median(np.abs(dw[ok] - np.median(dw[ok]))):.1f}"
+              f" A ({ok.sum()} lines)")
     bins = [0, 5, 7, 10, 15, 25, 1e9]
     print("expected S/N (worst exposure)   n   confirmed")
     for lo_, hi_ in zip(bins[:-1], bins[1:]):

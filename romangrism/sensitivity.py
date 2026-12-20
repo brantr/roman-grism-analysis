@@ -31,6 +31,7 @@ class Throughputs:
         self.wave_A = a["Wave"] * 1e4
         self.area = {k: a[k] * 1e4 for k in a if k != "Wave"}   # cm^2
         self.gain = gain
+        self.detector = detector
 
     def counts_per_flam(self, band, wave_A, flam):
         """DN/s for a spectrum f_lambda [erg/s/cm^2/A] through `band`."""
@@ -216,26 +217,56 @@ def zero_point_scan(stars, thr, lam_grid, disp_A, nk=2, margin=60,
     return c / (c.min() / max(npts - nk - len(stars), 1))
 
 
+def response_function(detector, thr, official=True):
+    """f(lambda_A) -> DN/s per A per (erg/s/cm2/A): the in-flight absolute
+    flux calibration (issue #14; pre-flight curve, rescaled, beyond its
+    1003-1907 nm) or, with official=False, the pre-flight effective area /
+    gain."""
+    def pre(w):
+        w = np.asarray(w, float)
+        A = np.interp(w, thr.wave_A, thr.area["Grism_1stOrder"], left=0,
+                      right=0)
+        return A * w / (H_CGS * C_ANG) / thr.gain
+    if not official:
+        return pre
+    from . import optmodel
+
+    def shape(w):
+        # pre-flight curve shape only (rescaled to the in-flight one at the
+        # ends of its range, so no gain enters)
+        w = np.asarray(w, float)
+        return np.interp(w, thr.wave_A, thr.area["Grism_1stOrder"], left=0,
+                         right=0) * w
+
+    def f(w):
+        return optmodel.response_per_A(detector, w, preflight=shape)
+    return f
+
+
 def sensitivity_ratio(stars, thr, lam_blue_A, bin_A=250.0,
-                      lam_range=(9750.0, 19500.0)):
+                      lam_range=(9750.0, 19500.0), predict=None):
     """Measured / official grism response, per star and combined.
 
     For each star, ratio = observed DN/s per row / prediction from its
     photometry-scaled template, the official 1st-order effective area and
     the adopted wavelength map. No per-star renormalisation, so the
     combined curve is an absolute throughput ratio (including losses from
-    the finite extraction aperture)."""
+    the finite extraction aperture). predict(star) -> (lambda, DN/s per
+    row) replaces the legacy prediction (global map, pre-flight area)."""
     edges_A = np.arange(lam_range[0], lam_range[1] + bin_A, bin_A)
     cen = 0.5 * (edges_A[1:] + edges_A[:-1])
     R = np.full((len(stars), len(cen)), np.nan)
     V = np.full((len(stars), len(cen)), np.nan)
     for k, s in enumerate(stars):
-        lam = lambda_of_rprime(s["rprime"], lam_blue_A)
-        D = dlam_drow(s["rprime"], lam_blue_A)
-        f = np.interp(lam, s["wave_A"], s["flam"], left=0, right=0)
-        A = np.interp(lam, thr.wave_A, thr.area["Grism_1stOrder"], left=0,
-                      right=0)
-        pred = f * A * lam / (H_CGS * C_ANG) * D / thr.gain
+        if predict is not None:
+            lam, pred = predict(s)
+        else:
+            lam = lambda_of_rprime(s["rprime"], lam_blue_A)
+            D = dlam_drow(s["rprime"], lam_blue_A)
+            f = np.interp(lam, s["wave_A"], s["flam"], left=0, right=0)
+            A = np.interp(lam, thr.wave_A, thr.area["Grism_1stOrder"],
+                          left=0, right=0)
+            pred = f * A * lam / (H_CGS * C_ANG) * D / thr.gain
         for j in range(len(cen)):
             m = ((lam >= edges_A[j]) & (lam < edges_A[j + 1])
                  & np.isfinite(s["flux"]) & (pred > 0))

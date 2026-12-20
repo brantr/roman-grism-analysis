@@ -416,6 +416,91 @@ def median_models(results):
     return out
 
 
+MAX_DX_CORR = 1.0      # px: warn when the official trace needs more
+
+
+def official_residuals(t, R, meas, sel, detector, verbose=True):
+    """Stars' measured traces against the official optical model (issue
+    #14): per-star median cross-dispersion residual (trace centroid -
+    model), the cross-dispersion correction dx adopted for the exposure
+    (median over the geometry stars), its trend over the detector, and the
+    wavelengths the model gives at the stars' measured bandpass edges
+    (a check against the per-SCA edge table). None without the model's
+    columns."""
+    if "om_lam" not in t.colnames:
+        return None
+    from . import optmodel
+    from .geometry import Geometry
+    from .refdata import GRISM_EDGES_NM
+    geo = Geometry(t)
+    by_i = {m["i"]: m for m in meas}
+    rx = np.full(len(R), np.nan)
+    lb = np.full(len(R), np.nan)
+    lr = np.full(len(R), np.nan)
+    for k, r in enumerate(R):
+        i = int(r["i"])
+        m = by_i.get(i)
+        if m is None or not geo.valid[i]:
+            continue
+        rp = m["rows"] - geo.lo[i]
+        ok = (np.isfinite(m["xcen"]) & (m["flux"] > 3 * m["ferr"])
+              & (m["rows"] > r["lo"] + 20) & (m["rows"] < r["hi"] - 20))
+        if ok.sum() >= 50:
+            rx[k] = np.median(m["xcen"][ok] - (r["x"] + geo.xoff(i, rp[ok])))
+        if np.isfinite(r["lo"]):
+            lb[k] = float(geo.lam(i, r["lo"] - geo.lo[i]))
+        if np.isfinite(r["hi"]):
+            lr[k] = float(geo.lam(i, r["hi"] - geo.lo[i]))
+    R["om_dx_resid"] = rx
+    R["om_lam_lo_edge"] = lb
+    R["om_lam_hi_edge"] = lr
+    use = np.asarray(sel, bool) & np.isfinite(rx)
+    edges_tab = [10.0 * v for v in GRISM_EDGES_NM.get(detector, (np.nan,
+                                                                  np.nan))]
+    out = dict(version=optmodel.version(), n_stars=int(use.sum()))
+    if use.sum() >= 3:
+        dxc = float(np.median(rx[use]))
+        res_ = rx[use] - dxc
+        A = np.vstack([np.ones(use.sum()), (np.asarray(R["x"])[use]
+                                             - 2044) / 2044,
+                       (np.asarray(R["y"])[use] - 2044) / 2044]).T
+        trend, *_ = np.linalg.lstsq(A, rx[use], rcond=None)
+        out.update(
+            correction=dict(dx=dxc),
+            dx_resid_rms_px=float(1.4826 * np.median(np.abs(res_))),
+            dx_trend_px=dict(const=float(trend[0]), per_x=float(trend[1]),
+                             per_y=float(trend[2]),
+                             note="median residual ~ const + per_x * "
+                                  "(x - 2044)/2044 + per_y * (y - 2044)/"
+                                  "2044, before the correction"))
+        if abs(dxc) > MAX_DX_CORR:
+            out["warning"] = (f"the official trace is {dxc:+.2f} px off the "
+                              "stars across the dispersion")
+    else:
+        out.update(correction=dict(dx=0.0),
+                   note="fewer than 3 geometry stars: no correction")
+    g = use & np.isfinite(lb) & np.isfinite(lr)
+    if g.sum() >= 3:
+        out["edges_check"] = dict(
+            lam_at_measured_blue_edge_A=float(np.median(lb[g])),
+            lam_at_measured_red_edge_A=float(np.median(lr[g])),
+            table_A=edges_tab,
+            note="model wavelength at the rows where the stars' traces "
+                 "rise / fall (half-power), against the per-SCA edge table")
+    if verbose:
+        e = out.get("edges_check", {})
+        print(f"  official model: {out['n_stars']} geometry stars, "
+              f"dx correction {out['correction']['dx']:+.2f} px"
+              + (f" (rms {out['dx_resid_rms_px']:.2f})"
+                 if "dx_resid_rms_px" in out else "")
+              + (f"; edges at {e['lam_at_measured_blue_edge_A']:.0f} / "
+                 f"{e['lam_at_measured_red_edge_A']:.0f} A (table "
+                 f"{edges_tab[0]:.0f} / {edges_tab[1]:.0f})" if e else ""))
+        if "warning" in out:
+            print("  WARNING:", out["warning"])
+    return out
+
+
 def fit_from_files(p, catfile, outdir="outputs", name="trace",
                    max_contam=0.3, max_contam_wl=2.0, min_flux_wl=5.0,
                    rowbin=10, make_plots=True, verbose=True, prior=None,
@@ -652,6 +737,11 @@ def fit_from_files(p, catfile, outdir="outputs", name="trace",
                         "models.lo / models.hi)",
                    colour_check=colour_check),
                )
+    om = official_residuals(t, R, meas, geo & np.isin(
+        np.arange(len(R)), np.where(geo)[0][use]) if len(G) else geo,
+        p.get("detector", "WFI01"), verbose=verbose)
+    if om is not None:
+        res["optmodel"] = om
     R["geometry_sample"] = geo
     R.write(os.path.join(outdir, f"tracestars_{name}.fits"), overwrite=True)
     if wl is not None:
