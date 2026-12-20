@@ -254,13 +254,18 @@ SHAPE_SNR_MIN = {1: 30.0, 3: 100.0}
 class ForwardModel:
     def __init__(self, t, segm, ref_sub, models, jy_per_dn, lam_blue_A,
                  thr, ratio=None, shape=(4088, 4088), zeroth=None, geo=None,
-                 resp=None):
+                 resp=None, psf_grid=None, psf_ref="measured"):
         """geo: geometry.Geometry (default: legacy, from `models` and
         `lam_blue_A`); resp: f(lambda) -> DN/s per A per flam (default: the
         in-flight response with the official geometry, else pre-flight).
         ratio: throughput ratio applied to it (default 1 with the in-flight
         response, which needs no extra factor; 0.95 with the pre-flight
-        one)."""
+        one). psf_grid: path of an STPSF grid (psfgrid.py, issue #17); the
+        grism PSF at each wavelength then replaces the Gaussian
+        cross-dispersion blur. psf_ref: the reference-band PSF the
+        matching kernels start from, 'measured' (default: the stars of the
+        stamps' own image, which is broader than STPSF's ideal PSF) or
+        'stpsf'."""
         from .geometry import Geometry
         self.t = t
         self.segm = segm
@@ -269,6 +274,15 @@ class ForwardModel:
         self.shape = shape
         self.sat = tr.saturated_any(t)
         self.psf, self.npsf = empirical_psf(ref_sub, t)
+        self.pk = None
+        if psf_grid is not None:
+            from . import psfgrid
+            self.pk = psfgrid.kernels(psf_grid, tr.ref_band(t))
+            if psf_ref == "measured":
+                self.pk = psfgrid.with_reference(self.pk, self.psf)
+            self.kpos = psfgrid.nearest_position(
+                self.pk["pos"], np.asarray(t["x"], float),
+                np.asarray(t["y"], float))
         if geo is None:
             geo = Geometry(t, models=models, lam_blue_A=lam_blue_A)
         self.geo = geo
@@ -329,6 +343,11 @@ class ForwardModel:
         sy0 += int(self.oyi[i])
         # DX, LO, TILT are evaluated at the source centroid and applied to
         # every stamp pixel
+        if self.pk is not None:
+            arr, ox, oy = self._dispersed_psf(i, stamp)
+            pieces = [(arr, sx0 + ox, sy0 + oy)]
+            self._add_zeroth(i, stamp, sx0, sy0, pieces)
+            return pieces
         if self.geo.official:
             K, kx0, ky0 = dispersion_kernel(
                 self.counts[i], self.xshift[i] + self.ofx[i], 0.0,
@@ -343,6 +362,42 @@ class ForwardModel:
         arr = fftconvolve(stamp, K, mode="full")
         arr[np.abs(arr) < 1e-12] = 0.0
         pieces = [(arr.astype(np.float32), sx0 + kx0, sy0 + ky0)]
+        self._add_zeroth(i, stamp, sx0, sy0, pieces)
+        return pieces
+
+    def _dispersed_psf(self, i, stamp):
+        """First-order image of source i with the STPSF grism PSF: the stamp
+        convolved with the matching kernel of each basis wavelength,
+        dispersed over the rows weighted to that wavelength (linear
+        interpolation between basis wavelengths). Returns (array, x0, y0)
+        offsets relative to the stamp origin."""
+        from . import psfgrid
+        pk = self.pk
+        W = psfgrid.hat_weights(self.lam[i], pk["waves_A"])
+        M = pk["K"][self.kpos[i]]
+        h = M.shape[-1] // 2
+        arr = None
+        for b in range(len(pk["waves_A"])):
+            if not np.any(W[b] > 0):
+                continue
+            cb = self.counts[i] * W[b]
+            if self.geo.official:
+                K, kx0, ky0 = dispersion_kernel(
+                    cb, self.xshift[i] + self.ofx[i], 0.0,
+                    self.lo[i] + self.ofy[i], lam=None, sigma0=0.0,
+                    xgrid=self.xgrid[i])
+            else:
+                K, kx0, ky0 = dispersion_kernel(
+                    cb, self.dx[i] + self.xshift[i] + self.ofx[i],
+                    self.tilt[i], self.lo[i] + self.ofy[i], lam=None,
+                    sigma0=0.0)
+            sb = fftconvolve(stamp, M[b], mode="full")
+            a = fftconvolve(sb, K, mode="full")
+            arr = a if arr is None else arr + a
+        arr[np.abs(arr) < 1e-12] = 0.0
+        return arr.astype(np.float32), kx0 - h, ky0 - h
+
+    def _add_zeroth(self, i, stamp, sx0, sy0, pieces):
         if self.zeroth is not None:
             f0 = self.zeroth["frac"] * self.counts[i].sum()
             zx = self.z_dx[i] + self.xshift[i] + self.ofx[i]
@@ -355,7 +410,6 @@ class ForwardModel:
             z[1:, :-1] += stamp * (1 - fx) * fy
             z[1:, 1:] += stamp * fx * fy
             pieces.append(((f0 * z).astype(np.float32), sx0 + ix, sy0 + iy))
-        return pieces
 
     def shape_factor(self, i, coef=None):
         """1 + sum_k coef[k-1] x^k on source i's kernel rows."""
@@ -622,7 +676,7 @@ def column_background(resid, mask, block=128, xsmooth=3):
 
 # ---------------------------------------------------------------- driver
 def run(p, name, outdir="outputs", nrefine=400, ratio=None, niter=2,
-        shape_order=None,
+        shape_order=None, psf="auto",
         use_zeroth=True, verbose=True):
     """Build the forward model for one grism exposure, fit the background
     and refine bright-source amplitudes. Writes model / background /
@@ -651,8 +705,26 @@ def run(p, name, outdir="outputs", nrefine=400, ratio=None, niter=2,
     zfile = os.path.join(outdir, f"zeroth_{name}.json")
     zeroth = load_json(zfile) if (use_zeroth and os.path.exists(
         zfile)) else None
+    from . import psfgrid
+    if psf in ("auto", "stpsf"):
+        psf_grid = psfgrid.find_grid(p["detector"])
+        if psf_grid is None and psf == "stpsf":
+            raise FileNotFoundError(
+                f"no STPSF grid for {p['detector']} in "
+                f"{', '.join(psfgrid.search_dirs())}; run "
+                "scripts/build_psf_grid.py")
+    elif psf == "gaussian":
+        psf_grid = None
+    else:
+        psf_grid = psf
+    if verbose:
+        print("  grism PSF: " + (f"STPSF grid {psf_grid}" if psf_grid else
+                                 "Gaussian approximation (no STPSF grid "
+                                 "found; scripts/build_psf_grid.py)"))
+    psf_ref = os.environ.get("ROMANGRISM_PSF_REF", "measured")
     fm = ForwardModel(t, segm, ref_sub, models, jy, lam_blue, thr,
-                      ratio=ratio, zeroth=zeroth, geo=geo)
+                      ratio=ratio, zeroth=zeroth, geo=geo,
+                      psf_grid=psf_grid, psf_ref=psf_ref)
     ratio = fm.ratio
     tot = fm.counts.sum(1)
     bright = np.argsort(-tot)[:nrefine]
@@ -699,6 +771,13 @@ def run(p, name, outdir="outputs", nrefine=400, ratio=None, niter=2,
     hdr["CALVER"] = CALIB_VERSION
     hdr["GRISM"] = os.path.basename(p["grism"]["path"])
     hdr["RATIO"] = (ratio, "throughput ratio applied to the response")
+    hdr["PSFMODEL"] = ("stpsf" if psf_grid else "gaussian",
+                       "grism PSF in the forward model")
+    if psf_grid:
+        hdr["PSFGRID"] = (os.path.basename(psf_grid), "STPSF grid file")
+        hdr["PSFVERS"] = (fm.pk["meta"].get("stpsf_version", ""),
+                          "STPSF version")
+        hdr["PSFREF"] = (psf_ref, "reference-band PSF of the kernels")
     hdr["WLMODEL"] = ("official" if geo.official else "legacy",
                       "wavelength map / trace geometry")
     if geo.official:
