@@ -274,11 +274,38 @@ def borrow_catalog(g, outdir):
     return cat, seg, ref
 
 
+# detection thresholds (units of each detection image's own noise map).
+# The combined image's noise map is closer to its real noise than a single
+# band's (the smoothed S/N scatters by 0.65 against 0.47 for F106), so the
+# same purity needs a higher number: on the test data 3.5 on the combined
+# image gives 11 detections on the negated image, against 7 for F106 alone
+# at 2.5, and 6581 sources against 4385.
+NSIGMA_REF = 2.5
+NSIGMA_MULTI = 3.5
+
+
+def write_detection_image(outdir, gname, img, rms, bands, ref):
+    """The combined detection image (f_nu, Jy per pixel) and its noise,
+    detection_<group>.fits, with the reference frame's pixel grid."""
+    hdr = fits.Header()
+    hdr["GROUP"] = gname
+    hdr["BANDS"] = (",".join(bands), "bands in the detection image")
+    hdr["BUNIT"] = "Jy"
+    hdr["COMMENT"] = ("noise-weighted sum of the background-subtracted "
+                      "bands, weights c_b/rms_b^2 (issue #16)")
+    fits.HDUList([fits.PrimaryHDU(img, header=hdr),
+                  fits.ImageHDU(rms, name="RMS")]).writeto(
+        os.path.join(outdir, f"detection_{gname}.fits"), overwrite=True)
+
+
 def run_detect(args):
     """Per group: coadd every direct filter on the reference frame, detect
-    on the reference filter, forced photometry in all others; then map the
-    catalog into every grism exposure's pixel frame."""
+    on a noise-weighted combination of all filters (--detect-bands ref:
+    the reference filter alone), photometry in every filter with the same
+    segmentation (stamps and morphology from the reference filter); then
+    map the catalog into every grism exposure's pixel frame."""
     from romangrism import detect as det
+    from romangrism import forward as fw
     from romangrism import frames as fr
     os.makedirs(args.outdir, exist_ok=True)
     groups = list(groups_of(plan(args.datadir, args.ref)).items())
@@ -300,17 +327,47 @@ def run_detect(args):
                   f"filter {g['ref_filter']}; filters {sorted(g['direct'])}")
             fr.build_direct(g, args.outdir)
             ref = fr.load_direct(args.outdir, gname, g["ref_filter"])
-            segm, sub, rms, conv = det.detect(ref, nsigma=args.nsigma,
-                                              npixels=args.npixels)
+            imgs = {el: (ref if el == g["ref_filter"] else
+                         fr.load_direct(args.outdir, gname, el))
+                    for el in sorted(g["direct"])}
+            jy = fw.band_conversions({el: g["direct"][el][0]["path"]
+                                      for el in imgs})
+            det_bands = ([g["ref_filter"]] if args.detect_bands == "ref"
+                         else [el for el in imgs if el in jy])
+            if len(det_bands) > 1:
+                # all filters, noise-weighted (issue #16)
+                segm, dimg, drms, conv, per = det.detect_multi(
+                    {el: imgs[el] for el in det_bands}, jy,
+                    nsigma=(args.nsigma if args.nsigma is not None
+                            else NSIGMA_MULTI), npixels=args.npixels,
+                    contrast=args.deblend_contrast)
+                sub, rms = per[g["ref_filter"]] if g["ref_filter"] in per \
+                    else (None, None)
+                if sub is None:
+                    bkg, rms = det.background(
+                        ref, mask=segm.make_source_mask(size=11))
+                    sub = np.nan_to_num(ref.data - bkg)
+                write_detection_image(args.outdir, gname, dimg, drms,
+                                      det_bands, ref)
+            else:
+                det_bands = [g["ref_filter"]]
+                segm, sub, rms, conv = det.detect(
+                    ref, nsigma=(args.nsigma if args.nsigma is not None
+                                 else NSIGMA_REF), npixels=args.npixels,
+                    contrast=args.deblend_contrast)
             mask = segm.make_source_mask(size=11)
             others = {}
             for el in sorted(g["direct"]):
                 if el == g["ref_filter"]:
                     continue
-                img = fr.load_direct(args.outdir, gname, el)
+                img = imgs[el]
                 bkg, orms = det.background(img, mask=mask)
                 others[el] = (img, np.nan_to_num(img.data - bkg), orms)
             cat = det.catalog(ref, segm, sub, rms, conv, others=others)
+            cat.meta["DETBANDS"] = ",".join(det_bands)
+            cat.meta["DBCONTR"] = args.deblend_contrast
+            print(f"{gname}: detection image from {', '.join(det_bands)}: "
+                  f"{len(cat)} sources")
             segm_data = segm.data
         # spurious detections: chains along straight streaks in the direct
         # image and faint detections in saturated stars' halos
@@ -1389,8 +1446,17 @@ def main():
     ap.add_argument("-o", "--outdir", default="outputs")
     ap.add_argument("--ref", default="F106",
                     help="reference direct-image filter for detection")
-    ap.add_argument("--nsigma", type=float, default=2.5)
+    ap.add_argument("--nsigma", type=float, default=None,
+                    help="detect: threshold in units of the detection "
+                         "image's noise (default 3.5 for the combined "
+                         "image, 2.5 for --detect-bands ref: the same "
+                         "purity, about 7-11 spurious sources per "
+                         "detector)")
     ap.add_argument("--npixels", type=int, default=7)
+    ap.add_argument("--deblend-contrast", type=float, default=0.005,
+                    help="detect: deblending contrast (default 0.005; lower "
+                         "separates more blended neighbours but splits "
+                         "more extended galaxies)")
     ap.add_argument("--refit-zeroth", action="store_true",
                     help="model: refit zeroth-order offsets")
     ap.add_argument("--group", default=None,
@@ -1419,6 +1485,10 @@ def main():
                          "median) or 'classic' (issue #9: 71 px, 10 px "
                          "hole, S/N > 3); for comparisons, in a separate "
                          "output directory")
+    ap.add_argument("--detect-bands", choices=["all", "ref"], default="all",
+                    help="detect: on a noise-weighted combination of all "
+                         "direct-image filters (default), or on the "
+                         "reference filter alone (--ref)")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="print every message and warning; by default each "
                          "stage shows a progress bar and summary lines, and "
