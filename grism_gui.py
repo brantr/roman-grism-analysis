@@ -622,10 +622,11 @@ class Session:
             from romangrism import extract as ex
             fm, g, bkg, cal = ex.load_model(self.plans[e], self.names[e],
                                             self.outdir)
+            fm.sky = np.nan_to_num(bkg)   # sky only, for the full-frame view
             if self.bkg_mode == "median":
                 bkg = np.nan_to_num(ex.median_background(
                     self.plans[e], self.names[e], self.outdir, g=g,
-                    verbose=False))
+                    verbose=False, model=fm.image + bkg))
             data = np.nan_to_num(g.data).astype(np.float32)
             err = np.where(np.isfinite(g.err) & (g.err > 0), g.err,
                            np.inf).astype(np.float32)
@@ -1335,7 +1336,7 @@ class Inspector(QtWidgets.QMainWindow):
             img = (data - bkg if self.S.bkg_mode == "median"
                    else data - bkg - fm.image)
         else:
-            img = data - bkg
+            img = data - fm.sky
         return np.where(bad, np.nan, img)
 
     def _draw_grism(self, reload=False):

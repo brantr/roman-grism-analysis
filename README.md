@@ -641,6 +641,12 @@ et al. 2024). The parameters are those proposed in issue #20:
    0.8 % of the pixels of a test exposure, against 1.3 % for the classic
    parameters.
 
+By default the median is taken of the data minus the forward model and
+its background, which are then added back to the continuum: the median
+follows only what the model leaves, so the sharp ends of bright traces and
+other features the model holds are not smeared into neighbouring rows.
+`--median-params plain` takes it of the data itself.
+
 This removes every continuum, the source's own included, so the spectra
 contain emission lines only and no contamination model is needed. The
 source's model profile still sets the optimal weights.
@@ -657,21 +663,34 @@ the ends of bright traces, where it leaves line-like residuals. `extract`
 therefore runs the same filter on the forward model (continua only, no
 lines) and extracts what it leaves (`MFRESID`, cached image
 `mfmodel_<grism>.fits`); `lines` rejects a candidate whose `MFRESID`
-amplitude exceeds 0.3 of the line's (test `mf_residual`).
+amplitude exceeds 0.3 of the line's (test `mf_residual`). With the
+default, model-subtracted median the model is not filtered, so `MFRESID`
+is zero and the test passes every line.
 
-The filter takes about 25 s per exposure (twice: data and model) and is
+The filter takes about 25 s per exposure (in `plain` mode twice: data
+and model) and is
 cached in `mfcont_<grism>.fits` (recomputed when the parameters change).
 Its products have the suffix `_mf` (`spec1d_<grism>_mf.fits`,
 `line_candidates_<group>_mf.fits`, `line_limits_<group>_mf.fits`, …), so
-both modes can be kept side by side. `--median-params classic` gives the
-earlier parameters (±35 px, 10 px hole, S/N > 3 mask; issue #9) for
+both modes can be kept side by side. `--median-params plain` and
+`--median-params classic` (the earlier parameters: ±35 px, 10 px hole,
+S/N > 3 mask; issue #9), both on the data itself, are kept for
 comparisons, in a separate output directory.
+
+Against `plain`, on the test exposures with the data-driven star traces,
+the model-subtracted median leaves a residual of 1.5σ instead of 4.4σ
+where the continuum is above 10 DN/s (1–10 DN/s: 1.05σ against 1.22σ), and
+of 400 injected lines confirms 200 instead of 190 (expected S/N 7–10 /
+10–25 / > 25: 61 / 56 / 66 % against 55 / 55 / 64 %), with the same flux
+kept (0.966) and 11 confirmed lines without injections against 10. These
+numbers include the data-driven bright-star traces; how much of the gain
+needs them has not been measured.
 
 **Comparison** (issue #20; `scripts/inject_lines.py`, 400 lines of known
 flux with their sources' own shapes injected into both exposures of the
 test data; same catalogue, same tests):
 
-| | forward model | median, classic (#9) | median, default (#20) |
+| | forward model | median, classic (#9) | median, plain (#20) |
 |---|---|---|---|
 | injected lines confirmed on their source | 188 | 187 | 190 |
 | confirmed at expected S/N 7–10 / 10–25 / > 25 | 57 / 62 / 65 % | 52 / 66 / 64 % | 56 / 65 / 65 % |

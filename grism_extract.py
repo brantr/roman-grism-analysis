@@ -1532,15 +1532,18 @@ def main():
                          "products with suffix _mf; extract also writes the "
                          "forward-model spectra); 'model' subtracts the "
                          "forward-model background and neighbours")
-    ap.add_argument("--median-params", choices=["default", "classic"],
+    ap.add_argument("--median-params",
+                    choices=["default", "plain", "classic"],
                     default="default",
-                    help="running-median parameters: 'default' (issue #20: "
+                    help="running median: 'default' (issue #20 parameters: "
                          "+-40 rows, pass-1 hole +-12, pass-2 mask: per-"
                          "pixel S/N smoothed by 1 px > 2, filled with a "
-                         "+-100-row "
-                         "median) or 'classic' (issue #9: 71 px, 10 px "
-                         "hole, S/N > 3); for comparisons, in a separate "
-                         "output directory")
+                         "+-100-row median; taken of the data minus the "
+                         "forward model, which is added back), 'plain' (the "
+                         "same parameters on the data itself) or 'classic' "
+                         "(issue #9: 71 px, 10 px hole, S/N > 3, on the "
+                         "data); for comparisons, in a separate output "
+                         "directory")
     ap.add_argument("--pad", default="auto",
                     help="detect (issue #15): pad the reference frame so "
                          "that sources off the detector whose spectra or "
@@ -1567,8 +1570,8 @@ def main():
                          "stage shows a progress bar and summary lines, and "
                          "the details go to <outdir>/logs/<step>.log")
     args = ap.parse_args()
-    if args.median_params == "classic":
-        os.environ["ROMANGRISM_MEDIAN"] = "classic"   # read by workers too
+    if args.median_params != "default":
+        os.environ["ROMANGRISM_MEDIAN"] = args.median_params  # read by workers
     global VERBOSE, _TERM
     VERBOSE = args.verbose
     _TERM = sys.stdout
