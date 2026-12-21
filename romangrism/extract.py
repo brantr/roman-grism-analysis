@@ -191,26 +191,34 @@ def resolve_bkg(outdir, bkg="auto"):
 def median_params(kw=None):
     """The running-median parameters in use: the medfilt defaults updated
     with `kw` (or, if kw is None, with the environment variable
-    ROMANGRISM_MEDIAN=classic, set by grism_extract.py --median-params)."""
+    ROMANGRISM_MEDIAN=plain|classic, set by grism_extract.py
+    --median-params). model=1 (default): the running median is taken of
+    the data minus the forward model, which is added back to the
+    continuum; model=0 (plain, classic): of the data itself."""
     from . import medfilt as mf
     par = dict(size=mf.SIZE, hole=mf.HOLE, sn=mf.SN, smooth=mf.SMOOTH,
-               fill=mf.FILL, hole2=mf.HOLE2, alg=mf.ALG)
-    if kw is None and os.environ.get("ROMANGRISM_MEDIAN") == "classic":
-        kw = mf.CLASSIC
+               fill=mf.FILL, hole2=mf.HOLE2, alg=mf.ALG, model=1)
+    if kw is None:
+        kw = dict(plain=dict(model=0), classic=dict(mf.CLASSIC, model=0)
+                  ).get(os.environ.get("ROMANGRISM_MEDIAN"))
     par.update(kw or {})
     return par
 
 
 _MF_KEYS = dict(alg="MFALG", size="MFSIZE", hole="MFHOLE", sn="MFSN",
                 smooth="MFSMOOTH",
-                fill="MFFILL", hole2="MFHOLE2")
+                fill="MFFILL", hole2="MFHOLE2", model="MFMODEL")
 
 
 def median_background(p, name, outdir="outputs", g=None, verbose=True,
-                      **kw):
+                      model=None, **kw):
     """Running-median continuum image of a grism exposure (issues #9, #20),
     cached as mfcont_<name>.fits (recomputed when the cached image was made
-    with other parameters). Returns float32 image."""
+    with other parameters). With the parameter model=1, `model` (the
+    forward model and its background) is subtracted before the median and
+    added back: the median then follows only what the model leaves, and
+    the trace ends and sharp features it models are not smeared. Returns
+    float32 image."""
     from astropy.io import fits
 
     from . import medfilt as mf
@@ -228,8 +236,11 @@ def median_background(p, name, outdir="outputs", g=None, verbose=True,
               f"{par['hole']} px; pass 2: S/N > {par['sn']} after "
               f"{par['smooth']} px smoothing, fill {par['fill']} px, hole "
               f"{par['hole2']} px)...")
-    cont, line = mf.median_continuum(g.data, g.err,
-                                     g.bad | ~np.isfinite(g.data), **par)
+    M = model if par["model"] else 0.0
+    cont, line = mf.median_continuum(
+        g.data - M, g.err, g.bad | ~np.isfinite(g.data),
+        **{k: v for k, v in par.items() if k != "model"})
+    cont = cont + M
     h = fits.Header()
     h["MFSIZE"] = (par["size"], "running-median length [px]")
     h["MFHOLE"] = (par["hole"], "pass-1 central hole [px]")
@@ -238,6 +249,7 @@ def median_background(p, name, outdir="outputs", g=None, verbose=True,
     h["MFFILL"] = (par["fill"], "masked pixels filled: median length [px]")
     h["MFHOLE2"] = (par["hole2"], "pass-2 central hole [px]")
     h["MFALG"] = (par["alg"], "pass-2 mask: 2 smoothed pixel S/N, 1 old")
+    h["MFMODEL"] = (par["model"], "1: median of data - forward model")
     h["NMASK"] = (int(line.sum()), "pixels masked in the 2nd pass")
     fits.PrimaryHDU(cont.astype(np.float32), header=h).writeto(
         path, overwrite=True)
@@ -265,8 +277,12 @@ def median_model_residual(p, name, fm, g, outdir="outputs", verbose=True):
         print(f"  {name}: running median of the forward model...")
     M = np.asarray(fm.image, np.float32)
     bad = g.bad | ~np.isfinite(g.data)
-    cont, _ = mf.median_continuum(M, g.err, bad, **par)
-    R = np.where(bad, 0.0, M - np.nan_to_num(cont)).astype(np.float32)
+    if par["model"]:           # the model is subtracted before the median
+        R = np.zeros_like(M)
+    else:
+        cont, _ = mf.median_continuum(
+            M, g.err, bad, **{k: v for k, v in par.items() if k != "model"})
+        R = np.where(bad, 0.0, M - np.nan_to_num(cont)).astype(np.float32)
     h = fits.Header()
     for n, k in _MF_KEYS.items():
         h[k] = par[n]
@@ -313,7 +329,8 @@ def run(p, name, outdir="outputs", idx=None, verbose=True, bkg_mode="model"):
     median = bkg_mode == "median"
     if median:
         bkg = np.nan_to_num(median_background(p, name, outdir, g=g,
-                                              verbose=verbose))
+                                              verbose=verbose,
+                                              model=fm.image + bkg))
         mfres = median_model_residual(p, name, fm, g, outdir, verbose)
     t = fm.t
     n = len(t)
