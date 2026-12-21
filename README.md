@@ -541,7 +541,9 @@ with fitted ones:
 - **V patterns.** At each star whose zeroth order is brighter than
   1000 DN/s, and at each V pattern from a star outside the field (where
   its arms intersect), the column of symmetry is found by mirror
-  correlation. The model is the pattern's own symmetric part: each pixel
+  correlation (within ±12 px, searched again from the edge of that range
+  while the best shift lies on it: the detected position of a pattern
+  from outside the field can be further off). The model is the pattern's own symmetric part: each pixel
   and its mirror image, the smaller of the two (light on one side only,
   such as other sources, is not part of it), smoothed by a 2 px Gaussian.
   The footprint is where this, smoothed by another 4 px, exceeds 3σ, with

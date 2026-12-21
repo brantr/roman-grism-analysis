@@ -384,21 +384,28 @@ def _add_piece(img, arr, x0, y0, sign=1.0):
         img[a0:a1, b0:b1] += sign * arr[a0 - y0:a1 - y0, b0 - x0:b1 - x0]
 
 
-def refine_axis(Rv, err, bad, v, search=12):
+def refine_axis(Rv, err, bad, v, search=12, nmax=10):
     """Column of symmetry: the shift (+-search px) maximising the
-    correlation of the cutout with its mirror image."""
+    correlation of the cutout with its mirror image, searched again from
+    the edge while the best shift is at the edge of the range (the
+    detected position of an out-of-field pattern can be > `search` off)."""
     xc, yc = int(round(v["x"])), int(round(v["y"]))
-    best = (-np.inf, 0)
-    for dx in range(-search, search + 1):
-        c, ok = _cut(Rv, xc + dx, yc, (-400, 400), 400)
-        b, _ = _cut(bad.astype(np.float32), xc + dx, yc, (-400, 400), 400)
-        e, _ = _cut(err, xc + dx, yc, (-400, 400), 400)
-        z = np.where(ok & (b == 0), c / np.where(e > 0, e, np.inf), 0.0)
-        z = np.clip(z, -5, 50)
-        sc = float((z * z[:, ::-1]).sum())
-        if sc > best[0]:
-            best = (sc, dx)
-    return float(xc + best[1])
+    for _ in range(nmax):
+        best = (-np.inf, 0)
+        for dx in range(-search, search + 1):
+            c, ok = _cut(Rv, xc + dx, yc, (-400, 400), 400)
+            b, _ = _cut(bad.astype(np.float32), xc + dx, yc, (-400, 400),
+                        400)
+            e, _ = _cut(err, xc + dx, yc, (-400, 400), 400)
+            z = np.where(ok & (b == 0), c / np.where(e > 0, e, np.inf), 0.0)
+            z = np.clip(z, -5, 50)
+            sc = float((z * z[:, ::-1]).sum())
+            if sc > best[0]:
+                best = (sc, dx)
+        xc += best[1]
+        if abs(best[1]) < search:
+            break
+    return float(xc)
 
 
 def fit_v(Rw, err, bad, T, foot, apex, search=(3, 3)):
