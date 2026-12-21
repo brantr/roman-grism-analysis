@@ -154,18 +154,49 @@ def empirical_psf(ref_sub, t, size=41, nmax=40):
     return psf / psf.sum(), len(stack)
 
 
-def source_stamp(i, t, segm, ref_sub, psf, saturated):
-    """(stamp normalised to sum 1, x0, y0) for source index i."""
+def source_stamp(i, t, segm, ref_sub, psf, saturated, satmask=None,
+                 grow=2, ring=4):
+    """(stamp normalised to sum 1, x0, y0) for source index i.
+
+    Saturated sources: with `satmask` (saturated pixels of the reference
+    image), the stamp is the source's own segment, as for any other
+    source, with only the saturated core (grown by `grow` px) replaced by
+    the empirical PSF, centred on each saturated blob and scaled to the
+    unsaturated pixels in a `ring` px band around it; so the halo and any
+    light outside the PSF stamp stay in the model. Without `satmask`, or if
+    no unsaturated ring is left, the PSF stamp replaces the whole source."""
+    from scipy.ndimage import binary_dilation, label
+    y0, y1 = int(t["bbox_ymin"][i]), int(t["bbox_ymax"][i]) + 1
+    x0, x1 = int(t["bbox_xmin"][i]), int(t["bbox_xmax"][i]) + 1
+    lab = int(t["id"][i])
+    seg = segm[y0:y1, x0:x1] == lab
+    s = np.clip(np.where(seg, np.nan_to_num(ref_sub[y0:y1, x0:x1]), 0.0),
+                0, None)
+    if saturated and satmask is not None:
+        cores, n = label(binary_dilation(satmask[y0:y1, x0:x1] & seg,
+                                         iterations=grow))
+        h = psf.shape[0] // 2
+        for k in range(1, n + 1):           # one PSF per saturated blob
+            core = cores == k
+            band = binary_dilation(core, iterations=ring) & ~core & seg & (
+                cores == 0)
+            yy, xx = np.nonzero(core)
+            yc, xc = int(round(yy.mean())), int(round(xx.mean()))
+            P = np.zeros(s.shape)
+            ya, yb = max(yc - h, 0), min(yc + h + 1, s.shape[0])
+            xa, xb = max(xc - h, 0), min(xc + h + 1, s.shape[1])
+            P[ya:yb, xa:xb] = psf[ya - yc + h:yb - yc + h,
+                                  xa - xc + h:xb - xc + h]
+            den = float(np.sum(P[band] ** 2))
+            if band.sum() > 10 and den > 0:
+                s = np.where(core, max(np.sum(s[band] * P[band]) / den, 0)
+                             * P, s)
+        if n and s.sum() > 0:
+            return s / s.sum(), x0, y0
     if saturated:
         h = psf.shape[0] // 2
         xr, yr = ref_xy(t[i:i + 1])
         return psf, int(round(xr[0])) - h, int(round(yr[0])) - h
-    y0, y1 = int(t["bbox_ymin"][i]), int(t["bbox_ymax"][i]) + 1
-    x0, x1 = int(t["bbox_xmin"][i]), int(t["bbox_xmax"][i]) + 1
-    lab = int(t["id"][i])
-    s = np.where(segm[y0:y1, x0:x1] == lab,
-                 np.nan_to_num(ref_sub[y0:y1, x0:x1]), 0.0)
-    s = np.clip(s, 0, None)
     tot = s.sum()
     if tot <= 0:
         return None
@@ -177,6 +208,7 @@ def source_stamp(i, t, segm, ref_sub, psf, saturated):
 # core grows ~ lambda; sigma_extra = SIGMA0 * sqrt((lambda/1.06um)^2 - 1),
 # measured from bright-star traces (docs/findings.md)
 SIGMA0_PX = 0.44
+LANCZOS_A = 3          # taps on each side of the sub-pixel trace shift
 LAMBDA_REF_A = 10600.0
 
 
@@ -206,19 +238,24 @@ def dispersion_kernel(counts, dx, tilt, lo, lam=None, sigma0=SIGMA0_PX,
                                        None))
     else:
         sig = np.zeros(nrow + 1)
-    hw = int(np.ceil(3 * sig.max())) + 1
+    hw = max(int(np.ceil(3 * sig.max())) + 1, LANCZOS_A)
     kx0 = int(np.floor(xoff.min())) - hw
     width = int(np.floor(xoff.max())) - kx0 + hw + 2
     cols = np.arange(width) + kx0                      # column offsets
-    # pixel-integrated Gaussian (or 2-tap linear when sig ~ 0)
+    # pixel-integrated Gaussian, or, when sig ~ 0, a Lanczos sub-pixel shift
+    # (linear 2-tap interpolation would blur the core by up to 0.5 px rms)
     K = np.zeros((nrow + 1, width))
     small = sig < 0.15
     rows = np.arange(nrow + 1)
     if small.any():
         xi = np.floor(xoff[small]).astype(int) - kx0
         fx = xoff[small] - np.floor(xoff[small])
-        K[rows[small], xi] += c[small] * (1 - fx)
-        K[rows[small], xi + 1] += c[small] * fx
+        taps = np.arange(1 - LANCZOS_A, LANCZOS_A + 1)
+        w = np.sinc(taps[None, :] - fx[:, None]) * np.sinc(
+            (taps[None, :] - fx[:, None]) / LANCZOS_A)
+        w /= w.sum(1, keepdims=True)
+        for k, tp in enumerate(taps):
+            K[rows[small], xi + tp] += c[small] * w[:, k]
     if (~small).any():
         from scipy.special import erf
         xo = xoff[~small][:, None]
@@ -254,7 +291,7 @@ SHAPE_SNR_MIN = {1: 30.0, 3: 100.0}
 class ForwardModel:
     def __init__(self, t, segm, ref_sub, models, jy_per_dn, lam_blue_A,
                  thr, ratio=None, shape=(4088, 4088), zeroth=None, geo=None,
-                 resp=None, psf_grid=None, psf_ref="measured"):
+                 resp=None, psf_grid=None, psf_ref="measured", satmask=None):
         """geo: geometry.Geometry (default: legacy, from `models` and
         `lam_blue_A`); resp: f(lambda) -> DN/s per A per flam (default: the
         in-flight response with the official geometry, else pre-flight).
@@ -270,6 +307,7 @@ class ForwardModel:
         self.t = t
         self.segm = segm
         self.ref_sub = ref_sub
+        self.satmask = satmask        # saturated pixels of the reference
         self.models = models
         self.shape = shape
         # the empirical PSF replaces a source's own stamp only where that
@@ -339,7 +377,7 @@ class ForwardModel:
         """List of (array, x0, y0) pieces for source i at unit scale:
         the first-order trace and (if modelled) the zeroth-order image."""
         st = source_stamp(i, self.t, self.segm, self.ref_sub, self.psf,
-                          bool(self.sat[i]))
+                          bool(self.sat[i]), self.satmask)
         if st is None:
             return []
         stamp, sx0, sy0 = st
@@ -728,7 +766,8 @@ def run(p, name, outdir="outputs", nrefine=400, ratio=None, niter=2,
     psf_ref = os.environ.get("ROMANGRISM_PSF_REF", "measured")
     fm = ForwardModel(t, segm, ref_sub, models, jy, lam_blue, thr,
                       ratio=ratio, zeroth=zeroth, geo=geo,
-                      psf_grid=psf_grid, psf_ref=psf_ref)
+                      psf_grid=psf_grid, psf_ref=psf_ref,
+                      satmask=ref.saturated | ~np.isfinite(ref.data))
     ratio = fm.ratio
     tot = fm.counts.sum(1)
     bright = np.argsort(-tot)[:nrefine]
@@ -769,6 +808,13 @@ def run(p, name, outdir="outputs", nrefine=400, ratio=None, niter=2,
                   f"{np.std(res):.4f} (sky rms {sky_rms:.4f}); "
                   f"median bright scale "
                   f"{np.median(fm.scale[refine]):.3f}")
+    point = tr.point_like(t, include_saturated=True)
+    stars = refine[point[refine] & (fm.sat[refine] | (
+        tot[refine] * fm.scale[refine] > STAR_MIN_COUNTS))]
+    starfix = star_traces(fm, data, bkg, ivar, stars)
+    fm.image += starfix
+    if verbose:
+        print(f"  data-driven traces for {len(stars)} bright stars")
     resid = data - bkg - fm.image
 
     hdr = fits.Header()
@@ -798,6 +844,7 @@ def run(p, name, outdir="outputs", nrefine=400, ratio=None, niter=2,
         fits.ImageHDU(bkg.astype(np.float32), name="BACKGROUND"),
         fits.ImageHDU(resid.astype(np.float32), name="RESIDUAL"),
         fits.ImageHDU(mask.astype(np.uint8), name="MASK"),
+        fits.ImageHDU(starfix, name="STARFIX"),
     ])
     hdul.writeto(os.path.join(outdir, f"fmodel_{name}.fits"), overwrite=True)
     t["fm_scale"] = fm.scale
@@ -823,6 +870,86 @@ def run(p, name, outdir="outputs", nrefine=400, ratio=None, niter=2,
               f"{np.sum(con > 0.5)} with contam_ratio > 0.5; "
               f"{len(feats)} unmodelled trace-like features")
     return fm, data, bkg, resid, mask, refine
+
+
+# ------------------------------------------------- bright-star traces
+STAR_MIN_COUNTS = 1e4    # DN/s: point-like sources this bright, or saturated,
+                         # get a data-driven first-order trace
+
+
+def star_traces(fm, data, bkg, ivar, idx, half=25, smooth=41, niter=3,
+                clip=5.0, sys=0.02):
+    """Data-driven first-order traces of bright stars (optimal-extraction
+    profile, Horne 1986), replacing their stamp-based models, which a
+    saturated or undersampled direct image cannot get right to better than
+    ~10 %. Stars whose traces overlap (centres within `half` / 2 columns
+    over common rows) are fitted together, as one profile holding all their
+    cores. For each star or group (brightest first), in a box of rows along
+    the traces and columns within `half` of the trace centres: the data
+    minus background and every other source's model; a cross-dispersion
+    profile per detector column, the normalised data median-smoothed over
+    `smooth` rows; the spectrum, row by row, its weighted least-squares
+    amplitude (the stamp model's where a row has too few usable pixels, and
+    at most 3x its peak). Pixels where other sources' models are
+    significant, and > `clip` sigma outliers (cosmic rays, neighbours'
+    lines; the noise includes a fraction `sys` of the model, so a bright
+    core is not clipped for a small profile error), are left out of the
+    fit. Returns the image to add to fm.image
+    (data-driven minus stamp model)."""
+    from scipy.ndimage import median_filter
+
+    from .geometry import RP_VALID
+    fix = np.zeros(fm.shape, np.float32)
+    ny, nx = fm.shape
+    rp = np.arange(*RP_VALID)
+    rows = {i: fm.geo.y[i] + fm.geo.lo[i] + rp for i in idx}
+    xc = {i: fm.geo.x_at_row(i, rows[i]) + fm.xshift[i] for i in idx}
+    groups = []
+    for i in idx:
+        for gr in groups:
+            j = gr[0]
+            common = (rows[i] >= rows[j][0]) & (rows[i] <= rows[j][-1])
+            if common.mean() > 0.5 and np.median(np.abs(
+                    xc[i][common] - fm.geo.x_at_row(j, rows[i][common])
+                    - fm.xshift[j])) < half / 2:
+                gr.append(i)
+                break
+        else:
+            groups.append([i])
+    for gr in groups:
+        r0 = max(int(min(rows[i][0] for i in gr)), 0)
+        r1 = min(int(max(rows[i][-1] for i in gr)) + 1, ny)
+        c0 = max(int(np.floor(min(xc[i].min() for i in gr))) - half, 0)
+        c1 = min(int(np.ceil(max(xc[i].max() for i in gr))) + half + 1, nx)
+        if r1 - r0 < smooth or c1 - c0 < 2 * half:
+            continue
+        box = (slice(r0, r1), slice(c0, c1))
+        own = np.zeros((r1 - r0, c1 - c0), np.float32)
+        for i in gr:
+            arr, x0, y0 = fm.source_image(i)[0]
+            add_to_image(own, fm.scale[i] * arr, x0 - c0, y0 - r0)
+        others = fm.image[box] + fix[box] - own
+        D = data[box] - bkg[box] - others
+        w0 = ivar[box] * ~((others > 0.3 * np.clip(own, 0, None))
+                           & (others ** 2 * ivar[box] > 9))
+        w, M = w0, own
+        for _ in range(niter):
+            F = np.where(w > 0, D, M)
+            P = median_filter(F / np.maximum(F.sum(1, keepdims=True), 1e-6),
+                              (smooth, 1), mode="nearest")
+            P = np.clip(P, 0, None)
+            P /= np.maximum(P.sum(1, keepdims=True), 1e-12)
+            den = (P ** 2 * w).sum(1)
+            fit = den > 0.1 * np.median(den[den > 0]) if np.any(den > 0) \
+                else den > 0
+            f = np.where(fit, (P * D * w).sum(1) / np.maximum(den, 1e-30),
+                         own.sum(1))
+            f = np.clip(f, 0, 3 * max(own.sum(1).max(), 0))
+            M = f[:, None] * P
+            w = w0 * ((D - M) ** 2 * w0 <= clip ** 2 * (
+                1 + (sys * M) ** 2 * w0))
+        fix[box] += M - own
+    return fix
 
 
 # ---------------------------------------------------------- diagnostics

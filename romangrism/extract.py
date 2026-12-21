@@ -62,7 +62,8 @@ def load_model(p, name, outdir="outputs", features=True):
                          ratio=float(fmh.get("RATIO", 1.0 if geo.official
                                              else 0.95)),
                          zeroth=zeroth, geo=geo, psf_grid=psf_grid,
-                         psf_ref=fmh.get("PSFREF", "measured"))
+                         psf_ref=fmh.get("PSFREF", "measured"),
+                         satmask=ref.saturated | ~np.isfinite(ref.data))
     fm.scale = np.asarray(t["fm_scale"], float)
     fm.xshift = np.asarray(t["fm_xshift"], float)
     if "fm_shape" in t.colnames:          # bright-source shape fits (#18)
@@ -70,6 +71,9 @@ def load_model(p, name, outdir="outputs", features=True):
         for i in np.where(np.any(sh != 0, axis=1))[0]:
             fm.set_shape(i, sh[i])
     fm.build()
+    fmf = fits.open(os.path.join(outdir, f"fmodel_{name}.fits"))
+    if "STARFIX" in fmf:                  # data-driven bright-star traces
+        fm.image += fmf["STARFIX"].data
     g = rio.load(p["grism"]["path"])
     if features:
         from . import features as ft

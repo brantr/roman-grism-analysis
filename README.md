@@ -486,7 +486,27 @@ Gauss–Seidel passes, together with:
   bandpass. On the test exposures about 105 sources take order 3 and 165
   order 1. The coefficients are kept in `sources_<grism>.fits`
   (`fm_shape`, `fm_shape_order`), so extraction and the GUI rebuild the
-  same model.
+  same model;
+- for bright stars (point-like and saturated, or > 10⁴ DN/s in the grism),
+  a data-driven first-order trace in place of the stamp-based one, which
+  an undersampled or saturated direct image cannot get right to better
+  than ~10 %: a cross-dispersion profile per detector column, the data
+  (minus background and every other source) normalised row by row and
+  median-smoothed over 41 rows, times a spectrum fitted row by row by
+  weighted least squares, iterated three times with > 5σ outliers left
+  out (Horne 1986). Stars whose traces overlap are fitted together. The
+  difference from the stamp model is kept as the `STARFIX` extension of
+  `fmodel_<grism>.fits`, which extraction and the GUI add back. 84 stars
+  on a test exposure; the residual on pixels where the model is 1–10 DN/s
+  drops from 3.9σ to 1.1σ (rms over the noise), and above 10 DN/s from
+  16.6σ to 1.6σ.
+
+Saturated sources keep their own segment as the stamp, with only each
+saturated core (pixels flagged saturated or NaN in the reference image)
+replaced by the empirical PSF scaled to the unsaturated ring around it, so
+the halo stays in the model. Sub-pixel trace positions are placed with a
+Lanczos-3 kernel rather than linear interpolation, which blurred
+undersampled cores by up to 0.5 px.
 
   It absorbs what is left of the SED and flux-calibration shape error: on
   the ~48 bright traces per exposure (above 5 DN/s per row), the smooth part
