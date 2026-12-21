@@ -515,6 +515,9 @@ def fit_exposure(p, name, outdir="outputs", log=print):
         dy0 = (float(load_json(zf)["dy"]["coef"][0]) if os.path.exists(zf)
                else -1384.0)
         Zs = af.zeroth_suspects(R, err, bad, feats, dy0, M=fm.image)
+        Zs = af.mark_covered_parents(
+            Zs, p, outdir, load_json(zf) if os.path.exists(zf) else None,
+            dy0)
         if len(Zs):
             Zs = Zs[np.asarray(Zs["out_of_field"], bool)]
         # the suspect's peak row -> the template's reference position

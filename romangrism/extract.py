@@ -325,7 +325,10 @@ def run(p, name, outdir="outputs", idx=None, verbose=True, bkg_mode="model"):
             "FLAM", "FLAM_ERR", "FLAM_MODEL", "SIDEBAND", "SIDEBAND_ERR")
            + (("MFRESID",) if median else ())}
     halfw = np.zeros(len(idx), int)
+    sci = tr.is_science(t)
     for k, i in enumerate(idx):
+        if not sci[i]:
+            continue          # contaminant only (issue #15): no spectrum
         c = cutout(fm, i, data, bkg, err, bad, subtract_contam=not median)
         if c is None:
             continue

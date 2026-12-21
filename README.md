@@ -208,6 +208,83 @@ summary of all the exposures: filters, detector, roll, pointing offsets.
 Dithers are handled here: the WCS takes care of offsets between exposures,
 and nothing downstream assumes the exposures are aligned.
 
+#### Sources outside the detector (issue #15)
+
+Sources just off the detector still put light on it. The first order of a
+source up to about 570 rows above or 440 rows below the field lands on the
+detector, and so does the zeroth order of a source up to about 1400 rows
+above it (the zeroth order falls 1365-1404 rows below its source). These
+offsets come from the official optical model (order 1, 0.95-1.95 µm) and
+from the zeroth-order fits of `calibrate`. Uncatalogued, such sources leave
+unmodelled traces and zeroth orders in the residual.
+
+`detect` therefore pads the reference frame (`--pad auto`, the default) by
+up to 1444 px above, 479 px below, 45 px left and 138 px right of the
+detector, rounded up to whole 64-px background boxes. The padding is filled
+from direct imaging that covers it:
+
+- the group's own exposures, where dithers reach past the detector edge;
+- **context exposures**: direct exposures of other detectors at the same
+  roll in `--input`, and any exposures in a `--context` folder (for example
+  a neighbouring pointing). Context exposures only fill pixels that the
+  group's own exposures leave uncovered (map `NCTX` in
+  `direct_<group>_<filter>.fits`; `NEXP` counts the group's own exposures).
+
+Each pad is trimmed to the imaging there is, and a pad narrower than 32 px
+is dropped. With no context imaging (as in the test field) the frame stays
+the detector and every product is as before. `--pad none` turns padding
+off; `--pad T,B,L,R` sets the pads in pixels, and a trailing `!` keeps them
+even where nothing covers them.
+
+The catalog column `coverage` says where each source sits: `own` (the
+group's imaging; a science target) or `context` (context imaging only). A
+`context` source is a **contaminant only**: it is modelled in `model` and
+`features`, but not used to calibrate (`trace`, `calibrate`), not extracted
+(its `spec1d` rows stay empty) and not searched for lines. `x_ref`,
+`y_ref` are pixels of the padded frame; the reference detector's pixel 0
+is frame pixel (`PADX0`, `PADY0`), recorded in the catalog and coadd
+headers.
+
+`features` and `lines` flag a compact residual as the zeroth order of a
+source outside the field only if the place that source would be is not
+covered by any direct imaging. Where it is covered, the source is in the
+catalog and its zeroth order is modelled.
+
+**Test (cropped catalog).** The test field has no imaging beyond the
+detector, so the padding was tested by cropping. Copies of the direct
+exposures were made with the top 1100 and bottom 400 rows flagged
+`DO_NOT_USE` (`scripts/crop_direct.py`), and the uncropped exposures were
+given as `--context`. The
+science region is then rows 400-2988. The crop takes out of the catalog
+the sources whose first orders reach rows 400-840 and 2415-2988 and whose
+zeroth orders land in rows 1600-2415. Results in the science region,
+against the uncropped run:
+
+| run | sources | median \|R\|/σ, % > 5σ (all / zeroth band) | confirmed lines |
+|---|---|---|---|
+| full catalog (main) | 7125 | 0.695, 0.067 % / 0.695, 0.115 % | 5 |
+| cropped, no padding | 4464 | 0.697, 0.164 % / 0.696, 0.129 % | 13 (3 of the 5, and 10 spurious) |
+| cropped + context padding | 4458 science + 2672 context | 0.695, 0.067 % / 0.695, 0.115 % | 5 (the same 5) |
+| full, forced empty pads | 7127 | 0.695, 0.067 % / 0.695, 0.115 % | 10 of 10 over the whole field |
+
+Without padding, the uncatalogued sources' traces raise the fraction of
+> 5σ residual pixels 2.4-fold (6-fold in rows 2415-2988, reached by the
+top band's first orders), and the line search turns their light into 10
+spurious lines while losing 2 real ones. With the context padding, 4449 of
+the 4458 science sources match the
+uncropped run, and their forward-model scales agree (median difference
+0, 99th percentile 4.6 %). The forced-pad run checks the bookkeeping: on
+a 4344 × 6072 frame, with no imaging in the pads, it finds the same 10 lines
+as the unpadded run, within 0.3 Å. Its catalog differs only near the edges
+(7127 against 7125 sources), where the background mesh sees empty pads
+instead of the detector edge.
+
+Positions in the padding are mapped through the reference exposure's WCS,
+extrapolated (by up to ~1400 px for the zeroth-order band). The official
+optical model gives their trace geometry, and it is defined over the whole
+focal plane. The zeroth-order offsets are linear fits over the detector,
+extrapolated there too. Imaging of a neighbouring detector would test both.
+
 ### 2. `trace` – where each spectrum falls
 
 (`romangrism/trace.py`, `romangrism/optmodel.py`, `romangrism/geometry.py`)
@@ -1446,6 +1523,9 @@ detector + grism exposure (e.g. `wfi01_g0007`).
 - **Photo-z from four near-infrared bands is weak.** Without optical data,
   faint galaxies get p(z) about ±0.85 wide. The p(z) are calibrated, but a
   single photo-z value should not be used on its own.
+- **Sources off the detector** are catalogued only where direct imaging
+  covers them (issue #15; context exposures fill the padded frame). The
+  test field has none, so its padding was tested by cropping.
 - **Data coverage.** Tested on one detector and roll. Multi-roll data are
   grouped separately; combining rolls is future work.
 
