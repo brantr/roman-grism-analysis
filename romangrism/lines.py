@@ -378,6 +378,27 @@ def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0,
                                   err=g.err, diffuse=Ldiff))
             c["coverage"] = line_coverage(A["COVERAGE"][k], c["row"], sg)
             c["halfwidth"] = wk
+            if c.get("forced"):
+                # the residual around the line, inverse-variance weighted,
+                # for `confirm_stack` to measure the shape tests on the
+                # stack of the exposures (`profile_test`'s window)
+                hy = int(np.ceil(4 * sg)) + 10
+                hx = 3 * int(np.ceil(wk)) + 2
+                ys_, xs_ = np.arange(yi - hy, yi + hy + 1), np.arange(
+                    xi - hx, xi + hx + 1)
+                iy = (ys_ >= 0) & (ys_ < ny_det)
+                ix = (xs_ >= 0) & (xs_ < Rm.shape[1])
+                w_, r_, d_ = (np.zeros((len(ys_), len(xs_)), np.float32)
+                              for _ in range(3))
+                sub = np.ix_(ys_[iy], xs_[ix])
+                with nan_ok():
+                    w_[np.ix_(iy, ix)] = np.where(
+                        bad[sub] | ~(g.err[sub] > 0), 0.0,
+                        1.0 / g.err[sub] ** 2)
+                r_[np.ix_(iy, ix)] = Rm[sub] * w_[np.ix_(iy, ix)]
+                if Ldiff is not None:
+                    d_[np.ix_(iy, ix)] = Ldiff[sub] * w_[np.ix_(iy, ix)]
+                c["patch"] = (r_, w_, d_ if Ldiff is not None else None)
             c["artefact"] = art.get(int(A["ID"][k]), "")
             c["feature_dist"] = af.feature_distance(feat, float(x), float(y))
             c["feature_axis"] = af.on_feature_axis(feat, float(x), float(y))
@@ -653,8 +674,12 @@ CONTAM_TESTS = ("sideband", "structure", "contam_feature", "shared",
 
 
 def failed_tests(r, side_snr=3.0, side_ratio=0.3, struct=2.0,
-                 contam_feat=0.15):
-    """Names of the rejection tests a candidate fails ([] = passes)."""
+                 contam_feat=0.15, off_frac=0.4, extra_len=None):
+    """Names of the rejection tests a candidate fails ([] = passes).
+    off_frac: largest offset of the line light from the trace centre, in
+    trace half-widths; extra_len: largest length beyond the source's
+    height (rows; default MAX_EXTRA_LEN)."""
+    extra_len = MAX_EXTRA_LEN if extra_len is None else extra_len
     out = []
     if r["broad"]:
         out.append("broad")
@@ -680,10 +705,10 @@ def failed_tests(r, side_snr=3.0, side_ratio=0.3, struct=2.0,
     if r.get("diffuse_ratio", 0.0) > MAX_DIFFUSE_RATIO:
         out.append("diffuse")
     if r.get("near_zeroth") or (
-            r.get("extent_len", 0) - r.get("src_h", np.inf) > MAX_EXTRA_LEN
+            r.get("extent_len", 0) - r.get("src_h", np.inf) > extra_len
             and r.get("zeroth_zone")):
         out.append("zeroth")
-    elif r.get("extent_len", 0) - r.get("src_h", np.inf) > MAX_EXTRA_LEN:
+    elif r.get("extent_len", 0) - r.get("src_h", np.inf) > extra_len:
         out.append("elongated")
     # near a very bright unexplained feature (a saturated star's spikes,
     # ghosts and their echoes) a line must be clearly this source's: not
@@ -694,7 +719,8 @@ def failed_tests(r, side_snr=3.0, side_ratio=0.3, struct=2.0,
     of = r.get("own_frac", 1.0)
     fdx = abs(r.get("feat_x", r.get("xdet", 0.0)) - r.get("xdet", 0.0))
     if not (np.isfinite(of) and of >= MIN_OWN_FRAC and np.isfinite(fdx)
-            and fdx <= max(SHARED_OWN_PX, 0.4 * r.get("halfwidth", 0.0))):
+            and fdx <= max(SHARED_OWN_PX,
+                           off_frac * r.get("halfwidth", 0.0))):
         out.append("off_trace")
     return out
 
@@ -1048,7 +1074,15 @@ def line_table(rows):
 # that need the line to be visible in a single exposure (counted only where
 # it is, S/N >= STACK_EXP_SNR)
 SPECTRUM_TESTS = ("broad", "sideband", "contam_feature", "mf_residual")
-LIGHT_TESTS = ("off_trace", "elongated", "fragment", "shared")
+LIGHT_TESTS = ("fragment", "shared")
+# tests of where the line light sits, measured on the stack of the
+# exposures' residual images around the line (`confirm_stack`)
+STACK_SHAPE_TESTS = ("off_trace", "elongated", "diffuse")
+# their limits on the stack: a stack shows a line's offset from the trace
+# centre (a clump, a trace error) and its faint wings, which one noisy
+# exposure does not; crossing traces still lie further out (7 exposures of
+# WFI01, inspected by eye)
+STACK_SHAPE_LIM = dict(off_frac=0.8, extra_len=7)
 STACK_EXP_SNR = 3.0
 STACK_PASS_FRAC = 0.5  # fraction of the covering exposures that must pass
 STACK_CHI2_P = 1e-3    # line fluxes of the exposures inconsistent with
@@ -1163,7 +1197,30 @@ def confirm_stack(stack, found, names, nsig=5.0):
                                         side_snr=3.0 * np.sqrt(len(cl)))
                     if f in SPECTRUM_TESTS]:
                 continue
-            ok = [not [f for f in failed_tests(r) if f not in SPECTRUM_TESTS
+            # where the line light sits on the detector (off_trace,
+            # elongated, diffuse), measured on the stack of the exposures'
+            # residuals around it: a faint line is too noisy in each one
+            r0 = cl[0][1]
+            num, wsum, dif = (sum(r["patch"][j] for _, r in cl)
+                              if r0["patch"][j] is not None else None
+                              for j in range(3))
+            with nan_ok():
+                shape = profile_test(
+                    np.where(wsum > 0, num / wsum, 0.0), wsum <= 0,
+                    float(num.shape[1] // 2), float(num.shape[0] // 2),
+                    r0["sig"], r0["halfwidth"], err=1.0 / np.sqrt(wsum),
+                    diffuse=None if dif is None else np.where(
+                        wsum > 0, dif / wsum, 0.0))
+            shape = {k: v for k, v in shape.items() if k in (
+                "own_frac", "line_offset", "feat_x", "extent_len",
+                "diffuse_ratio")}
+            shape["xdet"] = float(num.shape[1] // 2)
+            if [f for f in failed_tests(dict(r0, **shape), **STACK_SHAPE_LIM)
+                    if f in STACK_SHAPE_TESTS]:
+                continue
+            ok = [not [f for f in failed_tests(dict(r, **shape),
+                                               **STACK_SHAPE_LIM)
+                       if f not in SPECTRUM_TESTS + STACK_SHAPE_TESTS
                        and (f not in LIGHT_TESTS
                             or r["snr"] >= STACK_EXP_SNR)]
                   for _, r in cl]
@@ -1192,6 +1249,8 @@ def confirm_stack(stack, found, names, nsig=5.0):
             row = line_row(sid, cl, found, names, id2k, t0, star_mask,
                            snr_line=c["snr"])
             row["wave"] = float(c["wave"])
+            row["own_frac"] = float(shape.get("own_frac", np.nan))
+            row["line_offset"] = float(shape.get("line_offset", np.nan))
             row["outlier_exposure"] = ",".join(
                 names[e] for (e, _), u in zip(cl, use) if not u)
             rows.append(row)
