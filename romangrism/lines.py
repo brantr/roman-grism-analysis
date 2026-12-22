@@ -9,7 +9,7 @@ confirmed; candidates at the position of another source's zeroth order
 are flagged.
 """
 import numpy as np
-from .util import load_json
+from .util import load_json, nan_ok
 from scipy.ndimage import median_filter
 
 # vacuum rest wavelengths (Angstrom)
@@ -54,8 +54,10 @@ def matched_filter(flux, err, cont, sigma_rows):
 def find_lines(wave, flux, err, sigma_rows=1.5, nsig=5.0, edge_A=150.0,
                lam_range=(10000.0, 19300.0), min_sep_rows=6,
                side=None, side_err=None, broad_factor=4.0, contam=None,
-               empirical=True, mfresid=None):
-    """Line candidates. If sideband spectra are given, each candidate also
+               empirical=True, mfresid=None, rows=None):
+    """Line candidates. With `rows`, the same quantities are evaluated at
+    those rows instead, whatever their S/N (a line found in the stack,
+    measured in one exposure). If sideband spectra are given, each candidate also
     gets the sideband S/N at its position (`side_snr`) and the ratio of
     sideband to line amplitude; `broad` marks features more significant
     with a kernel `broad_factor` x wider (not line-like).
@@ -97,14 +99,22 @@ def find_lines(wave, flux, err, sigma_rows=1.5, nsig=5.0, edge_A=150.0,
           & (wave > lam_range[0] + edge_A) & (wave < lam_range[1] - edge_A))
     s = np.where(ok, snr, -np.inf)
     out = []
-    for j in np.argsort(-s):
-        if s[j] < nsig:
+    for j in (np.argsort(-s) if rows is None else rows):
+        if rows is not None and not np.isfinite(s[j]):
+            continue
+        if rows is None and s[j] < nsig:
             break
-        if any(abs(j - o["row"]) < min_sep_rows for o in out):
+        if rows is None and any(abs(j - o["row"]) < min_sep_rows
+                                for o in out):
+            continue
+        # a peak, not the wing of a stronger line beyond min_sep_rows
+        # (its centroid would also be extrapolated far off)
+        if rows is None and ((j > 0 and s[j - 1] > s[j]) or (
+                j < len(s) - 1 and s[j + 1] > s[j])):
             continue
         # sub-row centroid from the S/N peak
-        if 0 < j < len(s) - 1 and np.isfinite(s[j - 1]) and np.isfinite(
-                s[j + 1]):
+        if rows is None and 0 < j < len(s) - 1 and np.isfinite(
+                s[j - 1]) and np.isfinite(s[j + 1]):
             d = s[j - 1] - 2 * s[j] + s[j + 1]
             dj = 0.5 * (s[j - 1] - s[j + 1]) / d if d != 0 else 0.0
         else:
@@ -238,10 +248,12 @@ def trace_xy(t, i, geo, rprime, xshift=0.0):
 
 # ---------------------------------------------------------------- driver
 def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0,
-                    suffix=""):
+                    suffix="", forced=None):
     """Line candidates in one exposure, with all rejection diagnostics.
     suffix "" uses the forward-model spectra; "_mf" the median-filter ones
-    (and the median-filter residual for the structure map)."""
+    (and the median-filter residual for the structure map). forced:
+    {source ID: [wavelength, ...]} of lines found in the group's stack
+    (`search_stack`), measured here too whatever their S/N (`forced`)."""
     import os
 
     from astropy.io import fits
@@ -330,14 +342,24 @@ def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0,
     for k in range(len(A)):
         sg = source_sigma_rows(t, k)
         wk = trace_halfwidth(t, k)
-        for c in find_lines(A["WAVE"][k], A["COUNTS"][k], A["COUNTS_ERR"][k],
-                            sigma_rows=sg, nsig=nsig_shared,
-                            side=A["SIDEBAND"][k],
-                            side_err=A["SIDEBAND_ERR"][k],
-                            contam=A["CONTAM"][k], lam_range=lam_range,
-                            edge_A=200.0,
-                            mfresid=(A["MFRESID"][k] if "MFRESID" in
-                                     A.dtype.names else None)):
+        kw = dict(sigma_rows=sg, side=A["SIDEBAND"][k],
+                  side_err=A["SIDEBAND_ERR"][k], contam=A["CONTAM"][k],
+                  lam_range=lam_range, edge_A=200.0,
+                  mfresid=(A["MFRESID"][k] if "MFRESID" in A.dtype.names
+                           else None))
+        cs = find_lines(A["WAVE"][k], A["COUNTS"][k], A["COUNTS_ERR"][k],
+                        nsig=nsig_shared, **kw)
+        # lines found in the group's stack: measured here at their
+        # wavelength, whatever their S/N in this exposure
+        fw = (forced or {}).get(int(A["ID"][k]), [])
+        wv = np.asarray(A["WAVE"][k], float)
+        if fw and np.isfinite(wv).any():
+            at = {int(np.nanargmin(np.abs(wv - w))): w for w in fw}
+            cs += [dict(c, forced=True, stack_wave=at[c["row"]])
+                   for c in find_lines(wv, A["COUNTS"][k],
+                                       A["COUNTS_ERR"][k], rows=list(at),
+                                       **kw)]
+        for c in cs:
             x, y = trace_xy(t, k, mdl, c["row"] - 20,
                             float(t["fm_xshift"][k]))
             xi, yi = int(round(float(x))), int(round(float(y)))
@@ -386,7 +408,7 @@ def search_exposure(p, name, outdir="outputs", nsig=5.0, nsig_shared=4.0,
             res.append(c)
     # candidates are found down to S/N 4 for the shared-position test only
     flag_shared(res, ids=A["ID"])
-    res = [r for r in res if r["snr"] >= nsig]
+    res = [r for r in res if r["snr"] >= nsig or r.get("forced")]
     return res, A, t
 
 
@@ -873,6 +895,73 @@ SHARED_OWN_PX = 1.5      # feature within 1.5 px of the owner's trace ...
 SHARED_MARGIN_PX = 1.0   # ... and >= 1 px closer to it than to any other
 
 
+def line_row(sid, cl, found, names, id2k, t0, star_mask, snr_line=None):
+    """One row of the line table: source `sid`'s line measured in the
+    exposures `cl` [(exposure index, candidate), ...] of `found`. snr_line
+    (default: the exposures' S/N added in quadrature) is the stack's S/N
+    in `search_stack` mode."""
+    from .trace import point_like
+    N = len(found)
+    w = np.array([c[1]["wave"] for c in cl])
+    snr = np.array([c[1]["snr"] for c in cl])
+    # exposures where this wavelength is covered by the spectrum
+    ncov = 0
+    for e3, (_, A3, _) in enumerate(found):
+        k3 = id2k[e3].get(sid)
+        if k3 is None:
+            continue
+        ww = A3["WAVE"][k3]
+        ff = A3["COUNTS"][k3]
+        j3 = np.nanargmin(np.abs(ww - w.mean())) if np.isfinite(
+            ww).any() else None
+        if j3 is not None and np.isfinite(ff[j3]):
+            ncov += 1
+    k = id2k[0].get(sid, None)
+    src = t0 if k is not None else found[cl[0][0]][2]
+    k = k if k is not None else cl[0][1]["k"]
+    xr = src["x_ref"][k] if "x_ref" in src.colnames else src["x"][k]
+    yr = src["y_ref"][k] if "y_ref" in src.colnames else src["y"][k]
+    rb = None
+    for c in src.colnames:
+        if c.startswith("flux_") and c[5:] == src.meta.get("REFBAND"):
+            rb = c
+    return dict(
+        id=sid, ra=float(src["ra"][k]), dec=float(src["dec"][k]),
+        x_ref=float(xr), y_ref=float(yr), wave=float(w.mean()),
+        dwave=float(np.ptp(w)), n_exp=len(cl), n_cover=ncov,
+        snr_line=float(np.sqrt(np.sum(snr ** 2)) if snr_line is None
+                       else snr_line),
+        snr_min=float(snr.min()), snr_max=float(snr.max()),
+        noise_scale=float(max(c[1].get("noise_scale", 1.0)
+                              for c in cl)),
+        own_frac=float(min(c[1].get("own_frac", 1.0) for c in cl)),
+        line_offset=float(max(abs(c[1].get("line_offset", 0.0))
+                              for c in cl)),
+        coverage=float(min(c[1].get("coverage", 1.0) for c in cl)),
+        alt_sources=",".join(str(v) for v in sorted(set().union(
+            *[set(c[1].get("alt_sources", [])) for c in cl]))),
+        feat_dist=float(np.mean([abs(c[1].get("feat_x", np.nan)
+                                     - c[1]["xdet"]) for c in cl])),
+        in_parent=int(max(c[1].get("in_parent", 0) for c in cl)),
+        exposures=",".join(names[c[0]] for c in cl),
+        single_exposure=bool(N == 1),
+        width_rows=float(cl[0][1]["sig"]),
+        contam_over_model=float(max(c[1]["contam"]
+                                    / max(c[1]["model"], 1e-6)
+                                    for c in cl)),
+        contam_feature_ratio=float(max(c[1].get(
+            "contam_feature_ratio", 0.0) for c in cl)),
+        xdet_first=float(cl[0][1]["xdet"]),
+        ydet_first=float(cl[0][1]["ydet"]),
+        structure=float(max(c[1]["struct"] for c in cl)),
+        concentration=float(src["concentration"][k]),
+        flux_ref=float(src[rb][k]) if rb else np.nan,
+        is_star=bool(star_mask[k]) if src is t0 else bool(
+            point_like(src)[k]),
+        z_if_Ha=float(w.mean() / LINES["Ha"] - 1),
+        z_if_OIII=float(w.mean() / LINES["[OIII]"] - 1))
+
+
 def confirm_multi(found, names, dwave=25.0, single_snr=7.0):
     """Cross-exposure confirmation for any number of exposures sharing one
     catalog (common IDs).
@@ -913,63 +1002,15 @@ def confirm_multi(found, names, dwave=25.0, single_snr=7.0):
                     used.add(j2)
             if len(cl) < need:
                 continue
-            w = np.array([c[1]["wave"] for c in cl])
-            snr = np.array([c[1]["snr"] for c in cl])
-            # exposures where this wavelength is covered by the spectrum
-            ncov = 0
-            for e3, (_, A3, _) in enumerate(found):
-                k3 = id2k[e3].get(sid)
-                if k3 is None:
-                    continue
-                ww = A3["WAVE"][k3]
-                ff = A3["COUNTS"][k3]
-                j3 = np.nanargmin(np.abs(ww - w.mean())) if np.isfinite(
-                    ww).any() else None
-                if j3 is not None and np.isfinite(ff[j3]):
-                    ncov += 1
-            k = id2k[0].get(sid, None)
-            src = t0 if k is not None else found[cl[0][0]][2]
-            k = k if k is not None else cl[0][1]["k"]
-            xr = src["x_ref"][k] if "x_ref" in src.colnames else src["x"][k]
-            yr = src["y_ref"][k] if "y_ref" in src.colnames else src["y"][k]
-            rb = None
-            for c in src.colnames:
-                if c.startswith("flux_") and c[5:] == src.meta.get("REFBAND"):
-                    rb = c
-            rows.append(dict(
-                id=sid, ra=float(src["ra"][k]), dec=float(src["dec"][k]),
-                x_ref=float(xr), y_ref=float(yr), wave=float(w.mean()),
-                dwave=float(np.ptp(w)), n_exp=len(cl), n_cover=ncov,
-                snr_line=float(np.sqrt(np.sum(snr ** 2))),
-                snr_min=float(snr.min()), snr_max=float(snr.max()),
-                noise_scale=float(max(c[1].get("noise_scale", 1.0)
-                                      for c in cl)),
-                own_frac=float(min(c[1].get("own_frac", 1.0) for c in cl)),
-                line_offset=float(max(abs(c[1].get("line_offset", 0.0))
-                                      for c in cl)),
-                coverage=float(min(c[1].get("coverage", 1.0) for c in cl)),
-                alt_sources=",".join(str(v) for v in sorted(set().union(
-                    *[set(c[1].get("alt_sources", [])) for c in cl]))),
-                feat_dist=float(np.mean([abs(c[1].get("feat_x", np.nan)
-                                             - c[1]["xdet"]) for c in cl])),
-                in_parent=int(max(c[1].get("in_parent", 0) for c in cl)),
-                exposures=",".join(names[c[0]] for c in cl),
-                single_exposure=bool(N == 1),
-                width_rows=float(cl[0][1]["sig"]),
-                contam_over_model=float(max(c[1]["contam"]
-                                            / max(c[1]["model"], 1e-6)
-                                            for c in cl)),
-                contam_feature_ratio=float(max(c[1].get(
-                    "contam_feature_ratio", 0.0) for c in cl)),
-                xdet_first=float(cl[0][1]["xdet"]),
-                ydet_first=float(cl[0][1]["ydet"]),
-                structure=float(max(c[1]["struct"] for c in cl)),
-                concentration=float(src["concentration"][k]),
-                flux_ref=float(src[rb][k]) if rb else np.nan,
-                is_star=bool(star_mask[k]) if src is t0 else bool(
-                    point_like(src)[k]),
-                z_if_Ha=float(w.mean() / LINES["Ha"] - 1),
-                z_if_OIII=float(w.mean() / LINES["[OIII]"] - 1)))
+            rows.append(line_row(sid, cl, found, names, id2k, t0,
+                                 star_mask))
+    return line_table(rows)
+
+
+def line_table(rows):
+    """The line table from `line_row` rows: lines on traces that cannot be
+    told apart kept once (`resolve_ambiguous`), and line pairs noted."""
+    from astropy.table import Table
     rows = resolve_ambiguous(rows)
     C = Table(rows=rows) if rows else empty_line_table()
     if len(C):
@@ -983,3 +1024,132 @@ def confirm_multi(found, names, dwave=25.0, single_snr=7.0):
                     pz[sid] = f"{best[1]}+{best[2]} z={best[0]:.4f}"
         C["pair_id"] = [pz.get(int(i), "") for i in C["id"]]
     return C
+
+
+# tests measured on the stacked spectrum itself (`search_stack`), and those
+# that need the line to be visible in a single exposure (counted only where
+# it is, S/N >= STACK_EXP_SNR)
+SPECTRUM_TESTS = ("broad", "sideband", "contam_feature", "mf_residual")
+LIGHT_TESTS = ("off_trace", "elongated", "fragment", "shared")
+STACK_EXP_SNR = 3.0
+STACK_CHI2_P = 1e-3    # line fluxes of the exposures inconsistent with
+                       # each other at this p-value: one exposure's artefact
+
+
+def search_stack(outdir, names, suffix="", nsig=5.0):
+    """Line candidates in the stacked 1D spectra of one group's exposures
+    (same detector and roll, common catalog IDs): each source's spectra
+    (and sidebands, contamination and median-filter residual) are resampled
+    onto extract.LAM_GRID and averaged with inverse-variance weights, then
+    searched as one spectrum (`find_lines`). Returns {source ID: [candidate,
+    ...]}; the candidates' rows are LAM_GRID rows."""
+    import os
+
+    from astropy.io import fits
+    from astropy.table import Table
+
+    from .combine import resample
+    from .extract import LAM_GRID
+    As = [fits.getdata(os.path.join(outdir, f"spec1d_{n}{suffix}.fits"))
+          for n in names]
+    t = Table.read(os.path.join(outdir, f"sources_{names[0]}.fits"))
+    cals = [load_json(os.path.join(outdir, f"calib_{n}.json"))["adopted"]
+            for n in names]
+    lam_range = (max(float(c["lam_blue_edge_A"]) for c in cals),
+                 min(float(c["lam_red_edge_predicted_A"]) for c in cals))
+    rowof = [{int(v): k for k, v in enumerate(A["ID"])} for A in As]
+    mf = "MFRESID" in As[0].dtype.names
+    out = {}
+    for i, sid in enumerate(np.asarray(t["id"], int)):
+        acc = {}
+        for A, ro in zip(As, rowof):
+            k = ro.get(int(sid))
+            if k is None:
+                continue
+            w = A["WAVE"][k]
+            f, e = resample(w, A["COUNTS"][k], A["COUNTS_ERR"][k], LAM_GRID)
+            sf, se = resample(w, A["SIDEBAND"][k], A["SIDEBAND_ERR"][k],
+                              LAM_GRID)
+            one = np.ones(len(w))
+            con = resample(w, A["CONTAM"][k], one, LAM_GRID)[0]
+            mr = (resample(w, A["MFRESID"][k], one, LAM_GRID)[0] if mf
+                  else None)
+            for key, val, err in (("f", f, e), ("s", sf, se),
+                                  ("c", con, e), ("m", mr, e)):
+                if val is None:
+                    continue
+                ok = np.isfinite(val) & np.isfinite(err) & (err > 0)
+                wt = np.where(ok, 1.0 / np.where(ok, err, 1.0) ** 2, 0.0)
+                a = acc.setdefault(key, [0.0, 0.0])
+                a[0] = a[0] + np.where(ok, val, 0.0) * wt
+                a[1] = a[1] + wt
+        if "f" not in acc:
+            continue
+        with nan_ok():
+            mean = {k: np.where(d > 0, n / d, np.nan)
+                    for k, (n, d) in acc.items()}
+            err = {k: np.where(d > 0, 1.0 / np.sqrt(d), np.nan)
+                   for k, (n, d) in acc.items()}
+        cs = find_lines(LAM_GRID, mean["f"], err["f"],
+                        sigma_rows=source_sigma_rows(t, i), nsig=nsig,
+                        side=mean.get("s"), side_err=err.get("s"),
+                        contam=mean.get("c"), lam_range=lam_range,
+                        edge_A=200.0, mfresid=mean.get("m"))
+        if cs:
+            out[int(sid)] = cs
+    return out
+
+
+def confirm_stack(stack, found, names):
+    """Lines of one group from its stack (`search_stack`), each measured in
+    every exposure (`search_exposure` with forced=). A line is kept if
+
+    - it passes the spectrum tests (SPECTRUM_TESTS) in the stack;
+    - it passes the other tests in at least half the exposures that cover
+      it (LIGHT_TESTS only where the exposure sees it at S/N >=
+      STACK_EXP_SNR);
+    - its flux in the exposures is consistent (chi^2 p > STACK_CHI2_P), so
+      one exposure's hot pixel or cosmic ray cannot make it.
+
+    Same table as `confirm_multi`, with the stack's S/N as snr_line."""
+    from scipy.stats import chi2
+
+    from .trace import point_like
+    t0 = found[0][2]
+    star_mask = point_like(t0)
+    id2k = [{int(v): k for k, v in enumerate(A["ID"])} for _, A, _ in found]
+    meas = {}
+    for e, (res, A, _) in enumerate(found):
+        for r in res:
+            if r.get("forced"):
+                meas.setdefault((int(A["ID"][r["k"]]), r["stack_wave"]),
+                                []).append((e, r))
+    rows = []
+    for sid, cs in stack.items():
+        for c in cs:
+            if [f for f in failed_tests(dict(c, struct=0.0))
+                    if f in SPECTRUM_TESTS]:
+                continue
+            cl = meas.get((sid, c["wave"]), [])
+            if not cl:
+                continue
+            ok = [not [f for f in failed_tests(r) if f not in SPECTRUM_TESTS
+                       and (f not in LIGHT_TESTS
+                            or r["snr"] >= STACK_EXP_SNR)]
+                  for _, r in cl]
+            if 2 * sum(ok) < len(cl):
+                continue
+            a = np.array([r["amp"] for _, r in cl])
+            s = np.array([abs(r["amp"]) * r["noise_scale"]
+                          / max(abs(r["snr_formal"]), 1e-6)
+                          for _, r in cl])
+            if len(cl) > 1:
+                w = 1.0 / s ** 2
+                x2 = float(np.sum(w * (a - np.sum(w * a) / w.sum()) ** 2))
+                if chi2.sf(x2, len(cl) - 1) < STACK_CHI2_P:
+                    continue
+            row = line_row(sid, cl, found, names, id2k, t0, star_mask,
+                           snr_line=c["snr"])
+            row["wave"] = float(c["wave"])
+            rows.append(row)
+    return line_table(rows)
