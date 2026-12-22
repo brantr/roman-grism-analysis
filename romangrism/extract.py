@@ -404,12 +404,17 @@ def run(p, name, outdir="outputs", idx=None, verbose=True, bkg_mode="model"):
            + (("MFRESID",) if median else ())}
     halfw = np.zeros(len(idx), int)
     sci = tr.is_science(t)
+    rows2d = []
     for k, i in enumerate(idx):
         if not sci[i]:
             continue          # contaminant only (issue #15): no spectrum
         c = cutout(fm, i, data, bkg, err, bad, subtract_contam=not median)
         if c is None:
             continue
+        r2 = rectify(fm, i, c)
+        if r2 is not None:
+            rows2d.append((int(t["id"][i]), c["half"], r2[0], r2[1],
+                           np.sqrt(r2[2]), np.isfinite(r2[2])))
         f, fe, mod, con, cov = optimal_1d(c)
         lam = fm.geo.lam(i, c["rprime"])
         lam = np.where(c["rprime"] < 0, np.nan, lam)
@@ -491,80 +496,86 @@ def run(p, name, outdir="outputs", idx=None, verbose=True, bkg_mode="model"):
     fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(
         os.path.join(outdir, f"spec1d_{name}{SUFFIX[bkg_mode]}.fits"),
         overwrite=True)
+    write_2d(os.path.join(outdir, f"spec2d_{name}{SUFFIX[bkg_mode]}.fits"),
+             rows2d, EXPOSURE=name, NEXPOSE=1, BKGMODE=bkg_mode)
     return fm, out, idx
 
 
-def stack_2d(ps, names, group, outdir="outputs", bkg_mode="model",
-             verbose=True):
-    """Inverse-variance stack of the rectified 2D spectra (`rectify`) of
-    every exposure of one group (one detector and roll angle; exposures of
-    different rolls are never stacked in 2D). Writes
-    spec2d_<group>[_mf].fits: one row per science source with ID, HALF
-    (columns are offsets -HALF..HALF px from the trace), K0 and NROW (its
-    rows are LAM_GRID[K0:K0+NROW], LAM0 + k * DLAM in the header), and
+def write_2d(path, rows, **header):
+    """Write rectified 2D spectra (`rectify`): one row per source with ID,
+    HALF (columns are offsets -HALF..HALF px from the trace), K0 and NROW
+    (its rows are LAM_GRID[K0:K0+NROW]: LAM0 + k * DLAM in the header), and
     SCI, ERR (f_lambda per pixel; summed across the trace it is FLAM) and
-    NEXP (exposures per pixel), each flattened from (NROW, 2*HALF+1)."""
+    NEXP (exposures per pixel), each flattened from (NROW, 2*HALF+1).
+    rows: (id, half, k0, sci, err, nexp)."""
     from astropy.io import fits
+    cols = [fits.Column(k, "J", array=np.array([r[j] for r in rows],
+                                                np.int32))
+            for j, k in ((0, "ID"), (1, "HALF"), (2, "K0"))]
+    cols.append(fits.Column("NROW", "J", array=np.array(
+        [len(r[3]) for r in rows], np.int32)))
+    for j, k, fmt in ((3, "SCI", "PE()"), (4, "ERR", "PE()"),
+                      (5, "NEXP", "PB()")):
+        arr = np.empty(len(rows), dtype=object)
+        arr[:] = [np.asarray(r[j], np.uint8 if k == "NEXP"
+                             else np.float32).ravel() for r in rows]
+        cols.append(fits.Column(k, fmt, array=arr, unit=(
+            "erg/s/cm2/A" if k != "NEXP" else None)))
+    hdu = fits.BinTableHDU.from_columns(cols, name="SPEC2D")
+    hdu.header["LAM0"] = (float(LAM_GRID[0]), "wavelength of grid row 0 [A]")
+    hdu.header["DLAM"] = (DLAM, "grid step [A]")
+    hdu.header["CALVER"] = CALIB_VERSION
+    for k, v in header.items():
+        hdu.header[k] = v
+    fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(path, overwrite=True)
+
+
+def stack_2d(names, group, outdir="outputs", bkg_mode="model", keep=False):
+    """Inverse-variance stack of the rectified 2D spectra that `run` wrote
+    for each exposure of one group (one detector and roll angle; exposures
+    of different rolls are never stacked in 2D). Writes
+    spec2d_<group>[_mf].fits (`write_2d`); the per-exposure files
+    spec2d_<exposure>[_mf].fits are deleted unless `keep`."""
+    from astropy.io import fits
+    sfx = SUFFIX[bkg_mode]
+    paths = [os.path.join(outdir, f"spec2d_{n}{sfx}.fits") for n in names]
+    paths = [q for q in paths if os.path.exists(q)]
     acc = {}
-    for p, name in zip(ps, names):
-        fm, _, _, data, bkg, err, bad = inputs(p, name, outdir, bkg_mode,
-                                               verbose)
-        sci = tr.is_science(fm.t)
-        for i in np.where(sci)[0]:
-            c = cutout(fm, i, data, bkg, err, bad,
-                       subtract_contam=bkg_mode != "median")
-            r = rectify(fm, i, c) if c is not None else None
-            if r is None:
-                continue
-            k0, s, v = r
-            sid = int(fm.t["id"][i])
-            if sid not in acc:
-                acc[sid] = [c["half"]] + [
-                    np.zeros((len(LAM_GRID), 2 * c["half"] + 1), np.float32)
-                    for _ in range(3)]
-            h, num, wsum, n = acc[sid]
-            if c["half"] != h:      # same catalog: should not happen
-                continue
-            ok = np.isfinite(v) & (v > 0)
-            w = np.where(ok, 1.0 / np.where(ok, v, 1.0), 0.0)
-            rows = slice(k0, k0 + len(s))
-            num[rows] += np.where(ok, s, 0.0) * w
-            wsum[rows] += w
-            n[rows] += ok
-        if verbose:
-            print(f"{group}: {name} stacked")
-    out = {k: [] for k in ("ID", "HALF", "K0", "NROW", "SCI", "ERR",
-                           "NEXP")}
+    for q in paths:
+        with fits.open(q) as h:
+            T = h[1].data
+            for j in range(len(T)):
+                r = T[j]
+                h_, k0 = int(r["HALF"]), int(r["K0"])
+                shp = (int(r["NROW"]), 2 * h_ + 1)
+                s, e = r["SCI"].reshape(shp), r["ERR"].reshape(shp)
+                a = acc.setdefault(int(r["ID"]), [h_] + [
+                    np.zeros((len(LAM_GRID), shp[1]), np.float32)
+                    for _ in range(3)])
+                if a[0] != h_:      # same catalog: should not happen
+                    continue
+                ok = np.isfinite(e) & (e > 0)
+                w = np.where(ok, 1.0 / np.where(ok, e, 1.0) ** 2, 0.0)
+                rows = slice(k0, k0 + shp[0])
+                a[1][rows] += np.where(ok, s, 0.0) * w
+                a[2][rows] += w
+                a[3][rows] += ok
+    out = []
     for sid in sorted(acc):
-        h, num, wsum, n = acc[sid]
+        h_, num, wsum, n = acc[sid]
         cov = np.where(n.max(1) > 0)[0]
         if not len(cov):
             continue
         sl = slice(cov[0], cov[-1] + 1)
         with nan_ok():
-            s = np.where(wsum[sl] > 0, num[sl] / wsum[sl], np.nan)
-            e = np.where(wsum[sl] > 0, 1.0 / np.sqrt(wsum[sl]), np.nan)
-        for k, val in (("ID", sid), ("HALF", h), ("K0", cov[0]),
-                       ("NROW", len(s)), ("SCI", s.ravel()),
-                       ("ERR", e.ravel()),
-                       ("NEXP", n[sl].astype(np.uint8).ravel())):
-            out[k].append(val)
-    cols = [fits.Column(k, "J", array=np.array(out[k], np.int32))
-            for k in ("ID", "HALF", "K0", "NROW")]
-    cols += [fits.Column("SCI", "PE()", unit="erg/s/cm2/A",
-                         array=np.array(out["SCI"], dtype=object)),
-             fits.Column("ERR", "PE()", unit="erg/s/cm2/A",
-                         array=np.array(out["ERR"], dtype=object)),
-             fits.Column("NEXP", "PB()",
-                         array=np.array(out["NEXP"], dtype=object))]
-    hdu = fits.BinTableHDU.from_columns(cols, name="SPEC2D")
-    hdu.header["GROUP"] = group
-    hdu.header["NEXPOSE"] = (len(names), "exposures in the group")
-    hdu.header["EXPOSURE"] = ",".join(names)
-    hdu.header["LAM0"] = (float(LAM_GRID[0]), "wavelength of grid row 0 [A]")
-    hdu.header["DLAM"] = (DLAM, "grid step [A]")
-    hdu.header["BKGMODE"] = bkg_mode
-    hdu.header["CALVER"] = CALIB_VERSION
-    path = os.path.join(outdir, f"spec2d_{group}{SUFFIX[bkg_mode]}.fits")
-    fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(path, overwrite=True)
+            out.append((sid, h_, cov[0],
+                        np.where(wsum[sl] > 0, num[sl] / wsum[sl], np.nan),
+                        np.where(wsum[sl] > 0, 1.0 / np.sqrt(wsum[sl]),
+                                 np.nan), n[sl]))
+    path = os.path.join(outdir, f"spec2d_{group}{sfx}.fits")
+    write_2d(path, out, GROUP=group, NEXPOSE=(len(paths), "exposures"),
+             EXPOSURE=",".join(names), BKGMODE=bkg_mode)
+    if not keep:
+        for q in paths:
+            os.remove(q)
     return path

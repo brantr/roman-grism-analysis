@@ -641,25 +641,28 @@ cross-dispersion range holding 90 % of the source's model profile, which
 carries the optimal-extraction weight. Anything else inside the window (an
 interloper) affects the 1D spectrum.
 
-**2D stack per roll angle.** After all exposures are extracted, each
-group's 2D spectra are stacked: `spec2d_<group>.fits` (and `_mf` in
-median mode). Different roll angles are never stacked in 2D (their
-cross-dispersion directions differ); `combine` stacks only their 1D
-spectra.
+**2D stack per roll angle.** Each exposure's 2D spectra are also
+rectified (`spec2d_<grism>.fits`, and `_mf` in median mode), then each
+group's exposures are stacked: `spec2d_<group>.fits`. Different roll angles
+are never stacked in 2D (their cross-dispersion directions differ);
+`combine` stacks only their 1D spectra.
 
-- Each exposure's cutout is resampled (bilinear, good pixels only) onto a
-  common grid: rows on a fixed wavelength grid (10.87 Å from 9000 Å,
-  `LAM0` and `DLAM` in the header), columns at integer offsets from the
-  trace centre, with each exposure's sub-pixel trace position taken out.
+- Each cutout is resampled (bilinear, good pixels only) onto a common
+  grid: rows on a fixed wavelength grid (10.87 Å from 9000 Å, `LAM0` and
+  `DLAM` in the header), columns at integer offsets from the trace centre,
+  with each exposure's sub-pixel trace position taken out.
 - It is flux calibrated per exposure (f_lambda per pixel: summed across
-  the trace it is `FLAM`), then averaged with inverse-variance weights.
+  the trace it is `FLAM`); the stack is the inverse-variance mean.
 - One row per source: `ID`, `HALF` (columns are offsets −HALF…HALF),
   `K0` and `NROW` (its wavelengths are LAM0 + (K0 + k) × DLAM), and `SCI`,
   `ERR` and `NEXP` (exposures per pixel), each flattened from
   (NROW, 2 × HALF + 1).
+- The per-exposure files (~0.9 GB each) are deleted after stacking unless
+  `--keep-2d-exposures` is given.
 
-On the test data (2 exposures) the stack takes ~80 s per exposure and
-writes ~0.9 GB. Its line fluxes summed across the trace agree with the 1D
+The rectification runs in the parallel `extract` workers and adds no
+noticeable time; the stack itself takes a few seconds (~0.9 GB for the
+test data). Its line fluxes summed across the trace agree with the 1D
 spectra, and SCI/ERR has a core width of 1.07, as in the line search's
 noise calibration. The GUI's stack panels show the same stack.
 
