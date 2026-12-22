@@ -541,6 +541,29 @@ def profile_test(Rm, bad, x, y, sigma_rows, w, err=None, diffuse=None):
             # trace edge is not
             out["asym"] = (float(abs((jp - lo_) - (hi_ - jp)) / (hi_ - lo_))
                            if hi_ > lo_ else 0.0)
+    # a crossing trace: the light joined to the line (smoothed, > 2.5
+    # sigma) reaching far across the dispersion (cross_ext, in own-window
+    # widths) along a tilted axis (tilt, degrees from the dispersion); a
+    # line has its source's size, and a tilted galaxy's stays in its window
+    if err is not None and yb2 > ya2:
+        from scipy import ndimage as nd
+        xa2, xb2 = max(x0, 0), min(x1, nx)
+        sub = nd.gaussian_filter(Rm[ya2:yb2, xa2:xb2].astype(float), 1.0)
+        e2 = err[ya2:yb2, xa2:xb2].astype(float) ** 2
+        e2 = np.where(bad[ya2:yb2, xa2:xb2] | ~np.isfinite(e2), 0.0, e2)
+        lab, _ = nd.label(sub > 2.5 * np.sqrt(nd.gaussian_filter(e2, 1.0))
+                          / (2 * np.sqrt(np.pi)))
+        ids = set(lab[max(yi - h - ya2, 0):yi + h + 1 - ya2,
+                      max(xi - 2 - xa2, 0):xi + 3 - xa2].ravel()) - {0}
+        if ids:
+            yy, xx = np.nonzero(np.isin(lab, list(ids)))
+            wt = sub[yy, xx]
+            dx_, dy_ = xx - np.average(xx, weights=wt), yy - np.average(
+                yy, weights=wt)
+            out["cross_ext"] = float((np.ptp(xx) + 1) / (2 * w + 1))
+            out["tilt"] = float(np.degrees(0.5 * np.arctan2(
+                2 * np.average(dx_ * dy_, weights=wt),
+                np.average(dy_ ** 2 - dx_ ** 2, weights=wt))))
     # sharpness: the brightest pixel near the line over the mean of its
     # four neighbours. The PSF spreads a real line over several pixels
     # (ratio ~1.5-3); an unflagged hot pixel or a cosmic ray is a single
@@ -670,15 +693,17 @@ def passes(r, side_snr=3.0, side_ratio=0.3, struct=2.0, contam_feat=0.15):
 # where the dispersion direction (and so the contamination) differs
 CONTAM_TESTS = ("sideband", "structure", "contam_feature", "shared",
                 "fragment", "masked", "off_trace", "spike", "elongated",
-                "zeroth", "bright_feature", "diffuse")
+                "zeroth", "bright_feature", "diffuse", "tilted")
 
 
 def failed_tests(r, side_snr=3.0, side_ratio=0.3, struct=2.0,
-                 contam_feat=0.15, off_frac=0.4, extra_len=None):
+                 contam_feat=0.15, off_frac=0.4, extra_len=None,
+                 max_cross=None):
     """Names of the rejection tests a candidate fails ([] = passes).
     off_frac: largest offset of the line light from the trace centre, in
     trace half-widths; extra_len: largest length beyond the source's
-    height (rows; default MAX_EXTRA_LEN)."""
+    height (rows; default MAX_EXTRA_LEN); max_cross: largest extent across
+    the dispersion of tilted light (own-window widths; None: not tested)."""
     extra_len = MAX_EXTRA_LEN if extra_len is None else extra_len
     out = []
     if r["broad"]:
@@ -716,6 +741,9 @@ def failed_tests(r, side_snr=3.0, side_ratio=0.3, struct=2.0,
     if r.get("feature_dist", np.inf) < FEATURE_NEAR_PX and \
             r.get("alt_sources"):
         out.append("bright_feature")
+    if max_cross is not None and r.get("cross_ext", 0.0) > max_cross \
+            and abs(r.get("tilt", 0.0)) > MIN_TILT_DEG:
+        out.append("tilted")
     of = r.get("own_frac", 1.0)
     fdx = abs(r.get("feat_x", r.get("xdet", 0.0)) - r.get("xdet", 0.0))
     if not (np.isfinite(of) and of >= MIN_OWN_FRAC and np.isfinite(fdx)
@@ -738,6 +766,8 @@ MAX_DIFFUSE_RATIO = 0.5  # change of the subtracted diffuse light along the
 ZEROTH_MIN_COUNTS = 5.0    # zeroth orders brighter than 5 DN/s are avoided
 ZEROTH_BELOW = (45, 8)     # from 45 rows below to 8 rows above the
                            # zeroth-order position (its spectrum and knot)
+MIN_TILT_DEG = 20.0    # crossing traces: tilted from the dispersion by
+                       # more (7 exposures of WFI01, inspected by eye)
 MAX_EXTRA_LEN = 5      # line longer (rows) than its source's height + 5:
                        # a zeroth order (~15 rows) or a trace edge
 MIN_OWN_FRAC = 0.5     # own window holds at least as much line light as
@@ -1077,12 +1107,12 @@ SPECTRUM_TESTS = ("broad", "sideband", "contam_feature", "mf_residual")
 LIGHT_TESTS = ("fragment", "shared")
 # tests of where the line light sits, measured on the stack of the
 # exposures' residual images around the line (`confirm_stack`)
-STACK_SHAPE_TESTS = ("off_trace", "elongated", "diffuse")
+STACK_SHAPE_TESTS = ("off_trace", "elongated", "diffuse", "tilted")
 # their limits on the stack: a stack shows a line's offset from the trace
 # centre (a clump, a trace error) and its faint wings, which one noisy
 # exposure does not; crossing traces still lie further out (7 exposures of
 # WFI01, inspected by eye)
-STACK_SHAPE_LIM = dict(off_frac=0.8, extra_len=7)
+STACK_SHAPE_LIM = dict(off_frac=0.8, extra_len=7, max_cross=2.2)
 STACK_EXP_SNR = 3.0
 STACK_PASS_FRAC = 0.5  # fraction of the covering exposures that must pass
 STACK_CHI2_P = 1e-3    # line fluxes of the exposures inconsistent with
@@ -1213,7 +1243,7 @@ def confirm_stack(stack, found, names, nsig=5.0):
                         wsum > 0, dif / wsum, 0.0))
             shape = {k: v for k, v in shape.items() if k in (
                 "own_frac", "line_offset", "feat_x", "extent_len",
-                "diffuse_ratio")}
+                "diffuse_ratio", "cross_ext", "tilt")}
             shape["xdet"] = float(num.shape[1] // 2)
             if [f for f in failed_tests(dict(r0, **shape), **STACK_SHAPE_LIM)
                     if f in STACK_SHAPE_TESTS]:
