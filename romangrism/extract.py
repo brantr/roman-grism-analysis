@@ -20,9 +20,12 @@ from . import forward as fw
 from . import io as rio
 from . import sensitivity as sv
 from . import trace as tr
+from .combine import DLAM
 from .util import load_json, nan_ok
 
 RP_GRID = np.arange(-20, 860)        # row offsets r' from the blue edge
+LAM_GRID = np.arange(9000.0, 20000.0, DLAM)   # wavelengths of the 2D
+                                     # stacks (spec2d_<group>), Angstrom
 CONTAM_FRAC = 0.10                   # fractional uncertainty of the
                                      # subtracted contamination model
 
@@ -179,6 +182,50 @@ def optimal_1d(c, min_profile_frac=0.5):
     return f, fe, tot, con, cov
 
 
+def rectify(fm, i, c):
+    """Resample cutout `c` of source i onto LAM_GRID (rows) and integer
+    offsets -half..half from the trace centre (columns, sub-pixel trace
+    position taken out), in f_lambda per pixel: summed across the trace it
+    is FLAM. Bilinear, over good pixels only (a pixel needs half its
+    weight from good ones). Returns (first LAM_GRID row, sci, var), or None
+    without a wavelength range."""
+    rp = c["rprime"]
+    lam = np.asarray(fm.geo.lam(i, rp), float)
+    R = np.interp(rp, fm.rp, fm.R[i])
+    ok = (rp >= 0) & np.isfinite(lam) & (R > 0.02 * fm.R[i].max())
+    if ok.sum() < 2:
+        return None
+    if fm.geo.official:
+        R = R / fm.ratio
+    R = np.where(ok, R, 1.0)[:, None]
+    g = c["good"] & ok[:, None] & (c["var"] > 0) & np.isfinite(c["sci"])
+    x = np.where(g, c["sci"] / R, 0.0)
+    v = np.where(g, c["var"] / R ** 2, 0.0)
+    rows = np.where(ok)[0]
+    o = np.argsort(lam[rows])
+    k0 = int(np.searchsorted(LAM_GRID, lam[rows][o][0]))
+    k1 = int(np.searchsorted(LAM_GRID, lam[rows][o][-1], "right"))
+    pos = np.interp(LAM_GRID[k0:k1], lam[rows][o], rows[o].astype(float))
+    h = c["half"]
+    r0 = np.clip(np.floor(pos).astype(int), 0, len(rp) - 2)
+    fr = (pos - r0)[:, None]
+    shift = c["xcen"] - np.round(c["xcen"])
+    sw, s, sv = (np.zeros((len(pos), 2 * h + 1)) for _ in range(3))
+    for r, wr in ((r0, 1 - fr), (r0 + 1, fr)):
+        jj = np.arange(2 * h + 1)[None, :] + shift[r][:, None]
+        j0 = np.floor(jj).astype(int)
+        for j, wc in ((j0, 1 - (jj - j0)), (j0 + 1, jj - j0)):
+            jc = np.clip(j, 0, 2 * h)
+            a = wr * wc * ((j >= 0) & (j <= 2 * h) & g[r[:, None], jc])
+            sw += a
+            s += a * x[r[:, None], jc]
+            sv += a ** 2 * v[r[:, None], jc]
+    keep = sw >= 0.5
+    with nan_ok():
+        return (k0, np.where(keep, s / sw, np.nan),
+                np.where(keep, sv / sw ** 2, np.nan))
+
+
 SUFFIX = {"model": "", "median": "_mf"}
 
 
@@ -312,6 +359,22 @@ def _sample_1d(c, img):
                     np.nan)
 
 
+def inputs(p, name, outdir="outputs", bkg_mode="model", verbose=True):
+    """The forward model and the arrays `cutout` takes for one exposure:
+    (fm, grism, cal, data, bkg, err, bad). With bkg_mode "median" the
+    background is the running-median continuum (`median_background`)."""
+    fm, g, bkg, cal = load_model(p, name, outdir)
+    data = np.nan_to_num(g.data).astype(np.float32)
+    err = np.where(np.isfinite(g.err) & (g.err > 0), g.err,
+                   np.inf).astype(np.float32)
+    bad = g.bad | ~np.isfinite(g.data)
+    if bkg_mode == "median":
+        bkg = np.nan_to_num(median_background(p, name, outdir, g=g,
+                                              verbose=verbose,
+                                              model=fm.image + bkg))
+    return fm, g, cal, data, bkg, err, bad
+
+
 def run(p, name, outdir="outputs", idx=None, verbose=True, bkg_mode="model"):
     """Extract every source (or `idx`) and write spec1d_<name>.fits.
 
@@ -325,16 +388,10 @@ def run(p, name, outdir="outputs", idx=None, verbose=True, bkg_mode="model"):
     way. The optimal-extraction profile is the source's model in both
     modes."""
     from astropy.io import fits
-    fm, g, bkg, cal = load_model(p, name, outdir)
-    data = np.nan_to_num(g.data).astype(np.float32)
-    err = np.where(np.isfinite(g.err) & (g.err > 0), g.err,
-                   np.inf).astype(np.float32)
-    bad = g.bad | ~np.isfinite(g.data)
+    fm, g, cal, data, bkg, err, bad = inputs(p, name, outdir, bkg_mode,
+                                              verbose)
     median = bkg_mode == "median"
     if median:
-        bkg = np.nan_to_num(median_background(p, name, outdir, g=g,
-                                              verbose=verbose,
-                                              model=fm.image + bkg))
         mfres = median_model_residual(p, name, fm, g, outdir, verbose)
     t = fm.t
     n = len(t)
@@ -347,12 +404,17 @@ def run(p, name, outdir="outputs", idx=None, verbose=True, bkg_mode="model"):
            + (("MFRESID",) if median else ())}
     halfw = np.zeros(len(idx), int)
     sci = tr.is_science(t)
+    rows2d = []
     for k, i in enumerate(idx):
         if not sci[i]:
             continue          # contaminant only (issue #15): no spectrum
         c = cutout(fm, i, data, bkg, err, bad, subtract_contam=not median)
         if c is None:
             continue
+        r2 = rectify(fm, i, c)
+        if r2 is not None:
+            rows2d.append((int(t["id"][i]), c["half"], r2[0], r2[1],
+                           np.sqrt(r2[2]), np.isfinite(r2[2])))
         f, fe, mod, con, cov = optimal_1d(c)
         lam = fm.geo.lam(i, c["rprime"])
         lam = np.where(c["rprime"] < 0, np.nan, lam)
@@ -434,4 +496,86 @@ def run(p, name, outdir="outputs", idx=None, verbose=True, bkg_mode="model"):
     fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(
         os.path.join(outdir, f"spec1d_{name}{SUFFIX[bkg_mode]}.fits"),
         overwrite=True)
+    write_2d(os.path.join(outdir, f"spec2d_{name}{SUFFIX[bkg_mode]}.fits"),
+             rows2d, EXPOSURE=name, NEXPOSE=1, BKGMODE=bkg_mode)
     return fm, out, idx
+
+
+def write_2d(path, rows, **header):
+    """Write rectified 2D spectra (`rectify`): one row per source with ID,
+    HALF (columns are offsets -HALF..HALF px from the trace), K0 and NROW
+    (its rows are LAM_GRID[K0:K0+NROW]: LAM0 + k * DLAM in the header), and
+    SCI, ERR (f_lambda per pixel; summed across the trace it is FLAM) and
+    NEXP (exposures per pixel), each flattened from (NROW, 2*HALF+1).
+    rows: (id, half, k0, sci, err, nexp)."""
+    from astropy.io import fits
+    cols = [fits.Column(k, "J", array=np.array([r[j] for r in rows],
+                                                np.int32))
+            for j, k in ((0, "ID"), (1, "HALF"), (2, "K0"))]
+    cols.append(fits.Column("NROW", "J", array=np.array(
+        [len(r[3]) for r in rows], np.int32)))
+    for j, k, fmt in ((3, "SCI", "PE()"), (4, "ERR", "PE()"),
+                      (5, "NEXP", "PB()")):
+        arr = np.empty(len(rows), dtype=object)
+        arr[:] = [np.asarray(r[j], np.uint8 if k == "NEXP"
+                             else np.float32).ravel() for r in rows]
+        cols.append(fits.Column(k, fmt, array=arr, unit=(
+            "erg/s/cm2/A" if k != "NEXP" else None)))
+    hdu = fits.BinTableHDU.from_columns(cols, name="SPEC2D")
+    hdu.header["LAM0"] = (float(LAM_GRID[0]), "wavelength of grid row 0 [A]")
+    hdu.header["DLAM"] = (DLAM, "grid step [A]")
+    hdu.header["CALVER"] = CALIB_VERSION
+    for k, v in header.items():
+        hdu.header[k] = v
+    fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(path, overwrite=True)
+
+
+def stack_2d(names, group, outdir="outputs", bkg_mode="model", keep=False):
+    """Inverse-variance stack of the rectified 2D spectra that `run` wrote
+    for each exposure of one group (one detector and roll angle; exposures
+    of different rolls are never stacked in 2D). Writes
+    spec2d_<group>[_mf].fits (`write_2d`); the per-exposure files
+    spec2d_<exposure>[_mf].fits are deleted unless `keep`."""
+    from astropy.io import fits
+    sfx = SUFFIX[bkg_mode]
+    paths = [os.path.join(outdir, f"spec2d_{n}{sfx}.fits") for n in names]
+    paths = [q for q in paths if os.path.exists(q)]
+    acc = {}
+    for q in paths:
+        with fits.open(q) as h:
+            T = h[1].data
+            for j in range(len(T)):
+                r = T[j]
+                h_, k0 = int(r["HALF"]), int(r["K0"])
+                shp = (int(r["NROW"]), 2 * h_ + 1)
+                s, e = r["SCI"].reshape(shp), r["ERR"].reshape(shp)
+                a = acc.setdefault(int(r["ID"]), [h_] + [
+                    np.zeros((len(LAM_GRID), shp[1]), np.float32)
+                    for _ in range(3)])
+                if a[0] != h_:      # same catalog: should not happen
+                    continue
+                ok = np.isfinite(e) & (e > 0)
+                w = np.where(ok, 1.0 / np.where(ok, e, 1.0) ** 2, 0.0)
+                rows = slice(k0, k0 + shp[0])
+                a[1][rows] += np.where(ok, s, 0.0) * w
+                a[2][rows] += w
+                a[3][rows] += ok
+    out = []
+    for sid in sorted(acc):
+        h_, num, wsum, n = acc[sid]
+        cov = np.where(n.max(1) > 0)[0]
+        if not len(cov):
+            continue
+        sl = slice(cov[0], cov[-1] + 1)
+        with nan_ok():
+            out.append((sid, h_, cov[0],
+                        np.where(wsum[sl] > 0, num[sl] / wsum[sl], np.nan),
+                        np.where(wsum[sl] > 0, 1.0 / np.sqrt(wsum[sl]),
+                                 np.nan), n[sl]))
+    path = os.path.join(outdir, f"spec2d_{group}{sfx}.fits")
+    write_2d(path, out, GROUP=group, NEXPOSE=(len(paths), "exposures"),
+             EXPOSURE=",".join(names), BKGMODE=bkg_mode)
+    if not keep:
+        for q in paths:
+            os.remove(q)
+    return path
