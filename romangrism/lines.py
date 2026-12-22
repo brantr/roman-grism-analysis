@@ -1040,6 +1040,7 @@ STACK_EXP_SNR = 3.0
 STACK_PASS_FRAC = 0.5  # fraction of the covering exposures that must pass
 STACK_CHI2_P = 1e-3    # line fluxes of the exposures inconsistent with
                        # each other at this p-value: one exposure's artefact
+STACK_FLUX_SYS = 0.05  # flux calibration scatter between exposures
 
 
 def search_stack(outdir, names, suffix="", nsig=5.0):
@@ -1149,6 +1150,7 @@ def confirm_stack(stack, found, names):
             s = np.array([abs(r["amp"]) * r["noise_scale"]
                           / max(abs(r["snr_formal"]), 1e-6)
                           for _, r in cl])
+            s = np.hypot(s, STACK_FLUX_SYS * abs(c["amp"]))
             if len(cl) > 1:
                 w = 1.0 / s ** 2
                 x2 = float(np.sum(w * (a - np.sum(w * a) / w.sum()) ** 2))
