@@ -838,25 +838,36 @@ def run_lines(args):
     sfx = SUFFIX[args.bkg]
     groups = groups_of(plan(args.datadir, args.ref))
     bar = Progress("lines", sum(len(ps) for ps in groups.values()))
+    stacked = args.line_search == "stack"
     for gname, ps in groups.items():
+        ps = [p for p in ps if os.path.exists(os.path.join(
+            args.outdir, f"spec1d_{tag(p['grism'], p)}{sfx}.fits"))]
+        if not ps:
+            continue
+        forced = None
+        if stacked:
+            stack = L.search_stack(args.outdir,
+                                   [tag(p["grism"], p) for p in ps], sfx)
+            forced = {sid: [c["wave"] for c in cs]
+                      for sid, cs in stack.items()}
+            print(f"{gname}: {sum(map(len, stack.values()))} S/N>5 "
+                  f"candidates in the stack of {len(ps)} exposure(s)")
         found, names = [], []
         for p in bar.iter(ps, close=False):
             name = tag(p["grism"], p)
-            if not os.path.exists(os.path.join(args.outdir,
-                                               f"spec1d_{name}{sfx}.fits")):
-                continue
             res, A, t = L.search_exposure(p, name, outdir=args.outdir,
-                                          suffix=sfx)
-            print(f"{name}: {len(res)} S/N>5 candidates, "
-                  f"{sum(L.passes(r) for r in res)} pass all tests")
-            L.candidates_table(res, A, name).write(os.path.join(
-                args.outdir, f"candidates_{name}{sfx}.fits"), overwrite=True)
+                                          suffix=sfx, forced=forced)
             found.append((res, A, t))
             names.append(name)
-        if not found:
-            continue
-        C = L.confirm_multi(found, names)
-        Rj = L.rejected_table(found, names, C)
+            own = [r for r in res if not r.get("forced")]
+            print(f"{name}: {len(own)} S/N>5 candidates, "
+                  f"{sum(L.passes(r) for r in own)} pass all tests")
+            L.candidates_table(own, A, name).write(os.path.join(
+                args.outdir, f"candidates_{name}{sfx}.fits"), overwrite=True)
+        C = (L.confirm_stack(stack, found, names) if stacked
+             else L.confirm_multi(found, names))
+        Rj = L.rejected_table([([r for r in res if not r.get("forced")],
+                                A, t) for res, A, t in found], names, C)
         Rj.meta["GROUP"] = gname
         Rj.write(os.path.join(args.outdir, f"rejected_{gname}{sfx}.fits"),
                  overwrite=True)
@@ -871,6 +882,12 @@ def run_lines(args):
                           "within 25 A" if len(found) > 1 else
                           "single exposure: S/N>=7 and all tests; "
                           "NOT confirmed")
+        if stacked:
+            C.meta["NOTE"] = ("S/N>5 in the stack of the group's exposures, "
+                              "spectrum tests passed there, other tests in "
+                              ">= half of the exposures, consistent flux "
+                              "across exposures (lines.confirm_stack)")
+        C.meta["LINESRCH"] = args.line_search
         C.meta["CALVER"] = CALIB_VERSION
         C.meta["BKGMODE"] = args.bkg
         outs = [f"line_candidates_{gname}{sfx}"]
@@ -1582,6 +1599,14 @@ def main():
                     help="detect: on a noise-weighted combination of all "
                          "direct-image filters (default), or on the "
                          "reference filter alone (--ref)")
+    ap.add_argument("--line-search", choices=["exposures", "stack"],
+                    default="exposures",
+                    help="lines: 'exposures' (default) finds lines in each "
+                         "exposure and keeps those passing every test in "
+                         ">= 2 of them; 'stack' finds them in the stacked "
+                         "spectra of each detector and roll angle, then "
+                         "checks them in every exposure "
+                         "(lines.confirm_stack)")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="print every message and warning; by default each "
                          "stage shows a progress bar and summary lines, and "

@@ -779,7 +779,7 @@ must pass every one of these tests:
 | contamination-feature ratio < 0.15, including a neighbour's trace switching on or off within a line width + 6 rows | not a residual of a neighbour's model, in particular of its sharp trace ends |
 | **not a filter artefact** (`mf_residual`, median-filter mode): what the running median leaves of the forward model near the line is < 0.3 of the line's amplitude | a ±40-row median cannot follow the sharp ends of bright traces |
 | **on this source's trace** (`off_trace`): the feature's centre across the dispersion is within max(1.5 px, 0.4 × the source's half-width) of the trace, and the source's own window holds at least as much line light as either window beside it | the line belongs to this source, not to blank sky or a neighbour's trace |
-| **attributable** (`shared`): where other sources' traces overlap the feature, it goes to the trace it is centred on if that trace is ≥ 1 px closer than any other; if several traces are within 1 px, it is kept once (closest trace, then highest S/N) with the other sources in `alt_sources` | a real line lies on every trace that crosses it; with one roll angle, traces closer than ~1 px cannot be told apart |
+| **attributable** (`shared`): where other sources' traces overlap the feature, it goes to the trace it is centred on if that trace is ≥ 1 px closer than any other; if several traces are within 1 px, every one of those sources keeps it, linked by `shared_id` with the others in `alt_sources`; `primary` marks one per group (closest trace, then highest S/N) for counting each feature once | a real line lies on every trace that crosses it; with one roll angle, traces closer than ~1 px cannot be told apart |
 | **not a fragment** (`fragment`): on a source whose segment touches a brighter one with an overlapping trace, the line must be on the piece's own trace (as above) and ≥ 1 px farther from the parent's; it is then kept with `in_parent` | a piece of a large galaxy cannot claim the galaxy's lines |
 | **coverage ≥ 0.5** (`masked`): at most half the source profile is masked (DQ) at the line's rows | not a "line" made at the edge of masked pixels |
 | **not a spike** (`spike`): the brightest pixel is not > 5× the mean of its four neighbours (tested where it alone is > 6σ) | not an unflagged hot pixel or cosmic ray (these repeat in exposures at the same pointing) |
@@ -793,6 +793,38 @@ must pass every one of these tests:
 
 With a single exposure the last test is replaced by S/N ≥ 7, and the
 candidate is flagged.
+
+**Search on the stack of a roll (`--line-search stack`).** Instead of
+requiring a line in ≥ 2 exposures, the 1D spectra of all exposures of one
+detector and roll angle are stacked (inverse-variance mean on a common
+wavelength grid; the contamination model as the median over exposures, so
+a neighbour's feature in one or two dithers does not veto a line) and
+searched once at S/N > 5. Each candidate is then measured at its
+wavelength in every exposure, whatever its S/N there. It is kept if
+
+- the spectrum tests (`broad`, `sideband` with its S/N limit scaled by
+  √n for n exposures, `contam_feature`, `mf_residual`) pass on the stack;
+- the shape tests pass on the stack of the exposures' residual images
+  around the line: `off_trace` (centre within 0.8 × the half-width),
+  `elongated` (≤ 7 rows longer than the source), `diffuse`, and `tilted`
+  (the light joined to the line, smoothed and > 2.5σ, does not reach
+  > 2.2 × the source's window across the dispersion along an axis tilted
+  > 20° from it: a crossing trace). The stack shows a line's real offset
+  from the trace and its faint wings, hence the looser limits than per
+  exposure;
+- the remaining tests (`zeroth`, `masked`, `spike`, ...) pass in at least
+  half the exposures that cover it (`fragment` and `shared` counted only
+  where the exposure sees the line at S/N ≥ 3);
+- its flux is consistent between exposures (χ² p > 10⁻³, with a 5 %
+  calibration allowance). If one exposure disagrees and the others agree
+  and still detect the line at S/N ≥ 5, the line is kept and that exposure
+  named in `outlier_exposure`; a cosmic ray or hot pixel in one exposure
+  leaves no line behind and is rejected.
+
+`snr_line` is then the stack's S/N. These limits were set on 7 exposures
+of WFI01 at roll 164.9° (visit 002001 dithers 0001, 0003, 0004, 0006,
+0007, 0008 and visit 001001 exposure 0001) by inspecting the stacked
+images; they are not tested yet with fewer exposures.
 
 **Empirical noise.** The matched-filter S/N of each spectrum is divided by
 its own robust scatter (1.4826 × the median absolute deviation over the
