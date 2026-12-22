@@ -36,18 +36,23 @@ def continuum(flux, width=41):
 
 
 def matched_filter(flux, err, cont, sigma_rows):
-    """Returns line flux estimate (sum over profile) and S/N per row."""
+    """Returns line flux estimate (sum over profile) and S/N per row; NaN
+    where good pixels cover less than half of the profile (at a gap the
+    filter would otherwise measure the gap's edge as a line)."""
     r = flux - cont
-    w = 1.0 / np.where(np.isfinite(err) & (err > 0), err, np.inf) ** 2
-    r = np.where(np.isfinite(r), r, 0.0)
+    good = np.isfinite(err) & (err > 0) & np.isfinite(r)
+    w = 1.0 / np.where(good, err, np.inf) ** 2
+    r = np.where(good, r, 0.0)
     h = int(np.ceil(3 * sigma_rows))
     x = np.arange(-h, h + 1)
     k = np.exp(-0.5 * (x / sigma_rows) ** 2)
     k /= k.sum()
     num = np.convolve(r * w, k[::-1], mode="same")
     den = np.convolve(w, (k ** 2)[::-1], mode="same")
-    amp = np.where(den > 0, num / np.maximum(den, 1e-30), np.nan)
-    snr = np.where(den > 0, num / np.sqrt(np.maximum(den, 1e-30)), np.nan)
+    use = (den > 0) & (np.convolve(good, (k ** 2)[::-1], mode="same")
+                       >= 0.5 * np.sum(k ** 2))
+    amp = np.where(use, num / np.maximum(den, 1e-30), np.nan)
+    snr = np.where(use, num / np.sqrt(np.maximum(den, 1e-30)), np.nan)
     return amp, snr
 
 
@@ -1032,6 +1037,7 @@ def line_table(rows):
 SPECTRUM_TESTS = ("broad", "sideband", "contam_feature", "mf_residual")
 LIGHT_TESTS = ("off_trace", "elongated", "fragment", "shared")
 STACK_EXP_SNR = 3.0
+STACK_PASS_FRAC = 0.5  # fraction of the covering exposures that must pass
 STACK_CHI2_P = 1e-3    # line fluxes of the exposures inconsistent with
                        # each other at this p-value: one exposure's artefact
 
@@ -1105,9 +1111,9 @@ def confirm_stack(stack, found, names):
     every exposure (`search_exposure` with forced=). A line is kept if
 
     - it passes the spectrum tests (SPECTRUM_TESTS) in the stack;
-    - it passes the other tests in at least half the exposures that cover
-      it (LIGHT_TESTS only where the exposure sees it at S/N >=
-      STACK_EXP_SNR);
+    - it passes the other tests in a fraction STACK_PASS_FRAC of the
+      exposures that cover it (LIGHT_TESTS only where the exposure sees it
+      at S/N >= STACK_EXP_SNR);
     - its flux in the exposures is consistent (chi^2 p > STACK_CHI2_P), so
       one exposure's hot pixel or cosmic ray cannot make it.
 
@@ -1137,7 +1143,7 @@ def confirm_stack(stack, found, names):
                        and (f not in LIGHT_TESTS
                             or r["snr"] >= STACK_EXP_SNR)]
                   for _, r in cl]
-            if 2 * sum(ok) < len(cl):
+            if sum(ok) < STACK_PASS_FRAC * len(cl):
                 continue
             a = np.array([r["amp"] for _, r in cl])
             s = np.array([abs(r["amp"]) * r["noise_scale"]
