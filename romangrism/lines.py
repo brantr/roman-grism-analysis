@@ -1060,8 +1060,8 @@ def search_stack(outdir, names, suffix="", nsig=5.0):
     """Line candidates in the stacked 1D spectra of one group's exposures
     (same detector and roll, common catalog IDs): each source's spectra
     (and sidebands, contamination and median-filter residual) are resampled
-    onto extract.LAM_GRID and averaged with inverse-variance weights, then
-    searched as one spectrum (`find_lines`). Returns {source ID: [candidate,
+    onto extract.LAM_GRID and averaged with inverse-variance weights (the
+    contamination: median), then searched as one spectrum (`find_lines`). Returns {source ID: [candidate,
     ...]}; the candidates' rows are LAM_GRID rows."""
     import os
 
@@ -1081,7 +1081,7 @@ def search_stack(outdir, names, suffix="", nsig=5.0):
     mf = "MFRESID" in As[0].dtype.names
     out = {}
     for i, sid in enumerate(np.asarray(t["id"], int)):
-        acc = {}
+        acc, cons = {}, []
         for A, ro in zip(As, rowof):
             k = ro.get(int(sid))
             if k is None:
@@ -1091,11 +1091,11 @@ def search_stack(outdir, names, suffix="", nsig=5.0):
             sf, se = resample(w, A["SIDEBAND"][k], A["SIDEBAND_ERR"][k],
                               LAM_GRID)
             one = np.ones(len(w))
-            con = resample(w, A["CONTAM"][k], one, LAM_GRID)[0]
+            cons.append(resample(w, A["CONTAM"][k], one, LAM_GRID)[0])
             mr = (resample(w, A["MFRESID"][k], one, LAM_GRID)[0] if mf
                   else None)
             for key, val, err in (("f", f, e), ("s", sf, se),
-                                  ("c", con, e), ("m", mr, e)):
+                                  ("m", mr, e)):
                 if val is None:
                     continue
                 ok = np.isfinite(val) & np.isfinite(err) & (err > 0)
@@ -1110,6 +1110,11 @@ def search_stack(outdir, names, suffix="", nsig=5.0):
                     for k, (n, d) in acc.items()}
             err = {k: np.where(d > 0, 1.0 / np.sqrt(d), np.nan)
                    for k, (n, d) in acc.items()}
+        # contamination: median over exposures, so that a neighbour's
+        # feature in a minority of dithers does not veto the line (one
+        # crossing it in every dither still does)
+        with nan_ok():
+            mean["c"] = np.nanmedian(cons, axis=0)
         cs = find_lines(LAM_GRID, mean["f"], err["f"],
                         sigma_rows=source_sigma_rows(t, i), nsig=nsig,
                         side=mean.get("s"), side_err=err.get("s"),
@@ -1147,11 +1152,14 @@ def confirm_stack(stack, found, names):
     rows = []
     for sid, cs in stack.items():
         for c in cs:
-            if [f for f in failed_tests(dict(c, struct=0.0))
-                    if f in SPECTRUM_TESTS]:
-                continue
             cl = meas.get((sid, c["wave"]), [])
             if not cl:
+                continue
+            # the sideband S/N limit is for one exposure: in a stack of n it
+            # grows as sqrt(n) for the same fraction of the line's light
+            if [f for f in failed_tests(dict(c, struct=0.0),
+                                        side_snr=3.0 * np.sqrt(len(cl)))
+                    if f in SPECTRUM_TESTS]:
                 continue
             ok = [not [f for f in failed_tests(r) if f not in SPECTRUM_TESTS
                        and (f not in LIGHT_TESTS
