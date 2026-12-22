@@ -809,40 +809,55 @@ def empty_line_table():
             ("n_exp", int), ("n_cover", int), ("snr_line", float),
             ("snr_min", float), ("snr_max", float), ("noise_scale", float),
             ("exposures", str), ("single_exposure", bool),
-            ("alt_sources", str), ("in_parent", int),
+            ("alt_sources", str), ("shared_id", int), ("primary", bool),
+            ("in_parent", int),
             ("xdet_first", float), ("ydet_first", float),
             ("flux_ref", float), ("is_star", bool), ("z_if_Ha", float),
             ("z_if_OIII", float), ("pair_id", str)]
     return Table(names=[c for c, _ in cols], dtype=[d for _, d in cols])
 
 
-def resolve_ambiguous(rows, dx=4.0, dy=8.0):
-    """A line on traces that cannot be told apart is confirmed for each of
-    their sources; keep it once, for the source whose trace it is closest
-    to (then the highest S/N), and list the others in `alt_sources`."""
-    drop = set()
+def link_shared(rows, dx=4.0, dy=8.0):
+    """Lines of different sources at the same detector position (same
+    first exposure, within dx, dy px) are one feature on overlapping traces.
+    With one roll angle it cannot be told whose it is, so every row is
+    kept and they are linked: `shared_id` (common to the group, 0 when
+    alone), `alt_sources` (the group's other sources) and `primary` (one per
+    group, to count each feature once: the source whose trace it is
+    closest to, then the highest S/N). Another roll angle can decide."""
+    gid = [0] * len(rows)
+    n = 0
     for i, r in enumerate(rows):
-        if i in drop or not r.get("alt_sources"):
+        if gid[i]:
             continue
-        alts = {int(v) for v in r["alt_sources"].split(",") if v}
-        grp = [i] + [j for j, q in enumerate(rows) if j != i
-                     and j not in drop and q["id"] in alts
+        e = str(r.get("exposures", "")).split(",")[0]
+        grp = [i] + [j for j, q in enumerate(rows) if j > i and not gid[j]
+                     and q["id"] != r["id"]
+                     and str(q.get("exposures", "")).split(",")[0] == e
                      and abs(q["xdet_first"] - r["xdet_first"]) < dx
                      and abs(q["ydet_first"] - r["ydet_first"]) < dy]
         if len(grp) < 2:
             continue
+        n += 1
+        for j in grp:
+            gid[j] = n
+    for g in set(gid) - {0}:
+        grp = [j for j in range(len(rows)) if gid[j] == g]
+        ids = {rows[j]["id"] for j in grp}
         def key(j):
             fd = rows[j].get("feat_dist", np.nan)
             return (fd if np.isfinite(fd) else 99.0, -rows[j]["snr_line"])
         best = min(grp, key=key)
-        allids = set()
         for j in grp:
-            allids |= {rows[j]["id"]} | {int(v) for v in str(
-                rows[j].get("alt_sources", "")).split(",") if v}
-        rows[best]["alt_sources"] = ",".join(
-            str(v) for v in sorted(allids - {rows[best]["id"]}))
-        drop |= set(grp) - {best}
-    return [r for j, r in enumerate(rows) if j not in drop]
+            alts = {int(v) for v in str(rows[j].get("alt_sources", "")
+                                        ).split(",") if v} | ids
+            rows[j]["alt_sources"] = ",".join(
+                str(v) for v in sorted(alts - {rows[j]["id"]}))
+            rows[j]["primary"] = j == best
+    for j, r in enumerate(rows):
+        r["shared_id"] = gid[j]
+        r.setdefault("primary", True)
+    return rows
 
 
 def flag_shared(res, dx=8.0, dy=8.0, min_snr=4.0, ids=None):
@@ -884,10 +899,8 @@ def flag_shared(res, dx=8.0, dy=8.0, min_snr=4.0, ids=None):
             r["owner_of_shared"] = len(others)
             continue
         # traces that overlap within the margin cannot be told apart with
-        # one roll angle. The line is kept once, on the trace closest to
-        # it (then the strongest extraction), flagged with the other
-        # sources it may belong to; a second roll resolves it.
-        # (each such source keeps it here; `confirm_multi` keeps one)
+        # one roll angle: each such source keeps the line, linked to the
+        # others (`link_shared`); a second roll resolves it.
         close = [o for o in others if dist(o) - d0 < SHARED_MARGIN_PX]
         r["n_shared"] = 0
         if ids is not None:
@@ -1014,9 +1027,9 @@ def confirm_multi(found, names, dwave=25.0, single_snr=7.0):
 
 def line_table(rows):
     """The line table from `line_row` rows: lines on traces that cannot be
-    told apart kept once (`resolve_ambiguous`), and line pairs noted."""
+    told apart linked (`link_shared`), and line pairs noted."""
     from astropy.table import Table
-    rows = resolve_ambiguous(rows)
+    rows = link_shared(rows)
     C = Table(rows=rows) if rows else empty_line_table()
     if len(C):
         pz = {}
