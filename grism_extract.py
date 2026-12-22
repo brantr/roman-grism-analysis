@@ -810,10 +810,21 @@ def run_extract(args):
     forward-model spectra (spec1d_<name>.fits: continuum and lines) are
     extracted too, since the trace check, the GUI's continuum and the
     photo-z comparison use them; the line search uses the median-filtered
-    ones (spec1d_<name>_mf.fits)."""
-    if args.bkg == "median":
-        for_each_exposure(args, "extract", bkg="model")
-    for_each_exposure(args, "extract", bkg=args.bkg)
+    ones (spec1d_<name>_mf.fits). Then the 2D spectra of each group's
+    exposures are stacked (spec2d_<group>[_mf].fits), in the same modes;
+    different roll angles are not stacked in 2D."""
+    from romangrism import extract as ex
+    modes = ["model", "median"] if args.bkg == "median" else [args.bkg]
+    for b in modes:
+        for_each_exposure(args, "extract", bkg=b)
+    for gname, ps in groups_of(plan(args.datadir, args.ref)).items():
+        names = [tag(p["grism"], p) for p in ps]
+        for b in modes:
+            t0 = time.time()
+            path = ex.stack_2d(ps, names, gname, args.outdir, bkg_mode=b,
+                               verbose=False)
+            say(f"{gname}: 2D stack of {len(names)} exposure(s) -> "
+                f"{os.path.basename(path)} ({time.time() - t0:.0f}s)")
 
 
 def run_lines(args):

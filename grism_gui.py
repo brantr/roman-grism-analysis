@@ -4144,83 +4144,67 @@ class Inspector(QtWidgets.QMainWindow):
         self._place_2d()
 
     def _draw_stacks(self):
-        """Inverse-variance stacks of the clean cutouts, per roll angle."""
+        """Inverse-variance stacks of the clean cutouts, per roll angle,
+        as in the pipeline's spec2d_<group> (extract.rectify): on the
+        common wavelength grid, sub-pixel trace position taken out, in
+        f_lambda per pixel."""
         from scipy.ndimage import gaussian_filter
+
+        from romangrism.extract import LAM_GRID, rectify
         for st in self.p2d_stack:
-            cuts = []
+            recs = []
             for e in st["exps"]:
                 if e not in self._cuts:
                     self._cuts[e] = self._cut_for(e)
                 c, k = self._cuts[e]
-                if c is None:
-                    continue
-                w = self.S.spec[e]["WAVE"][k].astype(float)
-                if np.isfinite(w).sum() > 2:
-                    cuts.append((e, c, w))
+                r = rectify(self.S.model(e)[0], k, c) if c is not None \
+                    else None
+                if r is not None:
+                    recs.append((c["half"],) + r)
             row = self.p2d_stack_rows[self.p2d_stack.index(st)]
-            row.setVisible(len(cuts) >= 2)
+            row.setVisible(len(recs) >= 2)
             st["ref"] = None
-            if len(cuts) < 2:
+            if len(recs) < 2:
                 st["im"].clear()
                 continue
-            e0, c0, w0 = cuts[0]
-            half = min(c["half"] for _, c, _ in cuts)
-            nr = c0["sci"].shape[0]
-            num = np.zeros((nr, 2 * half + 1))
+            half = min(h for h, _, _, _ in recs)
+            num = np.zeros((len(LAM_GRID), 2 * half + 1))
             den = np.zeros_like(num)
-            ok0 = np.isfinite(w0)
-            for e, c, w in cuts:
-                h = c["half"]
+            for h, k0, s, v in recs:
                 sl = slice(h - half, h + half + 1)
-                wt = np.where(c["good"][:, sl] & (c["var"][:, sl] > 0),
-                              1.0 / np.where(c["var"][:, sl] > 0,
-                                             c["var"][:, sl], 1.0), 0.0)
-                sw = np.where(wt > 0, c["sci"][:, sl], 0.0) * wt
-                # this exposure's rows at the reference rows' wavelengths
-                ok = np.isfinite(w)
-                o = np.argsort(w[ok])
-                pos = np.interp(w0[ok0], w[ok][o],
-                                np.where(ok)[0][o].astype(float),
-                                left=np.nan, right=np.nan)
-                good = np.isfinite(pos)
-                i0 = np.clip(np.floor(pos[good]).astype(int), 0,
-                             sw.shape[0] - 2)
-                f = (pos[good] - i0)[:, None]
-                rows0 = np.where(ok0)[0][good]
-                num[rows0] += (1 - f) * sw[i0] + f * sw[i0 + 1]
-                den[rows0] += (1 - f) * wt[i0] + f * wt[i0 + 1]
-            with np.errstate(invalid="ignore", divide="ignore"):
-                img = np.where(den > 0, num / den, 0.0)
+                ok = np.isfinite(v[:, sl]) & (v[:, sl] > 0)
+                w = np.where(ok, 1.0 / np.where(ok, v[:, sl], 1.0), 0.0)
+                num[k0:k0 + len(s)] += np.where(ok, s[:, sl], 0.0) * w
+                den[k0:k0 + len(s)] += w
             # only the rows with data (no blank ends)
             cov = np.where(den.sum(1) > 0)[0]
-            r0, r1 = (int(cov[0]), int(cov[-1]) + 1) if len(cov) else (0, 0)
-            img, den = img[r0:r1], den[r0:r1]
-            if not len(img):
+            if not len(cov):
                 st["im"].clear()
                 continue
+            r0, r1 = int(cov[0]), int(cov[-1]) + 1
+            with np.errstate(invalid="ignore", divide="ignore"):
+                img = np.where(den > 0, num / den, 0.0)[r0:r1]
+            den = den[r0:r1]
             arr = img.T
             if self.smooth2d:
                 arr = gaussian_filter(arr, 0.8)
             st["im"].setImage(arr, autoLevels=False)
             self._register_levels(st["key"], st["im"], img[den > 0], 2)
-            st["ref"] = (e0, self._cuts[e0][1], half, r0)
+            st["ref"] = (float(LAM_GRID[r0]), half)
             if st["lab"] is not None:
-                st["lab"].setText(f"stack ×{len(cuts)}\n{st['roll']:.1f}°")
+                st["lab"].setText(f"stack ×{len(recs)}\n{st['roll']:.1f}°")
 
     def _place_2d(self):
         """Map each 2D image's row axis onto the current wavelength axis."""
+        from romangrism.combine import DLAM
         # the wavelength range the 2D images cover (observed frame), for
         # the default x-range of the spectra
         ext = []
         for st in getattr(self, "p2d_stack", []):
             if st["ref"] is None or st["im"].image is None:
                 continue
-            e, k, half, r0 = st["ref"]
-            w = self.S.spec[e]["WAVE"][k].astype(float)
-            ok = np.isfinite(w)
-            i0, i1 = np.where(ok)[0][[0, -1]]
-            dl = (w[i1] - w[i0]) / (i1 - i0)
-            l0 = w[i0] - i0 * dl + r0 * dl
+            l0, half = st["ref"]
+            dl = DLAM
             f = 1.0 / (1 + self.z) if self.rest else 1.0
             nr = st["im"].image.shape[1]
             st["im"].setRect(QtCore.QRectF(
