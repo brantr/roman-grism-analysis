@@ -794,6 +794,38 @@ must pass every one of these tests:
 With a single exposure the last test is replaced by S/N ≥ 7, and the
 candidate is flagged.
 
+**Search on the stack of a roll (`--line-search stack`).** Instead of
+requiring a line in ≥ 2 exposures, the 1D spectra of all exposures of one
+detector and roll angle are stacked (inverse-variance mean on a common
+wavelength grid; the contamination model as the median over exposures, so
+a neighbour's feature in one or two dithers does not veto a line) and
+searched once at S/N > 5. Each candidate is then measured at its
+wavelength in every exposure, whatever its S/N there. It is kept if
+
+- the spectrum tests (`broad`, `sideband` with its S/N limit scaled by
+  √n for n exposures, `contam_feature`, `mf_residual`) pass on the stack;
+- the shape tests pass on the stack of the exposures' residual images
+  around the line: `off_trace` (centre within 0.8 × the half-width),
+  `elongated` (≤ 7 rows longer than the source), `diffuse`, and `tilted`
+  (the light joined to the line, smoothed and > 2.5σ, does not reach
+  > 2.2 × the source's window across the dispersion along an axis tilted
+  > 20° from it: a crossing trace). The stack shows a line's real offset
+  from the trace and its faint wings, hence the looser limits than per
+  exposure;
+- the remaining tests (`zeroth`, `masked`, `spike`, ...) pass in at least
+  half the exposures that cover it (`fragment` and `shared` counted only
+  where the exposure sees the line at S/N ≥ 3);
+- its flux is consistent between exposures (χ² p > 10⁻³, with a 5 %
+  calibration allowance). If one exposure disagrees and the others agree
+  and still detect the line at S/N ≥ 5, the line is kept and that exposure
+  named in `outlier_exposure`; a cosmic ray or hot pixel in one exposure
+  leaves no line behind and is rejected.
+
+`snr_line` is then the stack's S/N. These limits were set on 7 exposures
+of WFI01 at roll 164.9° (visit 002001 dithers 0001, 0003, 0004, 0006,
+0007, 0008 and visit 001001 exposure 0001) by inspecting the stacked
+images; they are not tested yet with fewer exposures.
+
 **Empirical noise.** The matched-filter S/N of each spectrum is divided by
 its own robust scatter (1.4826 × the median absolute deviation over the
 searched rows) when that exceeds 1. A spectrum whose residuals

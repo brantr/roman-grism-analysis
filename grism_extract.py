@@ -1566,14 +1566,6 @@ def main():
                     help="extract: keep each exposure's rectified 2D "
                          "spectra (spec2d_<exposure>.fits, ~0.8 GB each) "
                          "after stacking them into spec2d_<group>.fits")
-    ap.add_argument("--line-search", choices=["exposures", "stack"],
-                    default="exposures",
-                    help="lines: 'exposures' (default) finds lines in each "
-                         "exposure and keeps those passing every test in "
-                         ">= 2 of them; 'stack' finds them in the stacked "
-                         "spectra of each detector and roll angle, then "
-                         "checks them in every exposure "
-                         "(lines.confirm_stack)")
     ap.add_argument("--median-params",
                     choices=["default", "plain", "classic"],
                     default="default",
@@ -1607,6 +1599,14 @@ def main():
                     help="detect: on a noise-weighted combination of all "
                          "direct-image filters (default), or on the "
                          "reference filter alone (--ref)")
+    ap.add_argument("--line-search", choices=["exposures", "stack"],
+                    default="exposures",
+                    help="lines: 'exposures' (default) finds lines in each "
+                         "exposure and keeps those passing every test in "
+                         ">= 2 of them; 'stack' finds them in the stacked "
+                         "spectra of each detector and roll angle, then "
+                         "checks them in every exposure "
+                         "(lines.confirm_stack)")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="print every message and warning; by default each "
                          "stage shows a progress bar and summary lines, and "
