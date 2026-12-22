@@ -1125,7 +1125,7 @@ def search_stack(outdir, names, suffix="", nsig=5.0):
     return out
 
 
-def confirm_stack(stack, found, names):
+def confirm_stack(stack, found, names, nsig=5.0):
     """Lines of one group from its stack (`search_stack`), each measured in
     every exposure (`search_exposure` with forced=). A line is kept if
 
@@ -1134,7 +1134,9 @@ def confirm_stack(stack, found, names):
       exposures that cover it (LIGHT_TESTS only where the exposure sees it
       at S/N >= STACK_EXP_SNR);
     - its flux in the exposures is consistent (chi^2 p > STACK_CHI2_P), so
-      one exposure's hot pixel or cosmic ray cannot make it.
+      one exposure's hot pixel or cosmic ray cannot make it. If only one
+      exposure disagrees and the others detect the line at S/N >= nsig,
+      the line is kept with that exposure in `outlier_exposure`.
 
     Same table as `confirm_multi`, with the stack's S/N as snr_line."""
     from scipy.stats import chi2
@@ -1172,13 +1174,25 @@ def confirm_stack(stack, found, names):
                           / max(abs(r["snr_formal"]), 1e-6)
                           for _, r in cl])
             s = np.hypot(s, STACK_FLUX_SYS * abs(c["amp"]))
-            if len(cl) > 1:
-                w = 1.0 / s ** 2
-                x2 = float(np.sum(w * (a - np.sum(w * a) / w.sum()) ** 2))
-                if chi2.sf(x2, len(cl) - 1) < STACK_CHI2_P:
-                    continue
+            # inconsistent fluxes: drop the most discrepant exposure (named
+            # in outlier_exposure) if the others agree and still detect the
+            # line; a cosmic ray or hot pixel leaves nothing behind
+            use = np.ones(len(cl), bool)
+            for _ in range(2):
+                w = use / s ** 2
+                x2 = w * (a - np.sum(w * a) / w.sum()) ** 2
+                if use.sum() < 2 or chi2.sf(x2.sum(), use.sum() - 1) \
+                        >= STACK_CHI2_P:
+                    break
+                use[np.argmax(x2)] = False
+            else:
+                continue
+            if not use.all() and np.sum(w * a) / np.sqrt(w.sum()) < nsig:
+                continue
             row = line_row(sid, cl, found, names, id2k, t0, star_mask,
                            snr_line=c["snr"])
             row["wave"] = float(c["wave"])
+            row["outlier_exposure"] = ",".join(
+                names[e] for (e, _), u in zip(cl, use) if not u)
             rows.append(row)
     return line_table(rows)
