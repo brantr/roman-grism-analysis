@@ -11,7 +11,7 @@ Steps (run in order; each writes to the output directory):
     model   - forward-model the whole grism image (all sources' first and
               zeroth orders + structured background); fits the zeroth-order
               offsets from a first pass if needed.
-    features - fit the zeroth orders with empirical (NMF) templates and the
+    features - fit the zeroth orders with an empirical profile and the
               V patterns of very bright stars' zeroth orders with their own
               symmetric parts; mask what the fits leave behind
               (mask_<name>.fits, applied by extract and lines). Optional:
@@ -594,6 +594,9 @@ def _w_model(p, name, outdir, refit_zeroth=False, psf="auto"):
         print(f"  zeroth order: n={z['n']} frac={z['frac']:.4f} "
               f"dx0={z['dx']['coef'][0]:.1f} dy0={z['dy']['coef'][0]:.1f}"
               f" (rms {z['dx']['rms']:.2f}, {z['dy']['rms']:.2f} px)")
+        if max(z["dx"]["rms"], z["dy"]["rms"]) > tr.ZEROTH_MAX_RMS:
+            print("  WARNING: the zeroth-order fit is unreliable (scatter > "
+                  f"{tr.ZEROTH_MAX_RMS} px); zeroth orders may be left in")
     print(f"{name}: full model")
     fw.run(p, name, outdir=outdir, use_zeroth=True, psf=psf)
 
@@ -607,11 +610,11 @@ def _w_extract(p, name, outdir, bkg="model"):
           f"({time.time() - t0:.0f}s)")
 
 
-def _w_features(p, name, outdir):
+def _w_features(p, name, outdir, template=None):
     from romangrism import features as ft
     t0 = time.time()
     print(f"{name}: zeroth orders and V patterns")
-    ft.fit_exposure(p, name, outdir)
+    ft.fit_exposure(p, name, outdir, template=template)
     print(f"{name}: features done ({time.time() - t0:.0f}s)")
 
 
@@ -802,7 +805,27 @@ def run_features(args):
     """Fit the zeroth orders (and the V patterns of very bright stars) with
     empirical models; mask what the fits leave behind. Writes
     mask_<grism>.fits, which extract and lines apply."""
-    for_each_exposure(args, "features")
+    from astropy.io import fits
+    done = for_each_exposure(args, "features")
+    # exposures with too few isolated zeroth orders for their own profile:
+    # refit with the best-sampled profile of the same detector
+    hdr = {n: fits.getheader(os.path.join(args.outdir, f"mask_{n}.fits"))
+           for n in done}
+    redo = []
+    for n, (p, _) in done.items():
+        own = [m for m, (q, _) in done.items() if hdr[m]["ZTEMPL"] == "own"
+               and q["detector"] == p["detector"]]
+        if hdr[n]["ZTEMPL"] == "none" and own:
+            best = max(own, key=lambda m: hdr[m]["NZTEMPL"])
+            say(f"features: {n} has too few isolated zeroth orders "
+                f"({hdr[n]['NZTEMPL']}); shared profile from {best}")
+            redo.append((p, n, dict(template=best)))
+        elif hdr[n]["ZTEMPL"] == "none":
+            say(f"features: {n} has too few isolated zeroth orders "
+                f"({hdr[n]['NZTEMPL']}) and no other exposure has a "
+                "profile; left as modelled")
+    if redo:
+        for_each_exposure(args, "features", items=redo)
 
 
 def run_extract(args):
