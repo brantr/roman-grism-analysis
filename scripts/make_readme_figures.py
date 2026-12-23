@@ -89,7 +89,8 @@ def main():
         if os.path.exists(sp):
             shutil.copy(sp, os.path.join(a.dest, dst))
 
-    # 4. zeroth order: stacked residual below bright stars
+    # 4. zeroth order: median image of bright sources' zeroth orders, before
+    # and after the model and after features
     F = fits.open(os.path.join(a.outdir, f"fmodel_{name}.fits"))
     R = np.nan_to_num(F["RESIDUAL"].data)
     M = F["MODEL"].data
@@ -97,9 +98,10 @@ def main():
     z = load_json(os.path.join(a.outdir, f"zeroth_{name}.json"))
     tot = np.asarray(t["fm_counts_total"])
     D = np.nan_to_num(g.data) - B
+    K = fits.getdata(os.path.join(a.outdir, f"mask_{name}.fits"), "FEATURE")
     hx, hy = 40, 40
     from romangrism.trace import eval_poly
-    sd, sr = [], []
+    sd, sr, sf = [], [], []
     for i in np.argsort(-tot)[:60]:
         x, y = float(t["x"][i]), float(t["y"][i])
         ix = int(round(x + eval_poly(z["dx"], [x], [y])[0]))
@@ -108,23 +110,27 @@ def main():
             sl = np.s_[iy - hy:iy + hy + 1, ix - hx:ix + hx + 1]
             sd.append(D[sl] / tot[i])
             sr.append(R[sl] / tot[i])
-    fig, ax = plt.subplots(1, 2, figsize=(8.4, 4.3))
+            sf.append((R[sl] - K[sl]) / tot[i])
+    fig, ax = plt.subplots(1, 3, figsize=(12, 4.3))
     md = np.median(np.array(sd), axis=0)
     mr = np.median(np.array(sr), axis=0)
+    mf = np.median(np.array(sf), axis=0)
     vmax = np.percentile(md, 99.9)
-    for x_, m, ttl in zip(ax, (md, mr), (
-            "data − background", "after subtracting the model")):
+    for x_, m, ttl in zip(ax, (md, mr, mf), (
+            "data − background", "after model (direct image)",
+            "after features (fitted shape)")):
         x_.imshow(m.T, origin="lower", cmap="magma", vmin=-0.1 * vmax,
                   vmax=vmax, extent=[-hy, hy, -hx, hx])
         x_.set_title(ttl)
         x_.set_xlabel("Δ detector y [px]")
     ax[0].set_ylabel("Δ detector x [px]")
-    fig.suptitle(f"Zeroth order: median stack of {len(sd)} bright sources at "
+    fig.suptitle(f"Zeroth order: median of {len(sd)} bright sources at "
                  f"the fitted offset (Δx≈{z['dx']['coef'][0]:.0f}, "
                  f"Δy≈{z['dy']['coef'][0]:.0f} px); "
                  f"{100 * z['frac']:.2f} % of the 1st-order flux")
     plt.tight_layout()
-    plt.savefig(os.path.join(a.dest, "04_zeroth_order.png"), dpi=80)
+    plt.savefig(os.path.join(a.dest, "04_zeroth_order.png"), dpi=80,
+                bbox_inches="tight")
     plt.close(fig)
 
     # 5. forward model: full frame data / model / residual

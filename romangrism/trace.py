@@ -852,11 +852,19 @@ def _plots(G, use, W, use_wl, models, grid, profs, wl, res, path):
 
 
 # ------------------------------------------------------------ zeroth order
-def fit_zeroth_order(resid, t, counts_total, dx0=-15.0, dy0=-1379.0,
-                     nstar=60, win0=40, win=8, niter=3, ny=4088, nx=4088):
+ZEROTH_MAX_RMS = 2.5   # px: a fit with a larger scatter is unreliable (chance
+                       # matches within the +-8 px window give ~5 px)
+
+
+def fit_zeroth_order(resid, t, counts_total, dx0=(-20.0, -1.0, -24.0),
+                     dy0=(-1384.0, -18.0, -2.0), nstar=60, win0=40, win=8,
+                     niter=3, ny=4088, nx=4088):
     """Locate zeroth-order images of bright sources in a residual image
     (data - background - first-order model) and fit their offset from the
-    direct-image position as a linear function of detector position.
+    direct-image position as a linear function of detector position. The
+    search starts from the offsets measured on WFI01 (dx0, dy0: constant, y
+    and x terms): from a constant offset, exposures with few bright sources
+    converged on chance matches.
 
     Returns (model dict with 'dx','dy' polynomials, 'frac' median flux
     fraction relative to total first-order counts, per-star table)."""
@@ -866,8 +874,8 @@ def fit_zeroth_order(resid, t, counts_total, dx0=-15.0, dy0=-1379.0,
     yy, xx = np.mgrid[-8:9, -8:9]
     ap = (xx ** 2 + yy ** 2) <= 36
     ann = (xx ** 2 + yy ** 2) > 49
-    mdx = dict(coef=[dx0, 0.0, 0.0], order=1)
-    mdy = dict(coef=[dy0, 0.0, 0.0], order=1)
+    mdx = dict(coef=list(dx0), order=1)
+    mdy = dict(coef=list(dy0), order=1)
     for it in range(niter):
         w = win0 if it == 0 else win
         rows = []

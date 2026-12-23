@@ -355,11 +355,15 @@ The residuals in the bottom-left panel are 0.04 px rms in Δx and 0.2 px in
 the blue edge. The bottom-middle panel shows the stacked stellar spectra
 used to find the edges.
 
-The pipeline also fits the **zeroth order**: a faint, compact image of each
-source about 1384 px below its first-order trace, carrying about 0.3 % of
-the first-order flux. It is found by stacking the residuals of bright
-sources. These spots are a major source of fake "emission lines" if they are
-left unmodelled.
+The pipeline also fits the **zeroth order**: a faint, very short spectrum of
+each source about 1384 px below its direct-image position, carrying about
+0.3 % of the first-order flux. It is found in the residuals of bright
+sources; the search starts from the offsets measured on WFI01, and `model`
+warns if the fit's scatter exceeds 2.5 px. Zeroth orders are a major source
+of fake "emission lines" if they are left unmodelled. `model` draws them as
+the source's direct image, which leaves the middle panel's residual (a hole
+in a streak); `features` (step 4b) replaces that with their real shape
+(right panel).
 
 ![Zeroth-order stack](docs/images/04_zeroth_order.png)
 
@@ -550,14 +554,23 @@ right).
 `features` (`romangrism/features.py`) replaces the modelled zeroth orders
 with fitted ones:
 
-- **Zeroth orders.** An empirical template with three modes, from a
-  non-negative matrix factorisation of the zeroth orders of moderately
-  bright (10–3000 DN/s), isolated sources, normalised by their predicted
-  flux. Each source whose zeroth order is predicted above 1 DN/s gets
-  either a non-negative fit of the modes (when its predicted peak S/N is
-  above 5; ±1 px and ±2 rows of shift allowed), or its predicted flux times
-  the mean template. Zeroth orders of sources outside the field
-  (teardrop-shaped features where they can land) are fitted the same way.
+- **Zeroth orders.** Each one is its source's direct-image stamp, spread
+  along the dispersion by one short profile, so it has the source's width.
+  The profile (61 rows) is fitted to the moderately bright (10–3000 DN/s),
+  isolated zeroth orders of the exposure. Zeroth orders predicted above
+  1 DN/s are then fitted. If the predicted peak S/N is above 5, the fit has
+  six pieces of the profile with free non-negative amplitudes (the source's
+  colour) and a shift of up to 1.2 px and 1.5 rows. If not, only the
+  brightness is fitted, weighted with the median fitted/predicted ratio of
+  the brighter ones. Zeroth orders of sources outside the field
+  (teardrop-shaped features where they can land) are fitted with the typical
+  stamp of the profile's sources.
+- **Shared profile.** An exposure with fewer than 8 isolated zeroth orders
+  uses the profile of the exposure of the same detector that has the most.
+  This is printed, and the header of `mask_<grism>.fits` records it:
+  `ZTEMPL` is `own`, `none` (no exposure had a profile; zeroth orders left as
+  modelled) or the name of the exposure it came from, and `NZTEMPL` is the
+  number of isolated zeroth orders.
 - **V patterns.** At each star whose zeroth order is brighter than
   1000 DN/s, and at each V pattern from a star outside the field (where
   its arms intersect), the column of symmetry is found by mirror
@@ -580,8 +593,8 @@ with fitted ones:
   positions count (the pattern is symmetric; a one-sided excess is a
   source's); they are closed, filled, cleaned of islands under 150 px,
   grown by 2 px and kept within the footprint, so the masked region is a
-  few smooth, symmetric pieces. A zeroth order is masked as a whole (its
-  template's support, symmetric about its column) if at least 10 of its
+  few smooth, symmetric pieces. A zeroth order is masked as a whole (the
+  typical one's support, symmetric about its column) if at least 10 of its
   pixels are left over, and not at all otherwise.
 
 - **Diffuse light.** Last, what is left on scales of ~50 px once every
@@ -602,7 +615,7 @@ Output: `mask_<grism>.fits`: `MASK` (bits: 1 zeroth order fitted, 2 inside
 a V pattern's footprint, 4 masked, 8 diffuse light above 0.2σ subtracted),
 `FEATURE` (the fitted images minus the modelled zeroth orders, plus the
 diffuse light), `DIFFUSE` (the diffuse light alone), `FITS` (one row per fitted feature), and the
-zeroth-order template (`MODES`, `ZTEMPLATE`). `extract` and `lines`
+zeroth-order profile and typical stamp (`ZPROFILE`, `ZSTAMP`). `extract` and `lines`
 subtract `FEATURE` from the data and treat bit 4 as DO_NOT_USE. The step
 is optional: without the file they run as before. After `features`, rerun
 `extract`, `lines` and the later steps.

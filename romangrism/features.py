@@ -12,13 +12,14 @@ these look like emission lines or contaminate the spectra that cross them.
 
 `fit_exposure` replaces the modelled zeroth orders with empirical ones:
 
-  small   an empirical template of the zeroth order with K modes, from a
-          non-negative matrix factorisation (NMF) of the zeroth-order
-          images of moderately bright, isolated sources (normalised by
-          their predicted zeroth-order flux). Each source's zeroth order is
-          fitted with non-negative amplitudes of the modes (a small shift
-          allowed) where it is significant, or set to its predicted flux
-          times the mean template where it is not.
+  small   the source's own direct-image stamp, spread along the dispersion
+          by one short 1D profile (its rows are wavelengths), so that each
+          zeroth order has its source's width and sub-pixel position. The
+          profile is fitted to the moderately bright, isolated sources of
+          the exposure. Where a zeroth order is significant, the amplitudes
+          of Z_PIECES pieces of the profile (the source's colour) and a
+          small shift are fitted; where it is not, only its brightness,
+          weighted with the brightness expected from the significant ones.
   V       a template of the V pattern, built from the brightest instance
           in the exposure, made symmetric about its column of symmetry (the
           smaller of each pixel and its mirror image, which removes
@@ -51,11 +52,15 @@ DIFFUSE_SIG = 0.2         # bit 8 where it exceeds 0.2 x the pixel noise
 MASK_SIGMA = 1.0          # mask where |3x3 mean residual| > 1 x noise
 MASK_GROW = 2             # ... grown by 2 px
 Z_ROWS = (-55, 20)        # zeroth-order cutout: rows around its position
-Z_COLS = 10               # ... and +-10 columns
+Z_COLS = 15               # ... and +-15 columns (more for larger sources)
+Z_TAPS = np.arange(-48, 13)   # rows of the zeroth-order profile
+Z_TILT = 0.01             # its sideways shift, px per row (measured)
+Z_PIECES = (-20, -8, -4, -1, 2)     # last rows of the profile's pieces
 Z_MIN = 1.0               # zeroth orders with predicted flux >= 1 DN/s
 Z_FIT_SNR = 5.0           # fitted with free amplitudes above this S/N
 Z_TEMPLATE_RANGE = (10.0, 3000.0)   # sources used to build the template
-N_MODES = 3
+Z_TEMPLATE_NMIN = 8       # ... at least this many, else the profile of
+                          # another exposure of the detector is used
 V_MIN = 1000.0            # zeroth orders brighter than this (DN/s) are V patterns
 V_ROWS = (-2000, 720)     # V template: rows around the apex
 V_COLS = 800              # ... and +-800 columns
@@ -140,126 +145,172 @@ def _piece_cut(piece, xc, yc, rows, cols, shape):
     return sub
 
 
-def build_zeroth_modes(R, err, bad, others, zpos, k=N_MODES):
-    """NMF modes of the zeroth order from moderately bright, isolated
-    sources. Returns (modes [k, h, w] normalised to unit sum overall, mean
-    template [h, w] with unit sum)."""
-    from sklearn.decomposition import NMF
-    rows, cols = Z_ROWS, Z_COLS
-    stack = []
+def zeroth_images(stamp, profiles, dx=0.0, dy=0.0):
+    """`stamp` (a source's image in its zeroth-order cutout) spread along
+    the dispersion by each of `profiles` [n, len(Z_TAPS)] and shifted by
+    (dx, dy) px: [n, h, w]. Fourier shifts, so nothing is blurred."""
+    pr, pc = -Z_TAPS[0], 8
+    p = np.pad(stamp, ((pr, pr), (pc, pc)))
+    fy, fx = np.fft.fftfreq(p.shape[0]), np.fft.fftfreq(p.shape[1])
+    ph = np.einsum(
+        "nt,ty,tx->nyx", np.asarray(profiles, float),
+        np.exp(-2j * np.pi * np.outer(Z_TAPS + dy, fy)),
+        np.exp(-2j * np.pi * np.outer(Z_TILT * Z_TAPS + dx, fx)),
+        optimize=True)
+    return np.fft.ifft2(np.fft.fft2(p) * ph).real[:, pr:-pr, pc:-pc].astype(
+        np.float32)
+
+
+def zeroth_cutout(z, R, err, bad):
+    """One zeroth order's cutout, large enough for its source: (light, 1 /
+    noise (0 = unusable), the modelled image, rows, cols). The light is the
+    residual plus the modelled image, minus the median of the edge columns."""
+    xc, yc = int(round(z["x"])), int(round(z["y"]))
+    arr, x0, y0 = z["piece"]
+    h, w = arr.shape
+    rows = (min(Z_ROWS[0], y0 - yc + Z_TAPS[0]),
+            max(Z_ROWS[1], y0 + h - yc + Z_TAPS[-1]))
+    cols = max(Z_COLS, xc - x0 + 3, x0 + w - xc + 3)
+    zm = _piece_cut(z["piece"], xc, yc, rows, cols, R.shape)
+    r, ok = _cut(R, xc, yc, rows, cols)
+    b, _ = _cut(bad.astype(np.float32), xc, yc, rows, cols)
+    e, _ = _cut(err, xc, yc, rows, cols)
+    good = ok & (b == 0) & (e > 0) & np.isfinite(e)
+    iw = np.where(good, 1.0 / np.where(good, e, 1.0), 0.0)
+    edge = np.r_[0:4, -4:0]
+    d = r + zm
+    if good[:, edge].sum() > 50:
+        d = d - np.median(d[:, edge][good[:, edge]])
+    return d, iw, zm, rows, cols
+
+
+def fit_zeroth(d, iw, stamp, profiles):
+    """Non-negative amplitudes of `profiles` and a shift (up to 1.2 px in x,
+    1.5 px in y, refined to 0.1 px) for one zeroth order. Returns (image,
+    dx, dy)."""
+    from scipy.optimize import nnls
+    best, x0, y0 = None, 0.0, 0.0
+    for step in (0.5, 0.25, 0.1):
+        cx, cy = x0, y0
+        for dx in cx + step * np.arange(-2, 3):
+            for dy in cy + step * np.arange(-2, 3):
+                if abs(dx) > 1.2 or abs(dy) > 1.5:
+                    continue
+                M = zeroth_images(stamp, profiles, dx, dy)
+                a, rn = nnls((M * iw).reshape(len(M), -1).T, (d * iw).ravel())
+                if best is None or rn < best[0]:
+                    best = (rn, np.tensordot(a, M, 1), dx, dy)
+                    x0, y0 = dx, dy
+    return best[1:]
+
+
+def build_zeroth_profile(R, err, bad, others, zpos, niter=3):
+    """The zeroth order's profile along the dispersion, from moderately
+    bright, isolated sources: non-negative least squares on all of them,
+    alternating with each one's brightness and shift. Returns (profile on
+    Z_TAPS with unit sum, typical stamp of these sources with unit sum,
+    number of sources); the first two are None with fewer than
+    Z_TEMPLATE_NMIN sources."""
+    from scipy.optimize import nnls
+    src = []
     for z in zpos:
         if z is None or not (Z_TEMPLATE_RANGE[0] <= z["flux"]
                              <= Z_TEMPLATE_RANGE[1]):
             continue
         xc, yc = int(round(z["x"])), int(round(z["y"]))
-        r, ok = _cut(R, xc, yc, rows, cols)
-        b, _ = _cut(bad.astype(np.float32), xc, yc, rows, cols)
-        o, _ = _cut(others, xc, yc, rows, cols)
-        if not ok.all() or b.mean() > 0.05:
-            continue
-        zm = _piece_cut(z["piece"], xc, yc, rows, cols, R.shape)
+        o, ok = _cut(others, xc, yc, Z_ROWS, 10)
+        b, _ = _cut(bad.astype(np.float32), xc, yc, Z_ROWS, 10)
+        zm = _piece_cut(z["piece"], xc, yc, Z_ROWS, 10, R.shape)
         # isolated: other sources' light in the cutout small next to it
-        if np.abs(o - zm).sum() > 0.5 * z["flux"]:
+        if (not ok.all() or b.mean() > 0.05
+                or np.abs(o - zm).sum() > 0.5 * z["flux"]):
             continue
-        real = np.where(b > 0, 0.0, r + zm) / z["flux"]
-        stack.append(real)
-    if len(stack) < 8:
-        return None, None
-    S = np.array(stack)
-    mean = np.median(S, 0)
-    mean = np.clip(mean, 0, None)
-    mean /= mean.sum() if mean.sum() > 0 else 1.0
-    X = np.clip(S.reshape(len(S), -1), 0, None)
-    nmf = NMF(n_components=k, init="nndsvda", max_iter=600, random_state=0)
-    nmf.fit(X)
-    modes = nmf.components_.reshape(k, *mean.shape)
-    # keep the modes to the template's support (where the median zeroth
-    # order has light), which removes their noise elsewhere
-    from scipy.ndimage import binary_dilation, uniform_filter
-    sup = binary_dilation(uniform_filter(mean, 3) > 0.01 * mean.max(),
-                          iterations=2)
-    modes = np.where(sup, modes, 0.0)
-    mean = np.where(sup, mean, 0.0)
-    mean /= mean.sum()
-    modes = modes / np.maximum(modes.sum(axis=(1, 2), keepdims=True), 1e-12)
-    return modes, mean
+        d, iw, zm, rows, cols = zeroth_cutout(z, R, err, bad)
+        # 3 % of the light as model error: the brightest do not rule
+        iw = np.where(iw > 0, 1.0 / np.hypot(
+            1.0 / np.where(iw > 0, iw, 1.0), 0.03 * np.clip(d, 0, None)), 0.0)
+        src.append([d, iw, zm / z["flux"], z["flux"], 0.0, 0.0,
+                    _piece_cut(z["piece"], xc, yc, Z_ROWS, Z_COLS, R.shape)
+                    / z["flux"]])
+    if len(src) < Z_TEMPLATE_NMIN:
+        return None, None, len(src)
+    n = len(Z_TAPS)
+    amp = [s[3] for s in src]
+    for it in range(niter):
+        N, v = np.zeros((n, n)), np.zeros(n)
+        for (d, iw, st, _, dx, dy, _), a in zip(src, amp):
+            A = (a * iw * zeroth_images(st, np.eye(n), dx, dy)).reshape(n, -1)
+            N += A @ A.T
+            v += A @ (d * iw).ravel()
+        L = np.linalg.cholesky(N + 1e-7 * np.trace(N) / n * np.eye(n))
+        prof = nnls(L.T, np.linalg.solve(L, v))[0]
+        prof /= prof.sum()
+        for j, s in enumerate(src):
+            m, s[4], s[5] = fit_zeroth(s[0], s[1], s[2], prof[None])
+            amp[j] = max(float(m.sum()), 0.05 * s[3])
+    stamp = np.clip(np.median([s[6] for s in src], 0), 0, None)
+    return prof, stamp / stamp.sum(), len(src)
 
 
-def _nnls_fit(data, w, modes):
-    from scipy.optimize import nnls
-    A = (modes.reshape(len(modes), -1) * w.ravel()).T
-    b = data.ravel() * w.ravel()
-    a, rn = nnls(A, b)
-    return a, rn ** 2
-
-
-def fit_small_zeroths(Rw, err, bad, zpos, modes, mean, feat, mask, rows_out,
+def fit_small_zeroths(Rw, err, bad, zpos, prof, stamp, feat, mask, rows_out,
                       skip=(), offfield=False, places=None):
-    """Fit every significant zeroth order; Rw (residual) is updated. With
-    `offfield`, zpos are suspected zeroth orders of sources outside the
-    field (no modelled piece, flux unknown): always fitted."""
-    rows, cols = Z_ROWS, Z_COLS
+    """Fit every zeroth order; Rw (residual) is updated. With `offfield`,
+    zpos are suspected zeroth orders of sources outside the field (no
+    modelled piece, flux unknown): `stamp` is used for their shape."""
     if offfield:
         order = [z for z in zpos if z is not None]
     else:
         order = sorted([z for z in zpos if z is not None
                         and z["flux"] >= Z_MIN and z["i"] not in skip],
                        key=lambda z: -z["flux"])
+    pieces = np.array([np.where(np.searchsorted(Z_PIECES, Z_TAPS) == j,
+                                prof, 0) for j in range(len(Z_PIECES) + 1)])
     ny, nx = Rw.shape
+    ratio = []           # fitted / predicted brightness of significant ones
     for z in order:
         xc, yc = int(round(z["x"])), int(round(z["y"]))
-        if not (0 <= xc < nx and -rows[0] <= yc + 0 < ny + rows[1] + 60):
+        if not (0 <= xc < nx and 0 <= yc < ny + Z_ROWS[1] + 60):
             continue
-        zm = _piece_cut(z["piece"], xc, yc, rows, cols, Rw.shape)
-        e, ok = _cut(err, xc, yc, rows, cols)
-        b, _ = _cut(bad.astype(np.float32), xc, yc, rows, cols)
-        good = ok & (b == 0) & (e > 0)
-        if good.sum() < 50:
+        d, iw, zm, rows, cols = zeroth_cutout(z, Rw, err, bad)
+        if (iw > 0).sum() < 50:
             continue
-        w = np.where(good, 1.0 / np.where(e > 0, e, 1.0), 0.0)
+        st = stamp if offfield else zm / z["flux"]
+        m1 = zeroth_images(st, prof[None])[0]
         # predicted peak S/N of the zeroth order
         snr = (np.inf if offfield else
-               z["flux"] * mean.max() / float(np.median(e[good])))
-        best = None
-        if snr >= Z_FIT_SNR and modes is not None:
-            for dy in (-2, -1, 0, 1, 2):
-                for dx in (-1, 0, 1):
-                    r, _ = _cut(Rw, xc + dx, yc + dy, rows, cols)
-                    zm_s = (0.0 if offfield else
-                            _piece_cut(z["piece"], xc + dx, yc + dy, rows,
-                                       cols, Rw.shape))
-                    real = r + zm_s
-                    a, chi2 = _nnls_fit(real, w, modes)
-                    if best is None or chi2 < best[0]:
-                        best = (chi2, dx, dy, a)
-            _, dx, dy, a = best
-            model = np.tensordot(a, modes, 1)
+               z["flux"] * m1.max() * float(np.median(iw[iw > 0])))
+        dx = dy = 0.0
+        if snr >= Z_FIT_SNR:
+            model, dx, dy = fit_zeroth(d, iw, st, pieces)
             kind = ("zeroth, source outside the field (fitted)"
                     if offfield else "zeroth (fitted)")
-            amp = float(a.sum())
+            if not offfield:
+                ratio.append(float(model.sum()) / z["flux"])
         else:
-            dx = dy = 0
-            model = z["flux"] * mean
-            kind = "zeroth (predicted)"
-            amp = z["flux"]
-        zm_s = (0.0 if offfield else
-                _piece_cut(z["piece"], xc + dx, yc + dy, rows, cols,
-                           Rw.shape))
-        corr = (model - zm_s).astype(np.float32)
-        _add(feat, corr, xc + dx, yc + dy, rows, cols)
-        _add(Rw, corr, xc + dx, yc + dy, rows, cols, sign=-1.0)
+            # its brightness: the least-squares one and the one expected
+            # from the significant zeroth orders, weighted
+            m1 = m1 * z["flux"]
+            r0 = float(np.median(ratio)) if len(ratio) > 2 else 1.0
+            s0 = max(_robust_sigma(np.array(ratio)), 0.2) if len(
+                ratio) > 2 else 0.5
+            den = float(((m1 * iw) ** 2).sum()) + s0 ** -2
+            model = m1 * max(
+                (float((m1 * d * iw ** 2).sum()) + r0 * s0 ** -2) / den, 0.0)
+            kind = "zeroth (faint)"
+        corr = (model - (0.0 if offfield else zm)).astype(np.float32)
+        _add(feat, corr, xc, yc, rows, cols)
+        _add(Rw, corr, xc, yc, rows, cols, sign=-1.0)
         if places is not None:
-            places.append((xc + dx, yc + dy))
-        sig = np.abs(model) > 0.3 * np.where(e > 0, e, np.inf)
+            places.append((int(round(z["x"] + dx)), int(round(z["y"] + dy))))
+        sig = (iw > 0) & (np.abs(model) * iw > 0.3)
         if sig.any():
-            m = np.zeros(model.shape, np.float32)
-            m[sig] = 1.0
             sub = np.zeros_like(feat)
-            _add(sub, m, xc + dx, yc + dy, rows, cols)
+            _add(sub, sig.astype(np.float32), xc, yc, rows, cols)
             mask[sub > 0] |= FITTED_ZEROTH
         rows_out.append(dict(kind=kind, source=int(z["src"]),
                              x=z["x"] + dx, y=z["y"] + dy,
-                             flux_pred=float(z["flux"]), amplitude=amp,
+                             flux_pred=float(z["flux"]),
+                             amplitude=float(model.sum()),
                              snr_pred=float(snr) if np.isfinite(snr)
                              else -1.0))
 
@@ -436,9 +487,11 @@ def fit_v(Rw, err, bad, T, foot, apex, search=(3, 3)):
     return best[1], best[2], best[3], best[4]
 
 
-def fit_exposure(p, name, outdir="outputs", log=print):
+def fit_exposure(p, name, outdir="outputs", log=print, template=None):
     """Fit the zeroth orders (and V patterns) of one exposure and write
-    mask_<name>.fits. Returns the FITS table."""
+    mask_<name>.fits. `template`: the exposure whose zeroth-order template
+    to use if this one has too few isolated zeroth orders for its own (its
+    name is then in the header keyword ZTEMPL). Returns the FITS table."""
     from astropy.io import fits
     from astropy.table import Table
     from scipy.ndimage import binary_dilation, uniform_filter
@@ -508,15 +561,28 @@ def fit_exposure(p, name, outdir="outputs", log=print):
                                  amplitude=float(T.sum()),
                                  snr_pred=float(foot.sum())))
     # 2. the other zeroth orders
-    modes, mean = build_zeroth_modes(R, err, bad, fm.image, zpos)
-    if mean is None:
-        log("  too few isolated zeroth orders for a template; "
+    prof, stamp, ntemp = build_zeroth_profile(R, err, bad, fm.image, zpos)
+    ztempl = "own" if prof is not None else "none"
+    mean = None
+    if prof is None and template is not None:
+        with fits.open(os.path.join(outdir, f"mask_{template}.fits")) as h:
+            prof, stamp = h["ZPROFILE"].data, h["ZSTAMP"].data
+        ztempl = template
+        log(f"  only {ntemp} isolated zeroth orders: using the profile of "
+            f"{template}")
+    if prof is None:
+        log("  too few isolated zeroth orders for a profile; "
             "zeroth orders left as modelled")
     else:
-        fit_small_zeroths(R, err, bad, zpos, modes, mean, feat, mask,
+        # typical image, where it has light: the masked region
+        mean = zeroth_images(stamp, prof[None])[0]
+        mean = np.where(binary_dilation(uniform_filter(mean, 3) > 0.01
+                                        * mean.max(), iterations=2),
+                        np.clip(mean, 1e-9, None), 0.0)
+        fit_small_zeroths(R, err, bad, zpos, prof, stamp, feat, mask,
                           rows_out, skip=vskip, places=zplaces)
         # zeroth orders of sources outside the field (no predicted
-        # position): fit the modes at the suspected ones
+        # position): fit the typical image at the suspected ones
         zf = os.path.join(outdir, f"zeroth_{name}.json")
         from .util import load_json
         dy0 = (float(load_json(zf)["dy"]["coef"][0]) if os.path.exists(zf)
@@ -535,7 +601,7 @@ def fit_exposure(p, name, outdir="outputs", log=print):
                             y=float(zz["y"]) - jpk, flux=np.nan,
                             piece=(np.zeros((1, 1), np.float32),
                                    int(zz["x"]), int(zz["y"]))))
-        fit_small_zeroths(R, err, bad, ext, modes, mean, feat, mask,
+        fit_small_zeroths(R, err, bad, ext, prof, stamp, feat, mask,
                           rows_out, offfield=True, places=zplaces)
     # 3. mask what the fits leave behind, as clean regions
     mask_leftovers(R, err, bad, mask, vplaces, zplaces, mean)
@@ -557,14 +623,15 @@ def fit_exposure(p, name, outdir="outputs", log=print):
     hdr = fits.Header()
     hdr["BITS"] = "1 zeroth fitted, 2 V footprint, 4 masked"
     hdr["MASKSIG"] = (MASK_SIGMA, "mask |3x3 mean residual| > this x noise")
-    hdr["NMODES"] = (0 if modes is None else len(modes), "zeroth NMF modes")
+    hdr["ZTEMPL"] = (ztempl, "zeroth-order profile: own, none or exposure")
+    hdr["NZTEMPL"] = (ntemp, "isolated zeroth orders for an own profile")
     hl = fits.HDUList([fits.PrimaryHDU(mask, header=hdr),
                        fits.ImageHDU(feat, name="FEATURE"),
                        fits.BinTableHDU(T, name="FITS"),
                        fits.ImageHDU(L.astype(np.float32), name="DIFFUSE")])
-    if modes is not None:
-        hl.append(fits.ImageHDU(modes.astype(np.float32), name="MODES"))
-        hl.append(fits.ImageHDU(mean.astype(np.float32), name="ZTEMPLATE"))
+    if prof is not None:
+        hl.append(fits.ImageHDU(prof.astype(np.float32), name="ZPROFILE"))
+        hl.append(fits.ImageHDU(stamp.astype(np.float32), name="ZSTAMP"))
     hl.writeto(os.path.join(outdir, f"mask_{name}.fits"), overwrite=True)
     n0 = int(np.sum([r["kind"].startswith("zeroth") for r in rows_out]))
     nv = int(np.sum([r["kind"].startswith("V") for r in rows_out]))
